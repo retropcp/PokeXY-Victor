@@ -9,7 +9,18 @@ for i in {1..30}; do
     sleep 1
     if import -silent -window root launcher.png; then
         colors=$(identify -format "%k" launcher.png)
-        if (( colors > 50 )); then exit 0; fi
+        if (( colors > 50 )); then
+            xdotool mousemove 1055 30 click 1
+            sleep 1
+            xdotool mousemove 138 233 click 1
+            sleep 1
+            import -silent -window root launcher-settings.png
+            if cmp -s launcher.png launcher-settings.png; then
+                echo "Settings tab did not change the frame" >&2
+                exit 1
+            fi
+            exit 0
+        fi
     fi
 done
 echo "Launcher did not draw on the virtual display" >&2

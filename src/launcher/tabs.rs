@@ -57,11 +57,29 @@ impl Menus {
                         c.text(54.,114.,14.,LILAC,title);
                         c.text(54.,167.,44.,TEXT,if mods{"Mods"}else{"Saves"});
                         if let Some(g)=game {
-                            c.text(54.,226.,18.,TEXT,if mods {if g.modded {"Mod files detected"} else {"No mods installed"}}else{&save});
-                            c.text(54.,265.,16.,SOFT,if mods {"Put replacements in romfs or textures. Recompile after code changes."}else{"Back up this edition’s save data before replacing files."});
-                            if c.button(54.,320.,244.,62.,if mods {"Open mods folder"}else{"Open save folder"},Glyph::Folder,true){actions.push(if mods {Action::Mods(id)}else{Action::Saves(id)});}
-                            if c.button(318.,325.,130.,52.,"Refresh",Glyph::None,false){self.summary=None;actions.push(Action::Rescan);}
-                            if mods && c.button(54.,407.,187.,48.,"Game settings",Glyph::Layers,false){self.game_settings=Some((id,g.name.clone()));}
+                            use crate::storage::Operation::*;
+                            if mods {
+                                let folder=root.map(|dir|zakuro_core::mods::dir(dir,id));
+                                let disabled=folder.as_ref().is_some_and(|p|crate::storage::disabled(p).is_dir());
+                                let active=folder.as_ref().is_some_and(|p|p.is_dir());
+                                c.text(54.,224.,18.,TEXT,if disabled {"Mods disabled"}else if g.modded {"Mods active"}else{"Mod files and textures"});
+                                c.text(54.,262.,16.,SOFT,"Installing a set backs up and replaces the current folder.");
+                                c.text(54.,289.,16.,SOFT,"Recompile after changing code. Texture changes apply on launch.");
+                                if c.button(54.,326.,196.,48.,"Open mods folder",Glyph::Folder,false){actions.push(Action::Mods(id));}
+                                if (active||disabled) && !busy && c.button(263.,326.,140.,48.,if disabled {"Enable all"} else {"Disable all"},Glyph::None,false){actions.push(Action::Manage(id,ToggleMods));}
+                                if c.button(416.,326.,160.,48.,"Game settings",Glyph::Layers,false){self.game_settings=Some((id,g.name.clone()));}
+                                if !busy && !disabled && c.button(54.,405.,243.,60.,"Install a folder…",Glyph::Up,true){actions.push(Action::Manage(id,InstallMods));}
+                            }else{
+                                c.text(54.,224.,18.,TEXT,&save);
+                                c.text(54.,262.,16.,SOFT,"Choose the folder containing main. Imports keep the previous save.");
+                                if c.button(54.,305.,196.,60.,"Import save…",Glyph::Up,true){actions.push(Action::Manage(id,Import));}
+                                if c.button(264.,311.,144.,48.,"Export folder",Glyph::Disk,false){actions.push(Action::Manage(id,Export));}
+                                if c.button(422.,311.,140.,48.,"Open folder",Glyph::Folder,false){actions.push(Action::Saves(id));}
+                                c.text(54.,421.,22.,TEXT,"Backups");
+                                for (i,(label,op)) in [("Back up now",Backup),("Restore…",Restore),("Open backups",Backups)].into_iter().enumerate(){
+                                    if c.button(54.+i as f32*164.,451.,152.,46.,label,Glyph::None,false){actions.push(Action::Manage(id,op));}
+                                }
+                            }
                         }else if c.button(54.,230.,236.,62.,"Choose folder",Glyph::Folder,true){actions.push(Action::ChooseFolder);}
                     }
                     3=>{

@@ -57,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev pkg-config fonts-noto-cjk xvfb xauth imagemagick libgl1-mesa-dri libglx-mesa0 libegl1 libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config fonts-noto-cjk xvfb xauth xdotool imagemagick libgl1-mesa-dri libglx-mesa0 libegl1 libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
       - name: Locate Windows resource compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -74,6 +74,9 @@ jobs:
       - name: Test frontend
         working-directory: runtime
         run: cargo test --locked --release -p zakuro --lib
+      - name: Test strict AOT coverage guard
+        working-directory: runtime
+        run: cargo test --locked --release -p zakuro-core --lib victor_missing_native_code
       - name: Test touchscreen placement
         working-directory: runtime
         run: cargo test --locked --release -p zakuro-gpu --lib victor_docks
@@ -103,7 +106,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           name: launcher-preview
-          path: launcher.png
+          path: launcher*.png
       - name: Smoke test and package Linux
         if: runner.os == 'Linux'
         run: |

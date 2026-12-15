@@ -21,6 +21,12 @@ fn verified(game:&Game)->bool {
 }
 
 impl Canvas<'_> {
+    fn note(&self, y:f32, text:String) {
+        let p=self.ui.painter();
+        let galley=p.layout(text,FontId::proportional(16.*self.scale),RED,510.*self.scale);
+        p.with_clip_rect(self.rect(54.,y,520.,100.)).galley(self.point(54.,y),galley,RED);
+    }
+
     fn home(&self,game:Option<&Game>,save:&str,scanning:bool,problem:Option<&str>,job:Option<&Job>,waiting:bool,actions:&mut Vec<Action>) {
         let title=game.and_then(|g|edition(g.program_id)).map(|v|v.0).unwrap_or("Pokémon X & Y");
         self.text(54.,114.,14.,LILAC,"KALOS   /   ADVENTURE");
@@ -36,8 +42,16 @@ impl Canvas<'_> {
             if waiting || job.is_some_and(|j|!j.stage().finished()) {
                 self.text(54.,350.,22.,TEXT,"Building native code");
                 if let Some(j)=job {
-                    let mut child=self.ui.new_child(egui::UiBuilder::new().max_rect(self.rect(54.,379.,380.,46.)));
-                    progress(&mut child,j);
+                    let stage=j.stage();
+                    let status=match &stage {
+                        Stage::Generating=>"Translating ARM code".to_owned(),
+                        Stage::Compiling{done,total}=>format!("Compiling {done} of {total}"),
+                        Stage::Downloading(_)=>"Preparing Zig".to_owned(),
+                        _=>"Installing native library".to_owned(),
+                    };
+                    self.ui.painter().rect_filled(self.rect(54.,375.,462.,12.),6.,BORDER);
+                    self.ui.painter().rect_filled(self.rect(54.,375.,462.*stage.fraction().clamp(0.,1.),12.),6.,self.accent);
+                    self.text(54.,405.,15.,SOFT,&status);
                 }
                 if self.button(54.,423.,126.,46.,"Cancel",Glyph::None,false) { actions.push(Action::CancelRecompile(g.program_id)); }
                 return;
@@ -50,7 +64,7 @@ impl Canvas<'_> {
                 if ready && self.button(421.,336.,148.,52.,"Recompile game",Glyph::None,false) {actions.push(Action::Recompile(vec![g.wanted()]));}
                 if !ready {self.text(54.,438.,16.,SOFT,"Zig builds the native library locally. Keep this window open.");}
                 if let Some(Stage::Failed(error))=job.map(Job::stage){
-                    self.ui.put(self.rect(54.,465.,507.,100.),egui::Label::new(RichText::new(error).color(RED)).wrap());
+                    self.note(465.,error.to_string());
                 }
                 return;
             }
@@ -66,6 +80,6 @@ impl Canvas<'_> {
         if self.button(54.,472.,234.,64.,"Choose folder",Glyph::Folder,true){actions.push(Action::ChooseFolder);}
         if self.button(304.,478.,120.,52.,"Refresh",Glyph::None,false){actions.push(Action::Rescan);}
         let note=if game.is_some_and(|g|g.update.is_some()){Some("Update mismatch. Select the v1.5 update for this edition.")}else{problem};
-        if let Some(note)=note {self.ui.put(self.rect(54.,550.,500.,60.),egui::Label::new(RichText::new(note).color(RED)).wrap());}
+        if let Some(note)=note {self.note(550.,note.into());}
     }
 }

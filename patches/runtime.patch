@@ -1,5 +1,5 @@
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..29d1d79 100644
+index 5f4504b..b9341a7 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -437,24 +437,10 @@ impl System {
@@ -51,6 +51,22 @@ index 5f4504b..29d1d79 100644
          }
          Some(match stop {
              recompiled::Stop::Svc(number) => Some(Exit::Supervisor(number)),
+@@ -1600,6 +1590,15 @@ mod tests {
+         waiter_gets_it(&mut system, threads);
+     }
+ 
++    #[test]
++    fn victor_missing_native_code_never_interprets() {
++        let mut system = System::new(Config::default());
++        one_spinning_thread(&mut system);
++        assert_eq!(system.step(None), StepOutcome::Faulted);
++        assert_eq!(system.interpreted_instructions, 0);
++        assert!(system.fatal_errors.iter().any(|line| line.contains("Native code missing")));
++    }
++
+     /// one thread at create_thread's entry, its code a branch to itself, current and running
+     fn one_spinning_thread(system: &mut System) -> ThreadId {
+         one_thread_running(system, &[0xEAFF_FFFE])
 diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
 index 514e86f..c42357a 100644
 --- a/crates/zakuro-core/src/recompiled.rs
@@ -240,7 +256,7 @@ index c35a919..e0083e5 100644
          let name = format!("system {i}");
          fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..cbfa92d 100644
+index 301e984..ec7c97f 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -256,7 +272,15 @@ index 301e984..cbfa92d 100644
  mod menus;
  mod microphone;
  mod present;
-@@ -125,6 +131,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -15,6 +21,7 @@ mod pro_controller;
+ mod recompile;
+ mod report;
+ mod settings;
++mod storage;
+ mod zig;
+ 
+ use std::path::{Path, PathBuf};
+@@ -125,6 +132,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
          next_frame: Instant::now(),
@@ -265,7 +289,7 @@ index 301e984..cbfa92d 100644
          skipped: 0,
          shown: 0,
          spent: Spent::default(),
-@@ -211,7 +219,7 @@ fn default_data_dir() -> Option<PathBuf> {
+@@ -211,7 +220,7 @@ fn default_data_dir() -> Option<PathBuf> {
      } else {
          var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
      };
@@ -274,7 +298,7 @@ index 301e984..cbfa92d 100644
  }
  
  /// how long ago a state was saved, like a person would say it
-@@ -433,6 +441,8 @@ struct App {
+@@ -433,6 +442,8 @@ struct App {
      /// frames run to a schedule instead of one after another,
      /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
      next_frame: Instant,
@@ -283,7 +307,7 @@ index 301e984..cbfa92d 100644
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -526,8 +536,9 @@ impl ApplicationHandler for App {
+@@ -526,8 +537,9 @@ impl ApplicationHandler for App {
              return;
          }
  
@@ -295,7 +319,7 @@ index 301e984..cbfa92d 100644
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
          }
-@@ -634,7 +645,7 @@ impl App {
+@@ -634,7 +646,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -304,7 +328,7 @@ index 301e984..cbfa92d 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -741,7 +752,10 @@ impl App {
+@@ -741,7 +753,10 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -316,7 +340,7 @@ index 301e984..cbfa92d 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -859,7 +873,11 @@ impl App {
+@@ -859,7 +874,11 @@ impl App {
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
                  KeyCode::F9 => self.set_layout(self.active.layout.next()),
@@ -329,7 +353,7 @@ index 301e984..cbfa92d 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -1084,6 +1102,12 @@ impl App {
+@@ -1084,6 +1103,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -342,7 +366,7 @@ index 301e984..cbfa92d 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1205,9 @@ impl App {
+@@ -1181,6 +1206,9 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -352,10 +376,23 @@ index 301e984..cbfa92d 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,6 +1215,15 @@ impl App {
+@@ -1188,9 +1216,33 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
++            Action::Manage(id, op) => {
++                if let Some(root) = &self.data_dir {
++                    match storage::run(op,root,id) {
++                        Ok(Some(note)) => {
++                            self.menus.message = Some(note);
++                            self.menus.summary = None;
++                            if let Some(dir) = &self.settings.games {self.library.scan(dir);}
++                        }
++                        Ok(None) => {}
++                        Err(e) => self.menus.message=Some(e.to_string()),
++                    }
++                }
++            }
 +            Action::Saves(id) => {
 +                if let Some(root) = &self.data_dir {
 +                    let path = root.join("user/savedata").join(format!("{id:016X}"));
@@ -368,7 +405,12 @@ index 301e984..cbfa92d 100644
              Action::Mods(program_id) => {
                  if let Some(data_dir) = &self.data_dir {
                      let folder = zakuro_core::mods::dir(data_dir, program_id);
-@@ -1206,7 +1242,7 @@ impl App {
++                    let disabled = storage::disabled(&folder);
++                    let folder = if disabled.is_dir() { disabled } else { folder };
+                     let made = std::fs::create_dir_all(folder.join("romfs")).and_then(|()| std::fs::create_dir_all(folder.join("textures")));
+                     match made {
+                         Ok(()) => show_folder(&folder),
+@@ -1206,7 +1258,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -377,7 +419,7 @@ index 301e984..cbfa92d 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1397,7 +1433,9 @@ impl App {
+@@ -1397,7 +1449,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
@@ -388,7 +430,7 @@ index 301e984..cbfa92d 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1407,25 +1445,33 @@ impl App {
+@@ -1407,25 +1461,33 @@ impl App {
              // the next one a frame later, or right away after falling behind, at the console's rate on average
              self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
@@ -428,7 +470,7 @@ index 301e984..cbfa92d 100644
                  };
                  window.set_title(&title);
              }
-@@ -1685,7 +1731,7 @@ impl App {
+@@ -1685,7 +1747,7 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -437,7 +479,7 @@ index 301e984..cbfa92d 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1711,7 +1757,7 @@ impl App {
+@@ -1711,7 +1773,7 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -446,7 +488,7 @@ index 301e984..cbfa92d 100644
              }
              let own = program_id.is_some_and(|id| settings.has_own(id));
              actions.extend(menus.settings(ui.ctx(), settings, own));
-@@ -1759,7 +1805,8 @@ impl App {
+@@ -1759,7 +1821,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -467,7 +509,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..1bbaacb 100644
+index d3478f8..33c7604 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,17 +4,19 @@ use std::collections::HashMap;
@@ -492,16 +534,17 @@ index d3478f8..1bbaacb 100644
  /// what the user asked for
  #[derive(Debug, Clone, PartialEq)]
  pub enum Action {
-@@ -47,6 +49,8 @@ pub enum Action {
+@@ -47,6 +49,9 @@ pub enum Action {
      Resume,
      Reset,
      Library,
 +    Saves(u64),
++    Manage(u64, crate::storage::Operation),
 +    Logs,
      Fullscreen,
      /// copy what a report on the game needs
      CopyReport,
-@@ -67,6 +71,11 @@ pub enum Action {
+@@ -67,6 +72,11 @@ pub enum Action {
  
  #[derive(Default)]
  pub struct Menus {
@@ -509,11 +552,11 @@ index d3478f8..1bbaacb 100644
 +    tab: usize,
 +    section: usize,
 +    scene: Option<(bool, egui::TextureHandle)>,
-+    summary: Option<(u64, std::time::Instant, String)>,
++    pub(crate) summary: Option<(u64, std::time::Instant, String)>,
      /// the menu over a running game
      pub menu_open: bool,
      /// the cheats window, and the cheat being written in it
-@@ -97,7 +106,6 @@ pub struct Menus {
+@@ -97,7 +107,6 @@ pub struct Menus {
      typing: Option<(Request, String)>,
      /// the library's games to recompile once the player agrees to download a compiler for them
      pub compiler_offer: Option<Vec<Wanted>>,
@@ -521,7 +564,7 @@ index d3478f8..1bbaacb 100644
      background: Background,
  }
  
-@@ -204,185 +212,6 @@ impl Menus {
+@@ -204,185 +213,6 @@ impl Menus {
          self.menu_open || self.settings_open || self.game_settings.is_some()
      }
  
@@ -707,7 +750,7 @@ index d3478f8..1bbaacb 100644
      /// what goes over a running game, the menu when it's open and the frame rate when asked for
      #[allow(clippy::too_many_arguments)]
      pub fn game(
-@@ -424,11 +253,11 @@ impl Menus {
+@@ -424,11 +254,11 @@ impl Menus {
                      });
                  });
          }
@@ -721,7 +764,7 @@ index d3478f8..1bbaacb 100644
                  });
              });
          }
-@@ -679,23 +508,12 @@ impl Menus {
+@@ -679,23 +509,12 @@ impl Menus {
      }
  
      /// the settings window, when open, own says the running game has settings of its own, which go over these
@@ -743,12 +786,12 @@ index d3478f8..1bbaacb 100644
                      ui.label(RichText::new("This game has settings of its own, which go over these. They are in Settings for this game, in the menu.").weak());
                  }
 -                ui.heading("Games");
-+                                if section.is_none() || section == Some(0) {
++                if section.is_none() || section == Some(0) {
 +                ui.heading("Game files");
                  ui.horizontal(|ui| {
                      match &settings.games {
                          Some(folder) => ui.label(folder.display().to_string()),
-@@ -707,6 +525,8 @@ impl Menus {
+@@ -707,6 +526,8 @@ impl Menus {
                  });
  
                  ui.separator();
@@ -757,7 +800,7 @@ index d3478f8..1bbaacb 100644
                  ui.heading("Graphics");
                  egui::ComboBox::from_label("Presented with")
                      .selected_text(match settings.renderer {
-@@ -724,6 +544,18 @@ impl Menus {
+@@ -724,6 +545,18 @@ impl Menus {
                  });
                  let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
                  ui.add_enabled_ui(interpolates, |ui| interpolation(ui, &mut settings.frame_interpolation));
@@ -776,7 +819,7 @@ index d3478f8..1bbaacb 100644
                  window_scale(ui, &mut settings.scale);
                  screens(ui, &mut settings.layout);
                  rotation(ui, &mut settings.orientation);
-@@ -737,12 +569,14 @@ impl Menus {
+@@ -737,12 +570,14 @@ impl Menus {
                  ui.checkbox(&mut settings.swap_eyes, "Swap eyes")
                      .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
                  ui.label(
@@ -794,7 +837,7 @@ index d3478f8..1bbaacb 100644
                  language(ui, &mut settings.language);
                  egui::ComboBox::from_label("Cameras").selected_text(settings.camera.name()).show_ui(ui, |ui| {
                      for source in CameraSource::ALL {
-@@ -774,13 +608,17 @@ impl Menus {
+@@ -774,13 +609,17 @@ impl Menus {
                  ui.label(RichText::new("It changes with the next game started, or Reset.").weak());
  
                  ui.separator();
@@ -813,7 +856,7 @@ index d3478f8..1bbaacb 100644
                  ui.horizontal(|ui| {
                      ui.label("Library background");
                      match &settings.background {
-@@ -803,6 +641,8 @@ impl Menus {
+@@ -803,6 +642,8 @@ impl Menus {
  
  
                  ui.separator();
@@ -822,7 +865,7 @@ index d3478f8..1bbaacb 100644
                  ui.heading("Controls");
                  egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
                      for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
-@@ -824,6 +664,8 @@ impl Menus {
+@@ -824,6 +665,8 @@ impl Menus {
                  ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
  
                  ui.separator();
@@ -831,7 +874,7 @@ index d3478f8..1bbaacb 100644
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
                      for (i, (name, button)) in settings.pad.all_mut().into_iter().enumerate() {
-@@ -843,6 +685,23 @@ impl Menus {
+@@ -843,6 +686,23 @@ impl Menus {
                      settings.pad = PadButtons::default();
                      self.rebinding_pad = None;
                  }
@@ -855,7 +898,7 @@ index d3478f8..1bbaacb 100644
              });
          self.settings_open = open;
          if !open {
-@@ -1119,8 +978,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
+@@ -1119,8 +979,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
  
  /// what runs the game's code
  fn code(ui: &mut egui::Ui, recompiled: &mut bool) {
@@ -866,7 +909,7 @@ index d3478f8..1bbaacb 100644
  }
  
  /// a line a GameOverlay keeps over the game, in the bottom right corner
-@@ -1136,6 +995,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
+@@ -1136,6 +996,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
  }
  
  /// the games that aren't recompiling or waiting to, each once, the same game being in the folder twice as a .3ds and a .cci say
