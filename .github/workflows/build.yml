@@ -1,0 +1,76 @@
+# Adapted from the Windows/Linux workflow in retropcp/PokeLA-Victor
+# and the release smoke test in fearkov/zakuro.
+name: Build PokeXY-Victor
+on:
+  push:
+    branches: [dev-main]
+  pull_request:
+    branches: [dev-main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: victor-build-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python tools/prepare.py
+      - name: Linux headers and fonts
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config fonts-noto-cjk
+      - name: Locate Windows resource compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw 'Windows SDK missing' }
+          $rc.DirectoryName >> $env:GITHUB_PATH
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: runtime
+      - name: Build native frontend and recompiler
+        working-directory: runtime
+        run: cargo build --locked --release -p zakuro
+      - name: Test frontend
+        working-directory: runtime
+        run: cargo test --locked --release -p zakuro --lib
+      - name: Smoke test and package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item runtime/target/release/zakuro.exe PokeXY-Victor.exe
+          ./PokeXY-Victor.exe --test-pattern --headless 1 --mute
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item runtime/LICENSE LICENSE-Zakuro
+          Compress-Archive -Path PokeXY-Victor.exe, README.md, LICENSE, LICENSE-Zakuro, assets/victor.ico -DestinationPath PokeXY-Victor-Windows-x64.zip
+      - name: Smoke test and package Linux
+        if: runner.os == 'Linux'
+        run: |
+          cp runtime/target/release/zakuro PokeXY-Victor
+          ./PokeXY-Victor --test-pattern --headless 1 --mute
+          cp runtime/LICENSE LICENSE-Zakuro
+          tar czf PokeXY-Victor-Linux-x64.tar.gz PokeXY-Victor README.md LICENSE LICENSE-Zakuro assets/victor.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: PokeXY-Victor-${{ runner.os }}-x64
+          path: |
+            PokeXY-Victor-Windows-x64.zip
+            PokeXY-Victor-Linux-x64.tar.gz
+          if-no-files-found: error

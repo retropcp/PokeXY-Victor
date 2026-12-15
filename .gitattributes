@@ -1,0 +1,4 @@
+*.patch -text
+*.png binary
+*.ico binary
+*.sh text eol=lf

@@ -1,0 +1,173 @@
+diff --git a/crates/zakuro/build.rs b/crates/zakuro/build.rs
+index fbee7cd..d6fa437 100644
+--- a/crates/zakuro/build.rs
++++ b/crates/zakuro/build.rs
+@@ -3,6 +3,16 @@
+ fn main() {
+     let windows = std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "windows");
+     if windows {
++        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
++            let resource = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("victor.res");
++            let status = std::process::Command::new("rc.exe")
++                .arg("/nologo").arg("/fo").arg(&resource).arg("victor.rc")
++                .status().expect("Windows SDK resource compiler");
++            assert!(status.success());
++            println!("cargo:rustc-link-arg-bins={}", resource.display());
++            println!("cargo:rerun-if-changed=victor.ico");
++            println!("cargo:rerun-if-changed=victor.rc");
++        }
+         let stack = 8 << 20;
+         match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+             Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{stack}"),
+diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
+index 301e984..2ea23e8 100644
+--- a/crates/zakuro/src/lib.rs
++++ b/crates/zakuro/src/lib.rs
+@@ -8,6 +8,12 @@ mod gamepad;
+ mod gui;
+ mod input;
+ mod library;
++
++fn victor_icon() -> Option<winit::window::Icon> {
++    let pixels = image::load_from_memory(include_bytes!("../victor.png")).ok()?.into_rgba8();
++    let (width, height) = pixels.dimensions();
++    winit::window::Icon::from_rgba(pixels.into_raw(), width, height).ok()
++}
+ mod menus;
+ mod microphone;
+ mod present;
+@@ -211,7 +217,7 @@ fn default_data_dir() -> Option<PathBuf> {
+     } else {
+         var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
+     };
+-    dir.map(|dir| dir.join("zakuro"))
++    dir.map(|dir| dir.join("pokexy-victor"))
+ }
+ 
+ /// how long ago a state was saved, like a person would say it
+@@ -527,7 +533,8 @@ impl ApplicationHandler for App {
+         }
+ 
+         let size = self.window_size();
+-        let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
++        let mut attributes = Window::default_attributes().with_title("PokeXY-Victor")
++            .with_window_icon(victor_icon()).with_inner_size(size);
+         if let Some((x, y)) = self.options.at {
+             attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
+         }
+@@ -1424,8 +1431,8 @@ impl App {
+             }
+             if let Some(window) = &self.window {
+                 let title = match &self.game {
+-                    Some(game) => format!("Zakuro - {} - {}", game.name, game.system.status_line()),
+-                    None => "Zakuro".to_owned(),
++                    Some(game) => format!("PokeXY-Victor - {} - {}", game.name, game.system.status_line()),
++                    None => "PokeXY-Victor".to_owned(),
+                 };
+                 window.set_title(&title);
+             }
+diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
+index d3478f8..faf265e 100644
+--- a/crates/zakuro/src/menus.rs
++++ b/crates/zakuro/src/menus.rs
+@@ -15,6 +15,18 @@ use crate::settings::{
+     game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
+ };
+ 
++fn matches_title(name: &str, id: u64, query: &str) -> bool {
++    query.is_empty() || name.to_lowercase().contains(query) || format!("{id:016x}").contains(query)
++}
++
++#[test]
++fn victor_library_search() {
++    assert!(matches_title("Café", 0xab, "fé"));
++    assert!(matches_title("Demo", 0xab, "000ab"));
++    assert!(matches_title("Demo", 0xab, ""));
++    assert!(!matches_title("Demo", 0xab, "other"));
++}
++
+ /// what the user asked for
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum Action {
+@@ -67,6 +79,8 @@ pub enum Action {
+ 
+ #[derive(Default)]
+ pub struct Menus {
++    updated_only: bool,
++    library_query: String,
+     /// the menu over a running game
+     pub menu_open: bool,
+     /// the cheats window, and the cheat being written in it
+@@ -213,7 +227,8 @@ impl Menus {
+         egui::Panel::top("library bar").show(ui, |ui| {
+             ui.add_space(6.0);
+             ui.horizontal(|ui| {
+-                ui.heading("Zakuro");
++                ui.heading(RichText::new("PokeXY-Victor").color(Color32::from_rgb(89, 191, 255)))
++                    .on_hover_text("Powered by Zakuro and 3dsrecomp by fearkov");
+                 ui.separator();
+                 match &settings.games {
+                     Some(folder) => ui.label(folder.display().to_string()),
+@@ -264,7 +279,10 @@ impl Menus {
+             if settings.games.is_none() {
+                 ui.vertical_centered(|ui| {
+                     ui.add_space(ui.available_height() / 3.0);
+-                    ui.label("Pick the folder your games are in to see them here.");
++                    ui.heading("Set up your 3DS library");
++                    ui.label("Choose a folder containing your decrypted titles and their matching updates.");
++                    ui.label("Recompile builds native code on this computer. Play uses the available code.");
++                    ui.add_space(12.0);
+                     if ui.button("Choose folder…").clicked() {
+                         actions.push(Action::ChooseFolder);
+                     }
+@@ -282,8 +300,24 @@ impl Menus {
+                 ui.label("No .3ds, .cci, .cxi or .cia files in that folder.");
+                 return;
+             }
++            ui.horizontal_wrapped(|ui| {
++                ui.add(egui::TextEdit::singleline(&mut self.library_query).hint_text("Search title or ID"));
++                ui.checkbox(&mut self.updated_only, "With update");
++                if ui.button("Clear").clicked() {
++                    self.library_query.clear();
++                    self.updated_only = false;
++                }
++            });
++            let query = self.library_query.trim().to_lowercase();
++            let visible: Vec<_> = library.games.iter().filter(|game| {
++                (!self.updated_only || game.update.is_some())
++                    && matches_title(&game.name, game.program_id, &query)
++            }).collect();
++            let compiled = visible.iter().filter(|g| g.recompiled && !g.outdated).count();
++            ui.label(RichText::new(format!("{} of {} titles shown  /  {} recompiled  /  Zakuro + 3dsrecomp",
++                visible.len(), library.games.len(), compiled)).weak());
+             egui::ScrollArea::vertical().show(ui, |ui| {
+-                for game in &library.games {
++                for game in visible {
+                     let job = jobs.iter().find(|job| job.program_id == game.program_id);
+                     // over a picture, each game gets a backing to keep it readable
+                     let mut frame = egui::Frame::group(ui.style());
+@@ -331,7 +365,10 @@ impl Menus {
+                                     }
+                                     if let Some(update) = &game.update {
+                                         let version = zakuro_fs::version_name(update.version);
+-                                        ui.label(RichText::new(format!("update {version}")).color(Color32::from_rgb(220, 180, 100)));
++                                        ui.label(RichText::new(format!("update {version}")).color(Color32::from_rgb(220, 180, 100)))
++                                            .on_hover_text(update.path.display().to_string());
++                                    } else {
++                                        ui.label(RichText::new("base only").weak());
+                                     }
+                                     if !game.dlc.is_empty() {
+                                         ui.label(RichText::new("DLC").color(Color32::from_rgb(220, 180, 100)));
+diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
+index 5f8d429..470ec3c 100644
+--- a/crates/zakuro/src/settings.rs
++++ b/crates/zakuro/src/settings.rs
+@@ -742,7 +742,7 @@ fn path() -> Option<PathBuf> {
+     } else {
+         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
+     };
+-    dir.map(|dir| dir.join("zakuro").join("settings.toml"))
++    dir.map(|dir| dir.join("pokexy-victor").join("settings.toml"))
+ }
+ 
+ #[cfg(test)]
