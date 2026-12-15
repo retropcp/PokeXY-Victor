@@ -1,3 +1,123 @@
+diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
+index 5f4504b..29d1d79 100644
+--- a/crates/zakuro-core/src/lib.rs
++++ b/crates/zakuro-core/src/lib.rs
+@@ -437,24 +437,10 @@ impl System {
+                 exit
+             }
+             None => {
+-                // a thread polling in a loop that changes nothing waits for the next event, like on a console spinning freely
+-                if let Some(until) = self.idle.due(self.cpu.cycles).then(|| self.idle_until(deadline)).flatten() {
+-                    self.cpu.cycles = until;
+-                    self.kernel.reschedule_pending = true;
+-                    return StepOutcome::Ran;
+-                }
+-                self.interpreted_instructions += 1;
+-                // past the step's start when the code ran svcs in place
+-                let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
+-                if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
+-                    if !library.has_code(pc | thumb as u32) {
+-                        hints.interpreted(pc, thumb);
+-                    }
+-                }
+-                self.sync_gpu_for_cpu();
+-                let exit = self.cpu.step(&mut self.memory);
+-                self.memory.clear_gpu_sync();
+-                exit
++                let pc = self.cpu.regs[15];
++                self.fatal_errors.push(format!("Native code missing at 0x{pc:08X}. Strict AOT stopped before interpretation. Check the update and rebuild."));
++                self.broke = true;
++                return StepOutcome::Faulted;
+             }
+         };
+         if exit.is_some() {
+@@ -519,11 +505,15 @@ impl System {
+             self.kernel.reschedule_pending = true;
+         }
+         if (ran == 0 && matches!(stop, recompiled::Stop::Left)) || matches!(stop, recompiled::Stop::Declined) {
+-            // not enough budget for a whole block, at the start or after an in place svc, whose step this is now
+-            if let Some(hints) = &mut self.hints {
+-                hints.library_declined();
++            // A translated block can exceed the short remainder before a timer.
++            // Yield that remainder to the scheduler without interpreting an instruction.
++            let address = self.cpu.regs[15] | self.cpu.cpsr.thumb as u32;
++            if !self.recompiled.as_ref()?.has_code(address) || budget > 4096 {
++                return None;
+             }
+-            return None;
++            self.cpu.cycles = self.cpu.cycles.max(limit);
++            self.kernel.reschedule_pending = true;
++            return Some(None);
+         }
+         Some(match stop {
+             recompiled::Stop::Svc(number) => Some(Exit::Supervisor(number)),
+diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
+index 514e86f..c42357a 100644
+--- a/crates/zakuro-core/src/recompiled.rs
++++ b/crates/zakuro-core/src/recompiled.rs
+@@ -236,24 +236,18 @@ unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
+     unsafe { memory(ctx).write32(address, value) }
+ }
+ 
+-/// runs one instr the code left to the interpreter
+-unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
++/// Unwind compiled code at an uncovered instruction. Never unwind Rust through C.
++unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, opcode: u32) {
+     unsafe {
+         let machine = machine(ctx);
+-        machine.library.fallbacks.set(machine.library.fallbacks.get() + 1);
+-        let ctx = &mut *ctx;
+-        machine.caught_up(ctx);
+-        machine.take_back(ctx);
++        machine.caught_up(&mut *ctx);
++        machine.take_back(&mut *ctx);
+         let system = &mut *machine.system;
+-        load(ctx, &mut system.cpu);
+-        system.cpu.regs[15] = address;
+-        let exit = system.cpu.step(&mut system.memory);
+-        store(&system.cpu, ctx);
+-        let step = if ctx.thumb != 0 { 2 } else { 4 };
+-        if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
+-            machine.pending = exit;
+-            ctx.exit = EXIT_UNWIND;
+-        }
++        system.fatal_errors.push(format!("AOT coverage gap at 0x{address:08X} (0x{opcode:08X}). No interpreter fallback."));
++        system.broke = true;
++        (*ctx).r[15] = address;
++        (*ctx).exit = EXIT_UNWIND;
++        machine.pending = Some(Exit::Timeout);
+     }
+ }
+ 
+@@ -958,24 +952,11 @@ impl Bus for SideBus<'_> {
+     }
+ }
+ 
+-/// an instr the code leaves to the interpreter, its writes noted to undo w/ the rest
+-unsafe extern "C" fn side_interpret(ctx: *mut Context, address: u32, _opcode: u32) {
++/// A speculative turn cannot be committed if it requires interpretation.
++unsafe extern "C" fn side_interpret(ctx: *mut Context, _address: u32, _opcode: u32) {
+     unsafe {
+-        let run = run(ctx);
+-        let ctx = &mut *ctx;
+-        let system = &mut *run.system;
+-        let mut cpu = system.cpu.clone();
+-        load(ctx, &mut cpu);
+-        (cpu.vfp.regs, cpu.vfp.fpscr) = (run.vfp, run.fpscr);
+-        cpu.regs[15] = address;
+-        let exit = cpu.step(&mut SideBus(&mut system.memory));
+-        store(&cpu, ctx);
+-        (run.vfp, run.fpscr) = (cpu.vfp.regs, cpu.vfp.fpscr);
+-        let step = if ctx.thumb != 0 { 2 } else { 4 };
+-        if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
+-            run.failed = true;
+-            ctx.exit = EXIT_UNWIND;
+-        }
++        run(ctx).failed = true;
++        (*ctx).exit = EXIT_UNWIND;
+     }
+ }
+ 
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
 index b60cb43..3004d4a 100644
 --- a/crates/zakuro-gpu/src/backend/mod.rs
@@ -106,8 +226,21 @@ index fbee7cd..d6fa437 100644
          let stack = 8 << 20;
          match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
              Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{stack}"),
+diff --git a/crates/zakuro/src/gui.rs b/crates/zakuro/src/gui.rs
+index c35a919..e0083e5 100644
+--- a/crates/zakuro/src/gui.rs
++++ b/crates/zakuro/src/gui.rs
+@@ -110,6 +110,8 @@ fn texture(id: TextureId) -> u64 {
+ /// game names come in Japanese, Korean and Chinese, egui's fonts have none of those chars and drew them as boxes (tofu)
+ fn fonts(extra: Vec<Vec<u8>>) -> egui::FontDefinitions {
+     let mut fonts = egui::FontDefinitions::default();
++    fonts.font_data.insert("Baloo".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../Baloo2-SemiBold.ttf"))));
++    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "Baloo".into());
+     for (i, font) in extra.into_iter().enumerate() {
+         let name = format!("system {i}");
+         fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..cc4b7fe 100644
+index 301e984..cbfa92d 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -156,13 +289,34 @@ index 301e984..cc4b7fe 100644
  
 -        let size = self.window_size();
 -        let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
-+        let size = winit::dpi::LogicalSize::new(1000., 640.);
++        let size = winit::dpi::LogicalSize::new(1280., 720.);
 +        let mut attributes = Window::default_attributes().with_title("PokeXY-Victor")
 +            .with_window_icon(victor_icon()).with_inner_size(size);
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
          }
-@@ -859,7 +870,11 @@ impl App {
+@@ -634,7 +645,7 @@ impl App {
+ 
+     /// the console's settings for a game, from the command line and the settings it plays w/
+     fn config(&self, settings: &Settings) -> Config {
+-        let interpret = self.options.interpreter || !settings.recompiled;
++        let interpret = false;
+         Config {
+             new3ds: self.options.new3ds,
+             data_dir: self.data_dir.clone(),
+@@ -741,7 +752,10 @@ impl App {
+             None => None,
+         };
+         let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+-        let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
++        if system.recompiled.as_ref().is_none_or(|code| code.outdated()) {
++            return Err("A current native library is required. Choose Recompile game on Home.".into());
++        }
++        let outdated = false;
+         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
+         let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
+         let name = self
+@@ -859,7 +873,11 @@ impl App {
                      log::info!("{}", if self.paused { "paused" } else { "resumed" });
                  }
                  KeyCode::F9 => self.set_layout(self.active.layout.next()),
@@ -175,7 +329,20 @@ index 301e984..cc4b7fe 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -1181,6 +1196,9 @@ impl App {
+@@ -1084,6 +1102,12 @@ impl App {
+     /// or else Zig downloaded first when the player said yes to it
+     /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
+     fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
++        if let Some(bin) = std::env::current_exe().ok().and_then(|p| p.parent().map(|dir| dir.join("zig").join(if cfg!(windows) { "zig.exe" } else { "zig" }))) {
++            if bin.is_file() {
++                log::info!("Using bundled Zig for native compilation");
++                return Some(Toolchain::Ready(recomp3ds::compile::Compiler::new(bin, &["cc"])));
++            }
++        }
+         let tools = zig::tools_dir(self.data_dir.as_deref());
+         let error = match recomp3ds::compile::check(None) {
+             Ok(compiler) => return Some(Toolchain::Ready(compiler)),
+@@ -1181,6 +1205,9 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -185,7 +352,23 @@ index 301e984..cc4b7fe 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1206,7 +1224,7 @@ impl App {
+@@ -1188,6 +1215,15 @@ impl App {
+             }
+             Action::Recompile(games) => self.recompile(games, false),
+             Action::DownloadCompiler(games) => self.recompile(games, true),
++            Action::Saves(id) => {
++                if let Some(root) = &self.data_dir {
++                    let path = root.join("user/savedata").join(format!("{id:016X}"));
++                    match std::fs::create_dir_all(&path) {
++                        Ok(()) => show_folder(&path),
++                        Err(e) => self.menus.message = Some(format!("Could not open saves: {e}")),
++                    }
++                }
++            }
+             Action::Mods(program_id) => {
+                 if let Some(data_dir) = &self.data_dir {
+                     let folder = zakuro_core::mods::dir(data_dir, program_id);
+@@ -1206,7 +1242,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -194,7 +377,7 @@ index 301e984..cc4b7fe 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1397,7 +1415,9 @@ impl App {
+@@ -1397,7 +1433,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
@@ -205,7 +388,7 @@ index 301e984..cc4b7fe 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1407,25 +1427,33 @@ impl App {
+@@ -1407,25 +1445,33 @@ impl App {
              // the next one a frame later, or right away after falling behind, at the console's rate on average
              self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
@@ -245,7 +428,7 @@ index 301e984..cc4b7fe 100644
                  };
                  window.set_title(&title);
              }
-@@ -1685,7 +1713,7 @@ impl App {
+@@ -1685,7 +1731,7 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -254,7 +437,16 @@ index 301e984..cc4b7fe 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1759,7 +1787,8 @@ impl App {
+@@ -1711,7 +1757,7 @@ impl App {
+                         menus::corner(ui.ctx(), text);
+                     }
+                 }
+-                None => actions.extend(menus.library(ui, library, settings, jobs, waiting)),
++                None => actions.extend(menus.library(ui, library, settings, jobs, waiting, self.data_dir.as_deref())),
+             }
+             let own = program_id.is_some_and(|id| settings.has_own(id));
+             actions.extend(menus.settings(ui.ctx(), settings, own));
+@@ -1759,7 +1805,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -275,7 +467,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..2b3c949 100644
+index d3478f8..1bbaacb 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,17 +4,19 @@ use std::collections::HashMap;
@@ -300,23 +492,28 @@ index d3478f8..2b3c949 100644
  /// what the user asked for
  #[derive(Debug, Clone, PartialEq)]
  pub enum Action {
-@@ -47,6 +49,7 @@ pub enum Action {
+@@ -47,6 +49,8 @@ pub enum Action {
      Resume,
      Reset,
      Library,
++    Saves(u64),
 +    Logs,
      Fullscreen,
      /// copy what a report on the game needs
      CopyReport,
-@@ -67,6 +70,7 @@ pub enum Action {
+@@ -67,6 +71,11 @@ pub enum Action {
  
  #[derive(Default)]
  pub struct Menus {
 +    selected: u64,
++    tab: usize,
++    section: usize,
++    scene: Option<(bool, egui::TextureHandle)>,
++    summary: Option<(u64, std::time::Instant, String)>,
      /// the menu over a running game
      pub menu_open: bool,
      /// the cheats window, and the cheat being written in it
-@@ -97,7 +101,6 @@ pub struct Menus {
+@@ -97,7 +106,6 @@ pub struct Menus {
      typing: Option<(Request, String)>,
      /// the library's games to recompile once the player agrees to download a compiler for them
      pub compiler_offer: Option<Vec<Wanted>>,
@@ -324,7 +521,7 @@ index d3478f8..2b3c949 100644
      background: Background,
  }
  
-@@ -204,185 +207,6 @@ impl Menus {
+@@ -204,185 +212,6 @@ impl Menus {
          self.menu_open || self.settings_open || self.game_settings.is_some()
      }
  
@@ -510,7 +707,7 @@ index d3478f8..2b3c949 100644
      /// what goes over a running game, the menu when it's open and the frame rate when asked for
      #[allow(clippy::too_many_arguments)]
      pub fn game(
-@@ -424,11 +248,11 @@ impl Menus {
+@@ -424,11 +253,11 @@ impl Menus {
                      });
                  });
          }
@@ -524,7 +721,43 @@ index d3478f8..2b3c949 100644
                  });
              });
          }
-@@ -724,6 +548,18 @@ impl Menus {
+@@ -679,23 +508,12 @@ impl Menus {
+     }
+ 
+     /// the settings window, when open, own says the running game has settings of its own, which go over these
+-    pub fn settings(&mut self, ctx: &egui::Context, settings: &mut Settings, own: bool) -> Vec<Action> {
+-        let mut actions = Vec::new();
+-        let before = settings.clone();
+-        let mut open = self.settings_open;
+-        // taller than a screen has room for, so it scrolls, and it can be dragged to any size that fits
+-        let room = ctx.content_rect().height() - 16.0;
+-        egui::Window::new("Settings")
+-            .id(egui::Id::new("settings"))
+-            .open(&mut open)
+-            .vscroll(true)
+-            .default_size([460.0, room])
+-            .max_height(room)
+-            .show(ctx, |ui| {
++    fn settings_body(&mut self, ui: &mut egui::Ui, settings: &mut Settings, own: bool, section: Option<usize>, actions: &mut Vec<Action>) {
+                 if own {
+                     ui.label(RichText::new("This game has settings of its own, which go over these. They are in Settings for this game, in the menu.").weak());
+                 }
+-                ui.heading("Games");
++                                if section.is_none() || section == Some(0) {
++                ui.heading("Game files");
+                 ui.horizontal(|ui| {
+                     match &settings.games {
+                         Some(folder) => ui.label(folder.display().to_string()),
+@@ -707,6 +525,8 @@ impl Menus {
+                 });
+ 
+                 ui.separator();
++                }
++                if section.is_none() || section == Some(1) {
+                 ui.heading("Graphics");
+                 egui::ComboBox::from_label("Presented with")
+                     .selected_text(match settings.renderer {
+@@ -724,6 +544,18 @@ impl Menus {
                  });
                  let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
                  ui.add_enabled_ui(interpolates, |ui| interpolation(ui, &mut settings.frame_interpolation));
@@ -543,25 +776,97 @@ index d3478f8..2b3c949 100644
                  window_scale(ui, &mut settings.scale);
                  screens(ui, &mut settings.layout);
                  rotation(ui, &mut settings.orientation);
-@@ -737,7 +573,7 @@ impl Menus {
+@@ -737,12 +569,14 @@ impl Menus {
                  ui.checkbox(&mut settings.swap_eyes, "Swap eyes")
                      .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
                  ui.label(
 -                    RichText::new("F9 switches them while playing, F10 between the top and the bottom screen alone.").weak(),
 +                    RichText::new("F10 toggles the touch screen. F9 cycles layouts. F11 toggles fullscreen.").weak(),
                  );
-                 ui.label(RichText::new("The presenter changes the next time Zakuro starts, the 3D with the next game.").weak());
- 
-@@ -780,7 +616,7 @@ impl Menus {
+-                ui.label(RichText::new("The presenter changes the next time Zakuro starts, the 3D with the next game.").weak());
++                ui.label(RichText::new("The presenter changes the next time PokeXY-Victor starts, the 3D with the next game.").weak());
  
                  ui.separator();
+-                ui.heading("Emulation");
++                }
++                if section.is_none() || section == Some(2) {
++                ui.heading("System");
+                 language(ui, &mut settings.language);
+                 egui::ComboBox::from_label("Cameras").selected_text(settings.camera.name()).show_ui(ui, |ui| {
+                     for source in CameraSource::ALL {
+@@ -774,13 +608,17 @@ impl Menus {
+                 ui.label(RichText::new("It changes with the next game started, or Reset.").weak());
+ 
+                 ui.separator();
++                }
++                if section.is_none() || section == Some(3) {
+                 ui.heading("Sound");
+                 ui.add(egui::Slider::new(&mut settings.volume, 0.0..=1.0).text("Volume").show_value(false));
+                 ui.checkbox(&mut settings.mute, "Mute");
+ 
+                 ui.separator();
++                }
++                if section.is_none() || section == Some(4) {
                  ui.heading("Interface");
 -                ui.checkbox(&mut settings.show_fps, "Show the frame rate");
 +                ui.checkbox(&mut settings.show_fps, "Show FPS, average frame time and CPU mode");
                  ui.horizontal(|ui| {
                      ui.label("Library background");
                      match &settings.background {
-@@ -1136,6 +972,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
+@@ -803,6 +641,8 @@ impl Menus {
+ 
+ 
+                 ui.separator();
++                }
++                if section.is_none() || section == Some(5) {
+                 ui.heading("Controls");
+                 egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+                     for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
+@@ -824,6 +664,8 @@ impl Menus {
+                 ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
+ 
+                 ui.separator();
++                }
++                if section.is_none() || section == Some(6) {
+                 ui.heading("Controller");
+                 egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+                     for (i, (name, button)) in settings.pad.all_mut().into_iter().enumerate() {
+@@ -843,6 +685,23 @@ impl Menus {
+                     settings.pad = PadButtons::default();
+                     self.rebinding_pad = None;
+                 }
++                }
++    }
++
++    pub fn settings(&mut self, ctx: &egui::Context, settings: &mut Settings, own: bool) -> Vec<Action> {
++        let mut actions = Vec::new();
++        let before = settings.clone();
++        let mut open = self.settings_open;
++        // taller than a screen has room for, so it scrolls, and it can be dragged to any size that fits
++        let room = ctx.content_rect().height() - 16.0;
++        egui::Window::new("Settings")
++            .id(egui::Id::new("settings"))
++            .open(&mut open)
++            .vscroll(true)
++            .default_size([460.0, room])
++            .max_height(room)
++            .show(ctx, |ui| {
++                self.settings_body(ui, settings, own, None, &mut actions);
+             });
+         self.settings_open = open;
+         if !open {
+@@ -1119,8 +978,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
+ 
+ /// what runs the game's code
+ fn code(ui: &mut egui::Ui, recompiled: &mut bool) {
+-    ui.radio_value(recompiled, true, "Recompiled code when there is some");
+-    ui.radio_value(recompiled, false, "Interpreter only");
++    *recompiled = true;
++    ui.label("Native AOT only");
+ }
+ 
+ /// a line a GameOverlay keeps over the game, in the bottom right corner
+@@ -1136,6 +995,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
  }
  
  /// the games that aren't recompiling or waiting to, each once, the same game being in the folder twice as a .3ds and a .cci say

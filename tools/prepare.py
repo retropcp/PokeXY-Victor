@@ -53,13 +53,18 @@ def main():
     git("config", "core.autocrlf", "false")
     git("fetch", "--depth=1", URL, REV)
     git("checkout", "--detach", REV)
-    patch = str(ROOT / "tools/victor.patch")
+    patch = str(ROOT / "patches/runtime.patch")
     git("apply", "--check", patch)
     git("apply", patch)
     git("diff", "--check")
     quiet_compiler()
-    shutil.copy(ROOT / "tools/victor.rs", TREE / "crates/zakuro/src")
-    shader = (ROOT / "tools/easu.glsl").read_text()
+    app = TREE / "crates/zakuro"
+    for source in (ROOT / "src/launcher").glob("*.rs"):
+        shutil.copy(source, app / "src")
+    for scene in (ROOT / "assets/scenes").glob("*.png"):
+        shutil.copy(scene, app)
+    shutil.copy(ROOT / "assets/fonts/Baloo2-SemiBold.ttf", app)
+    shader = (ROOT / "src/graphics/easu.glsl").read_text()
     gpu = TREE / "crates/zakuro-gpu"
     for path, mode, bounds in [
         (gpu / "shaders/present.frag", "crop.mode", "bounds"),

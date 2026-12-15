@@ -77,6 +77,8 @@ jobs:
       - name: Test touchscreen placement
         working-directory: runtime
         run: cargo test --locked --release -p zakuro-gpu --lib victor_docks
+      - name: Bundle verified Zig and test its C compiler
+        run: python tools/build/bundle_zig.py
       - name: Smoke test and package Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -88,10 +90,15 @@ jobs:
           $smoke = Start-Process -FilePath ./PokeXY-Victor.exe -ArgumentList "--test-pattern --headless 1 --mute" -Wait -PassThru -WindowStyle Hidden
           if ($smoke.ExitCode) { exit $smoke.ExitCode }
           Copy-Item runtime/LICENSE LICENSE-Zakuro
-          Compress-Archive -Path PokeXY-Victor.exe, README.md, LICENSE, LICENSE-Zakuro, LICENSE-FidelityFX, assets/victor.ico -DestinationPath PokeXY-Victor-Windows-x64.zip
+          7z a -tzip -mx=3 PokeXY-Victor-Windows-x64.zip PokeXY-Victor.exe README.md LICENSE LICENSE-Zakuro LICENSE-FidelityFX LICENSE-Baloo2.txt assets/victor.ico zig
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: runner.os == 'Windows'
+        with:
+          name: windows-app-only
+          path: PokeXY-Victor.exe
       - name: Render setup on a virtual display
         if: runner.os == 'Linux'
-        run: xvfb-run -a -s "-screen 0 1100x720x24" bash tools/check-launcher.sh
+        run: xvfb-run -a -s "-screen 0 1280x720x24" bash tools/check-launcher.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: runner.os == 'Linux'
         with:
@@ -103,7 +110,7 @@ jobs:
           cp runtime/target/release/zakuro PokeXY-Victor
           ./PokeXY-Victor --test-pattern --headless 1 --mute
           cp runtime/LICENSE LICENSE-Zakuro
-          tar czf PokeXY-Victor-Linux-x64.tar.gz PokeXY-Victor README.md LICENSE LICENSE-Zakuro LICENSE-FidelityFX assets/victor.png
+          tar czf PokeXY-Victor-Linux-x64.tar.gz PokeXY-Victor README.md LICENSE LICENSE-Zakuro LICENSE-FidelityFX LICENSE-Baloo2.txt assets/victor.png zig
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: PokeXY-Victor-${{ runner.os }}-x64
