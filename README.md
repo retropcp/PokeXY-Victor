@@ -8,7 +8,7 @@ No game files are included. Playability has yet to be verified.
 
 ## Development build
 
-[Windows and Linux builds](https://github.com/retropcp/PokeXY-Victor/actions/workflows/build.yml) package a customized Zakuro runtime with the 3dsrecomp compiler. Download the artifact for your platform from a successful run and extract both archives. Launch PokeXY-Victor.
+[Windows and Linux builds](https://github.com/retropcp/PokeXY-Victor/actions/workflows/build.yml) package a customized Zakuro runtime with the 3dsrecomp compiler. Download the artifact for your platform from a successful run and extract both archives. Launch PokeXY-Victor. Linux needs ALSA, udev, graphics drivers and, on X11, libxkbcommon-x11-0.
 
 ## Setup
 
