@@ -1,3 +1,90 @@
+diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
+index b60cb43..3004d4a 100644
+--- a/crates/zakuro-gpu/src/backend/mod.rs
++++ b/crates/zakuro-gpu/src/backend/mod.rs
+@@ -98,6 +98,9 @@ pub enum ScreenLayout {
+     BottomOnly,
+     /// the top screen big, the bottom one small at its lower right
+     LargeTop,
++    DockLeftTop,
++    DockLeftBottom,
++    DockRightTop,
+ }
+ 
+ /// the orientation of both screens, north is up
+@@ -134,6 +137,7 @@ pub enum ScreenFilter {
+     Smooth,
+     /// whole pixels kept sharp and blended only where two meet, so a screen scaled by an odd amount stays crisp w/o stairs
+     Sharp,
++    Fsr,
+     /// every pixel a square of the nearest one
+     Pixels,
+ }
+@@ -145,6 +149,7 @@ impl ScreenFilter {
+             ScreenFilter::Smooth => 0,
+             ScreenFilter::Pixels => 1,
+             ScreenFilter::Sharp => 2,
++            ScreenFilter::Fsr => 3,
+         }
+     }
+ }
+@@ -162,7 +167,7 @@ impl ScreenLayout {
+             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
+             ScreenLayout::TopOnly => (top_width, 240.0),
+             ScreenLayout::BottomOnly => (320.0, 240.0),
+-            ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
++            ScreenLayout::DockLeftTop | ScreenLayout::DockLeftBottom | ScreenLayout::DockRightTop | ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
+         }
+     }
+ }
+@@ -190,8 +195,10 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+         scale = scale.floor();
+     }
+ 
++    let left = matches!(arrangement, ScreenLayout::DockLeftTop | ScreenLayout::DockLeftBottom);
++    let upper = matches!(arrangement, ScreenLayout::DockLeftTop | ScreenLayout::DockRightTop);
+     let top = (arrangement != ScreenLayout::BottomOnly).then_some(Viewport {
+-        x: 0.0,
++        x: if left { LARGE_TOP_BOTTOM.0 as f32 * scale } else { 0.0 },
+         y: 0.0,
+         width: top_w * scale,
+         height: 240.0 * scale,
+@@ -210,14 +217,14 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+             width: 320.0 * scale,
+             height: 240.0 * scale,
+         }),
+-        ScreenLayout::LargeTop => {
++        ScreenLayout::DockLeftTop | ScreenLayout::DockLeftBottom | ScreenLayout::DockRightTop | ScreenLayout::LargeTop => {
+             // half the top screen's scale, a whole number of it when the
+             // screens are scaled by whole numbers
+             let half = (LARGE_TOP_BOTTOM.0 as f32 / 320.0) * scale;
+             let small = if integer && half >= 1.0 { half.floor() } else { half };
+             Some(Viewport {
+-                x: top_w * scale,
+-                y: 240.0 * scale - 240.0 * small,
++                x: if left { 0.0 } else { top_w * scale },
++                y: if upper { 0.0 } else { 240.0 * (scale - small) },
+                 width: 320.0 * small,
+                 height: 240.0 * small,
+             })
+@@ -382,6 +389,17 @@ mod tests {
+         (viewport.x, viewport.y, viewport.width, viewport.height)
+     }
+ 
++    #[test]
++    fn victor_docks_preserve_touch_rect() {
++        for (mode, x, y) in [(ScreenLayout::DockLeftTop, 0., 0.), (ScreenLayout::DockLeftBottom, 0., 240.),
++            (ScreenLayout::DockRightTop, 800., 0.), (ScreenLayout::LargeTop, 800., 240.)] {
++            let (a, b) = layout(1120, 480, mode, ScreenOrientation::North, 400., false);
++            let (a, b) = (a.unwrap(), b.unwrap());
++            assert_eq!((b.x,b.y,b.width,b.height), (x,y,320.,240.));
++            assert!(a.x + a.width <= b.x || b.x + b.width <= a.x);
++        }
++    }
++
+     #[test]
+     fn layout_keeps_the_aspect_ratio_and_centers() {
+         // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro/build.rs b/crates/zakuro/build.rs
 index fbee7cd..d6fa437 100644
 --- a/crates/zakuro/build.rs
@@ -20,7 +107,7 @@ index fbee7cd..d6fa437 100644
          match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
              Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{stack}"),
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..2ea23e8 100644
+index 301e984..df560f4 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -36,7 +123,16 @@ index 301e984..2ea23e8 100644
  mod menus;
  mod microphone;
  mod present;
-@@ -211,7 +217,7 @@ fn default_data_dir() -> Option<PathBuf> {
+@@ -125,6 +131,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         cursor: (0.0, 0.0),
+         last_title_update: Instant::now(),
+         next_frame: Instant::now(),
++        alternate: false,
++        display_fps: 0.,
+         skipped: 0,
+         shown: 0,
+         spent: Spent::default(),
+@@ -211,7 +219,7 @@ fn default_data_dir() -> Option<PathBuf> {
      } else {
          var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
      };
@@ -45,17 +141,91 @@ index 301e984..2ea23e8 100644
  }
  
  /// how long ago a state was saved, like a person would say it
-@@ -527,7 +533,8 @@ impl ApplicationHandler for App {
+@@ -433,6 +441,8 @@ struct App {
+     /// frames run to a schedule instead of one after another,
+     /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
+     next_frame: Instant,
++    alternate: bool,
++    display_fps: f32,
+     /// frames in a row not shown while catching up
+     skipped: u32,
+     /// frames shown since the title was last updated
+@@ -526,8 +536,9 @@ impl ApplicationHandler for App {
+             return;
          }
  
-         let size = self.window_size();
+-        let size = self.window_size();
 -        let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
++        let size = winit::dpi::LogicalSize::new(1000., 640.);
 +        let mut attributes = Window::default_attributes().with_title("PokeXY-Victor")
 +            .with_window_icon(victor_icon()).with_inner_size(size);
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
          }
-@@ -1424,8 +1431,8 @@ impl App {
+@@ -859,7 +870,11 @@ impl App {
+                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
+                 }
+                 KeyCode::F9 => self.set_layout(self.active.layout.next()),
+-                KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
++                KeyCode::F10 if self.game.is_some() => {
++                    // Keep the outer window fixed and reuse the same viewports for touch.
++                    self.layout = if self.layout == Screens::TopOnly { self.settings.dock } else { Screens::TopOnly };
++                    if let Some(backend) = &mut self.backend { backend.set_layout(self.layout.screens()); }
++                }
+                 KeyCode::F11 => self.toggle_fullscreen(),
+                 KeyCode::F5 if self.game.is_some() => self.save_state(),
+                 KeyCode::F8 if self.game.is_some() => self.load_state(),
+@@ -1181,6 +1196,9 @@ impl App {
+ 
+     fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+         match action {
++            Action::Logs => {
++                if let Some(dir) = &self.data_dir { show_folder(&dir.join("logs")); }
++            }
+             Action::Play(path) => {
+                 if let Err(error) = self.play(&path) {
+                     self.menus.message = Some(error);
+@@ -1397,7 +1415,9 @@ impl App {
+         // fast forward shows them at the console's frame rate, waiting on the display for no more
+         let behind = Instant::now() > self.next_frame;
+         let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+-        let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
++        let hz = if playing && !fast { self.settings.display_hz } else { 60 };
++        self.alternate = !self.alternate;
++        let unshown = if hz == 30 && self.alternate { true } else if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+         if unshown {
+             self.skipped += 1;
+         } else {
+@@ -1407,25 +1427,33 @@ impl App {
+             // the next one a frame later, or right away after falling behind, at the console's rate on average
+             self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
+             self.spent.showing.add(start.elapsed());
+-            self.shown += 1;
++            // A second presentation is optional. Never run another CPU tick for it.
++            if hz == 120 && Instant::now() < self.next_frame - FRAME_TIME / 2 {
++                std::thread::sleep((self.next_frame - FRAME_TIME / 2).saturating_duration_since(Instant::now()));
++                if Instant::now() < self.next_frame && self.game.is_some() {
++                    self.present(event_loop);
++                }
++            }
+         }
+ 
+         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
+             let shown = self.shown as f32 / self.last_title_update.elapsed().as_secs_f32();
++            self.display_fps = shown;
+             self.shown = 0;
+             self.last_title_update = Instant::now();
+             if let Some(game) = &self.game {
+                 let Spent { emulating, showing } = std::mem::take(&mut self.spent);
+-                log::debug!(
+-                    target: "zakuro::fps",
+-                    "{:.1} frames emulated and {shown:.1} shown a second, emulating took {emulating}, showing {showing}",
++                log::info!(
++                    target: "victor::fps",
++                    "{shown:.1} FPS, {:.2} ms per presentation, {:.1} system ticks/s, CPU {emulating}, presenter {showing}",
++                    1000.0 / shown.max(0.001),
+                     game.fps
+                 );
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -66,103 +236,463 @@ index 301e984..2ea23e8 100644
                  };
                  window.set_title(&title);
              }
+@@ -1685,7 +1713,7 @@ impl App {
+         let program_id = self.program_id();
+         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
+         let show_fps = self.settings.show_fps;
+-        let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
++        let game = self.game.as_ref().map(|game| (game.name.clone(), self.display_fps, game.system.recompiled.is_some()));
+         let fast = self.fast_forwarding;
+         let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
+         let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
+@@ -1759,7 +1787,8 @@ impl App {
+             &overlay,
+         );
+         match result {
+-            Ok(()) | Err(PresentError::OutOfDate) => {}
++            Ok(()) => self.shown += 1,
++            Err(PresentError::OutOfDate) => {}
+             Err(error) => {
+                 log::error!("presentation failed: {error}");
+                 event_loop.exit();
+diff --git a/crates/zakuro/src/main.rs b/crates/zakuro/src/main.rs
+index 8a5163d..1469bdf 100644
+--- a/crates/zakuro/src/main.rs
++++ b/crates/zakuro/src/main.rs
+@@ -1,3 +1,5 @@
++#![cfg_attr(windows, windows_subsystem = "windows")]
++
+ fn main() {
+     zakuro::run(None);
+ }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..faf265e 100644
+index d3478f8..b9ee59c 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -15,6 +15,18 @@ use crate::settings::{
+@@ -15,6 +15,8 @@ use crate::settings::{
      game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
  };
  
-+fn matches_title(name: &str, id: u64, query: &str) -> bool {
-+    query.is_empty() || name.to_lowercase().contains(query) || format!("{id:016x}").contains(query)
-+}
-+
-+#[test]
-+fn victor_library_search() {
-+    assert!(matches_title("Café", 0xab, "fé"));
-+    assert!(matches_title("Demo", 0xab, "000ab"));
-+    assert!(matches_title("Demo", 0xab, ""));
-+    assert!(!matches_title("Demo", 0xab, "other"));
-+}
++include!("victor.rs");
 +
  /// what the user asked for
  #[derive(Debug, Clone, PartialEq)]
  pub enum Action {
-@@ -67,6 +79,8 @@ pub enum Action {
+@@ -47,6 +49,7 @@ pub enum Action {
+     Resume,
+     Reset,
+     Library,
++    Logs,
+     Fullscreen,
+     /// copy what a report on the game needs
+     CopyReport,
+@@ -67,6 +70,7 @@ pub enum Action {
  
  #[derive(Default)]
  pub struct Menus {
-+    updated_only: bool,
-+    library_query: String,
++    selected: u64,
      /// the menu over a running game
      pub menu_open: bool,
      /// the cheats window, and the cheat being written in it
-@@ -213,7 +227,8 @@ impl Menus {
-         egui::Panel::top("library bar").show(ui, |ui| {
-             ui.add_space(6.0);
-             ui.horizontal(|ui| {
+@@ -97,7 +101,6 @@ pub struct Menus {
+     typing: Option<(Request, String)>,
+     /// the library's games to recompile once the player agrees to download a compiler for them
+     pub compiler_offer: Option<Vec<Wanted>>,
+-    icons: HashMap<PathBuf, egui::TextureHandle>,
+     background: Background,
+ }
+ 
+@@ -204,185 +207,6 @@ impl Menus {
+         self.menu_open || self.settings_open || self.game_settings.is_some()
+     }
+ 
+-    /// the library, filling the window, waiting are the games waiting for their turn to recompile
+-    pub fn library(&mut self, ui: &mut egui::Ui, library: &Library, settings: &Settings, jobs: &[Job], waiting: &[Wanted]) -> Vec<Action> {
+-        let mut actions = Vec::new();
+-        if library.changed {
+-            self.icons.clear();
+-        }
+-        egui::Panel::top("library bar").show(ui, |ui| {
+-            ui.add_space(6.0);
+-            ui.horizontal(|ui| {
 -                ui.heading("Zakuro");
-+                ui.heading(RichText::new("PokeXY-Victor").color(Color32::from_rgb(89, 191, 255)))
-+                    .on_hover_text("Powered by Zakuro and 3dsrecomp by fearkov");
-                 ui.separator();
-                 match &settings.games {
-                     Some(folder) => ui.label(folder.display().to_string()),
-@@ -264,7 +279,10 @@ impl Menus {
-             if settings.games.is_none() {
-                 ui.vertical_centered(|ui| {
-                     ui.add_space(ui.available_height() / 3.0);
+-                ui.separator();
+-                match &settings.games {
+-                    Some(folder) => ui.label(folder.display().to_string()),
+-                    None => ui.label(RichText::new("no games folder yet").weak()),
+-                };
+-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+-                    if ui.button("Settings").clicked() {
+-                        self.settings_open = true;
+-                    }
+-                    if ui.button("Multiplayer").clicked() {
+-                        self.multiplayer_open = true;
+-                    }
+-                    if ui.add_enabled(settings.games.is_some(), egui::Button::new("Refresh")).clicked() {
+-                        actions.push(Action::Rescan);
+-                    }
+-                    if ui.button("Choose folder…").clicked() {
+-                        actions.push(Action::ChooseFolder);
+-                    }
+-                    let outdated = idle(library.games.iter().filter(|game| game.outdated).map(Game::wanted), jobs, waiting);
+-                    if !outdated.is_empty() {
+-                        let recompile = ui.button(format!("Recompile outdated ({})", outdated.len())).on_hover_text(
+-                            "These games were recompiled by an older version of Zakuro. Recompiling them again gives them its improvements. They go one at a time, around ten minutes each, and games can be played meanwhile.",
+-                        );
+-                        if recompile.clicked() {
+-                            actions.push(Action::Recompile(outdated));
+-                        }
+-                    }
+-                    if !waiting.is_empty() && ui.button(format!("Cancel the {} waiting", waiting.len())).on_hover_text("The game recompiling now carries on.").clicked() {
+-                        actions.push(Action::CancelWaiting);
+-                    }
+-                });
+-            });
+-            ui.add_space(6.0);
+-        });
+-        let background = match self.background.get(ui.ctx(), settings.background.as_deref()) {
+-            Ok(texture) => texture.map(|texture| (texture.id(), texture.size())),
+-            Err(error) => {
+-                self.message = Some(error);
+-                None
+-            }
+-        };
+-        egui::CentralPanel::default().show(ui, |ui| {
+-            if let Some((texture, size)) = background {
+-                let area = ui.clip_rect();
+-                let alpha = (settings.background_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+-                ui.painter().image(texture, area, cover(area.size(), size), Color32::from_white_alpha(alpha));
+-            }
+-            if settings.games.is_none() {
+-                ui.vertical_centered(|ui| {
+-                    ui.add_space(ui.available_height() / 3.0);
 -                    ui.label("Pick the folder your games are in to see them here.");
-+                    ui.heading("Set up your 3DS library");
-+                    ui.label("Choose a folder containing your decrypted titles and their matching updates.");
-+                    ui.label("Recompile builds native code on this computer. Play uses the available code.");
-+                    ui.add_space(12.0);
-                     if ui.button("Choose folder…").clicked() {
-                         actions.push(Action::ChooseFolder);
-                     }
-@@ -282,8 +300,24 @@ impl Menus {
-                 ui.label("No .3ds, .cci, .cxi or .cia files in that folder.");
-                 return;
-             }
-+            ui.horizontal_wrapped(|ui| {
-+                ui.add(egui::TextEdit::singleline(&mut self.library_query).hint_text("Search title or ID"));
-+                ui.checkbox(&mut self.updated_only, "With update");
-+                if ui.button("Clear").clicked() {
-+                    self.library_query.clear();
-+                    self.updated_only = false;
-+                }
-+            });
-+            let query = self.library_query.trim().to_lowercase();
-+            let visible: Vec<_> = library.games.iter().filter(|game| {
-+                (!self.updated_only || game.update.is_some())
-+                    && matches_title(&game.name, game.program_id, &query)
-+            }).collect();
-+            let compiled = visible.iter().filter(|g| g.recompiled && !g.outdated).count();
-+            ui.label(RichText::new(format!("{} of {} titles shown  /  {} recompiled  /  Zakuro + 3dsrecomp",
-+                visible.len(), library.games.len(), compiled)).weak());
-             egui::ScrollArea::vertical().show(ui, |ui| {
+-                    if ui.button("Choose folder…").clicked() {
+-                        actions.push(Action::ChooseFolder);
+-                    }
+-                });
+-                return;
+-            }
+-            if library.is_scanning() {
+-                ui.horizontal(|ui| {
+-                    ui.spinner();
+-                    ui.label("Looking for games…");
+-                });
+-                return;
+-            }
+-            if library.games.is_empty() {
+-                ui.label("No .3ds, .cci, .cxi or .cia files in that folder.");
+-                return;
+-            }
+-            egui::ScrollArea::vertical().show(ui, |ui| {
 -                for game in &library.games {
-+                for game in visible {
-                     let job = jobs.iter().find(|job| job.program_id == game.program_id);
-                     // over a picture, each game gets a backing to keep it readable
-                     let mut frame = egui::Frame::group(ui.style());
-@@ -331,7 +365,10 @@ impl Menus {
-                                     }
-                                     if let Some(update) = &game.update {
-                                         let version = zakuro_fs::version_name(update.version);
+-                    let job = jobs.iter().find(|job| job.program_id == game.program_id);
+-                    // over a picture, each game gets a backing to keep it readable
+-                    let mut frame = egui::Frame::group(ui.style());
+-                    if background.is_some() {
+-                        frame = frame.fill(ui.visuals().panel_fill.gamma_multiply(0.85));
+-                    }
+-                    frame.show(ui, |ui| {
+-                        ui.set_width(ui.available_width());
+-                        ui.horizontal(|ui| {
+-                            let icon = game.icon.as_ref().map(|pixels| {
+-                                self.icons.entry(game.path.clone()).or_insert_with(|| {
+-                                    let image = egui::ColorImage::from_rgba_unmultiplied([ICON_SIZE, ICON_SIZE], pixels);
+-                                    ui.ctx().load_texture(game.path.display().to_string(), image, egui::TextureOptions::LINEAR)
+-                                })
+-                            });
+-                            match icon {
+-                                Some(texture) => {
+-                                    ui.add(egui::Image::new(&*texture).fit_to_exact_size(Vec2::splat(ICON_SIZE as f32)));
+-                                }
+-                                None => {
+-                                    ui.allocate_space(Vec2::splat(ICON_SIZE as f32));
+-                                }
+-                            }
+-                            ui.vertical(|ui| {
+-                                ui.label(RichText::new(&game.name).strong().size(16.0));
+-                                if !game.publisher.is_empty() {
+-                                    ui.label(&game.publisher);
+-                                }
+-                                if let Some(problem) = &game.problem {
+-                                    ui.label(RichText::new(problem).color(Color32::from_rgb(230, 160, 80)));
+-                                    return;
+-                                }
+-                                ui.horizontal(|ui| {
+-                                    ui.label(RichText::new(format!("{:016X}", game.program_id)).weak().monospace());
+-                                    if game.outdated {
+-                                        ui.label(RichText::new("recompiled by an older version").color(Color32::from_rgb(220, 180, 100)));
+-                                    } else if game.recompiled {
+-                                        ui.label(RichText::new("recompiled").color(Color32::from_rgb(110, 200, 120)));
+-                                    }
+-                                    if game.modded {
+-                                        ui.label(RichText::new("mods").color(Color32::from_rgb(120, 170, 230)));
+-                                    }
+-                                    if settings.has_own(game.program_id) {
+-                                        ui.label(RichText::new("own settings").color(Color32::from_rgb(120, 170, 230)));
+-                                    }
+-                                    if let Some(update) = &game.update {
+-                                        let version = zakuro_fs::version_name(update.version);
 -                                        ui.label(RichText::new(format!("update {version}")).color(Color32::from_rgb(220, 180, 100)));
-+                                        ui.label(RichText::new(format!("update {version}")).color(Color32::from_rgb(220, 180, 100)))
-+                                            .on_hover_text(update.path.display().to_string());
-+                                    } else {
-+                                        ui.label(RichText::new("base only").weak());
-                                     }
-                                     if !game.dlc.is_empty() {
-                                         ui.label(RichText::new("DLC").color(Color32::from_rgb(220, 180, 100)));
+-                                    }
+-                                    if !game.dlc.is_empty() {
+-                                        ui.label(RichText::new("DLC").color(Color32::from_rgb(220, 180, 100)));
+-                                    }
+-                                });
+-                            });
+-                            if game.problem.is_some() {
+-                                return;
+-                            }
+-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+-                                if ui.button(RichText::new("▶ Play").size(15.0)).clicked() {
+-                                    actions.push(Action::Play(game.path.clone()));
+-                                }
+-                                match job {
+-                                    Some(job) if !job.stage().finished() => {
+-                                        if ui.button("Cancel").clicked() {
+-                                            actions.push(Action::CancelRecompile(job.program_id));
+-                                        }
+-                                        progress(ui, job);
+-                                    }
+-                                    _ if waiting.iter().any(|wanted| wanted.program_id == game.program_id) => {
+-                                        if ui.button("Cancel").clicked() {
+-                                            actions.push(Action::CancelRecompile(game.program_id));
+-                                        }
+-                                        ui.label(RichText::new("waiting to recompile").weak());
+-                                    }
+-                                    _ => {
+-                                        let label = if game.recompiled { "Recompile again" } else { "Recompile" };
+-                                        if ui.button(label).on_hover_text("Turn the game's code into native code with 3dsrecomp, which makes it run faster. It takes around ten minutes and needs a C compiler, gcc or clang, or Zig, which Zakuro offers to download when the computer has neither.").clicked() {
+-                                            actions.push(Action::Recompile(vec![game.wanted()]));
+-                                        }
+-                                        if let Some(Stage::Failed(error)) = job.map(Job::stage) {
+-                                            ui.label(RichText::new(format!("failed, {error}")).color(Color32::LIGHT_RED));
+-                                        }
+-                                    }
+-                                }
+-                                if ui.button("Mods").on_hover_text("Open the game's mods folder. Files put in its romfs folder replace the game's, the way Luma3DS and Citra take mods, and a texture pack made for Citra or Azahar goes in its textures folder.").clicked() {
+-                                    actions.push(Action::Mods(game.program_id));
+-                                }
+-                                if ui.button("Settings").on_hover_text("What this game has of its own, over the general settings.").clicked() {
+-                                    self.game_settings = Some((game.program_id, game.name.clone()));
+-                                }
+-                            });
+-                        });
+-                    });
+-                }
+-            });
+-        });
+-        actions
+-    }
+-
+     /// what goes over a running game, the menu when it's open and the frame rate when asked for
+     #[allow(clippy::too_many_arguments)]
+     pub fn game(
+@@ -424,11 +248,11 @@ impl Menus {
+                     });
+                 });
+         }
+-        if let Some(fps) = fps {
++        if let Some(fps) = fps.filter(|v| *v > 0.) {
+             // clicks go thru to the screen under it
+             egui::Area::new(egui::Id::new("fps")).fixed_pos(egui::pos2(8.0, 8.0)).interactable(false).show(&ctx, |ui| {
+                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+-                    ui.label(RichText::new(format!("{fps:.0} fps")).monospace());
++                    ui.label(RichText::new(format!("{fps:.1} FPS  /  {:.2} ms  /  {}", 1000. / fps.max(0.001), if recompiled { "AOT" } else { "CPU" })).monospace());
+                 });
+             });
+         }
+@@ -724,6 +548,18 @@ impl Menus {
+                 });
+                 let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
+                 ui.add_enabled_ui(interpolates, |ui| interpolation(ui, &mut settings.frame_interpolation));
++                ui.horizontal(|ui| {
++                    ui.label("Presentation rate");
++                    for rate in [30, 60, 120] {
++                        ui.selectable_value(&mut settings.display_hz, rate, format!("{rate} Hz"));
++                    }
++                });
++                ui.small("120 Hz repeats frames when time permits. The 3DS clock stays at 1x.");
++                egui::ComboBox::from_label("Touch screen position (F10)").selected_text(settings.dock.name()).show_ui(ui, |ui| {
++                    for dock in [Screens::DockLeftTop, Screens::DockRightTop, Screens::DockLeftBottom, Screens::LargeTop] {
++                        ui.selectable_value(&mut settings.dock, dock, dock.name());
++                    }
++                });
+                 window_scale(ui, &mut settings.scale);
+                 screens(ui, &mut settings.layout);
+                 rotation(ui, &mut settings.orientation);
+@@ -737,7 +573,7 @@ impl Menus {
+                 ui.checkbox(&mut settings.swap_eyes, "Swap eyes")
+                     .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
+                 ui.label(
+-                    RichText::new("F9 switches them while playing, F10 between the top and the bottom screen alone.").weak(),
++                    RichText::new("F10 toggles the touch screen. F9 cycles layouts. F11 toggles fullscreen.").weak(),
+                 );
+                 ui.label(RichText::new("The presenter changes the next time Zakuro starts, the 3D with the next game.").weak());
+ 
+@@ -780,7 +616,7 @@ impl Menus {
+ 
+                 ui.separator();
+                 ui.heading("Interface");
+-                ui.checkbox(&mut settings.show_fps, "Show the frame rate");
++                ui.checkbox(&mut settings.show_fps, "Show FPS, average frame time and CPU mode");
+                 ui.horizontal(|ui| {
+                     ui.label("Library background");
+                     match &settings.background {
+diff --git a/crates/zakuro/src/report.rs b/crates/zakuro/src/report.rs
+index becb927..4023b51 100644
+--- a/crates/zakuro/src/report.rs
++++ b/crates/zakuro/src/report.rs
+@@ -110,9 +110,10 @@ fn device(message: &str) -> Option<String> {
+ 
+ /// writes the log to zakuro.log in the data folder from now on, starting w/ what was logged b4, the last run's stays as zakuro.previous.log
+ pub fn to_file(dir: &Path) {
+-    let path = dir.join("zakuro.log");
+-    let _ = std::fs::create_dir_all(dir);
+-    let _ = std::fs::rename(&path, dir.join("zakuro.previous.log"));
++    let dir = dir.join("logs");
++    let path = dir.join("victor.log");
++    let _ = std::fs::create_dir_all(&dir);
++    let _ = std::fs::rename(&path, dir.join("victor.previous.log"));
+     let Ok(mut file) = File::create(&path) else { return };
+     let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
+     for line in &sink.recent {
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..470ec3c 100644
+index 5f8d429..bd54107 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
-@@ -742,7 +742,7 @@ fn path() -> Option<PathBuf> {
+@@ -20,16 +20,19 @@ pub enum Renderer {
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case")]
+ pub enum Screens {
+-    #[default]
+     Stacked,
+     SideBySide,
++    #[default]
+     TopOnly,
++    DockLeftTop,
++    DockLeftBottom,
++    DockRightTop,
+     BottomOnly,
+     LargeTop,
+ }
+ 
+ impl Screens {
+-    pub const ALL: [Screens; 5] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
++    pub const ALL: [Screens; 8] = [Screens::DockLeftTop, Screens::DockLeftBottom, Screens::DockRightTop, Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
+ 
+     pub fn name(self) -> &'static str {
+         match self {
+@@ -37,7 +40,10 @@ impl Screens {
+             Screens::SideBySide => "Screens side by side",
+             Screens::TopOnly => "Top screen only",
+             Screens::BottomOnly => "Bottom screen only",
+-            Screens::LargeTop => "Big top screen, small bottom one",
++            Screens::LargeTop => "Dock bottom right",
++            Screens::DockLeftTop => "Dock top left",
++            Screens::DockLeftBottom => "Dock bottom left",
++            Screens::DockRightTop => "Dock top right",
+         }
+     }
+ 
+@@ -48,6 +54,9 @@ impl Screens {
+             Screens::TopOnly => ScreenLayout::TopOnly,
+             Screens::BottomOnly => ScreenLayout::BottomOnly,
+             Screens::LargeTop => ScreenLayout::LargeTop,
++            Screens::DockLeftTop => ScreenLayout::DockLeftTop,
++            Screens::DockLeftBottom => ScreenLayout::DockLeftBottom,
++            Screens::DockRightTop => ScreenLayout::DockRightTop,
+         }
+     }
+ 
+@@ -106,14 +115,16 @@ pub enum Filter {
+     #[default]
+     Smooth,
+     Sharp,
++    Fsr,
+     Pixels,
+ }
+ 
+ impl Filter {
+-    pub const ALL: [Filter; 3] = [Filter::Smooth, Filter::Sharp, Filter::Pixels];
++    pub const ALL: [Filter; 4] = [Filter::Fsr, Filter::Smooth, Filter::Sharp, Filter::Pixels];
+ 
+     pub fn name(self) -> &'static str {
+         match self {
++            Filter::Fsr => "FSR 1 (EASU)",
+             Filter::Smooth => "Smooth",
+             Filter::Sharp => "Sharp",
+             Filter::Pixels => "Pixels",
+@@ -123,6 +134,7 @@ impl Filter {
+     pub fn screens(self) -> zakuro_gpu::ScreenFilter {
+         match self {
+             Filter::Smooth => zakuro_gpu::ScreenFilter::Smooth,
++            Filter::Fsr => zakuro_gpu::ScreenFilter::Fsr,
+             Filter::Sharp => zakuro_gpu::ScreenFilter::Sharp,
+             Filter::Pixels => zakuro_gpu::ScreenFilter::Pixels,
+         }
+@@ -140,16 +152,18 @@ pub enum TopShape {
+     Console,
+     Wide16x9,
+     Wide21x9,
++    Wide32x9,
+ }
+ 
+ impl TopShape {
+-    pub const ALL: [TopShape; 3] = [TopShape::Console, TopShape::Wide16x9, TopShape::Wide21x9];
++    pub const ALL: [TopShape; 4] = [TopShape::Wide32x9, TopShape::Console, TopShape::Wide16x9, TopShape::Wide21x9];
+ 
+     pub fn name(self) -> &'static str {
+         match self {
+             TopShape::Console => "The console's, 5:3",
+             TopShape::Wide16x9 => "16:9",
+             TopShape::Wide21x9 => "21:9",
++            TopShape::Wide32x9 => "32:9",
+         }
+     }
+ 
+@@ -159,6 +173,7 @@ impl TopShape {
+             TopShape::Console => 400.0,
+             TopShape::Wide16x9 => 240.0 * 16.0 / 9.0,
+             TopShape::Wide21x9 => 560.0,
++            TopShape::Wide32x9 => 240.0 * 32.0 / 9.0,
+         }
+     }
+ }
+@@ -524,6 +539,8 @@ pub struct GameSettings {
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ #[serde(default)]
+ pub struct Settings {
++    pub dock: Screens,
++    pub display_hz: u32,
+     /// the folder the library lists games from
+     pub games: Option<PathBuf>,
+     /// the console's system language, titles pick their localized text and files by it
+@@ -602,10 +619,12 @@ impl Default for Settings {
+             hardware_rasterizer: true,
+             resolution: 3,
+             texture_packs: true,
+-            frame_interpolation: false,
++            frame_interpolation: true,
+             recompiled: true,
+             scale: 2,
+-            layout: Screens::Stacked,
++            layout: Screens::TopOnly,
++            dock: Screens::LargeTop,
++            display_hz: 60,
+             orientation: Orientation::North,
+             filter: Filter::Smooth,
+             integer_scale: false,
+@@ -615,7 +634,7 @@ impl Default for Settings {
+             swap_eyes: false,
+             volume: 1.0,
+             mute: false,
+-            show_fps: false,
++            show_fps: true,
+             background: None,
+             background_opacity: 0.35,
+             keys: Keys::default(),
+@@ -742,7 +761,7 @@ fn path() -> Option<PathBuf> {
      } else {
          var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
      };
@@ -171,3 +701,60 @@ index 5f8d429..470ec3c 100644
  }
  
  #[cfg(test)]
+@@ -774,7 +793,7 @@ mod tests {
+         assert_eq!(settings.keys.a, KeyCode::KeyK);
+         assert_eq!(settings.keys.b, Keys::default().b);
+         assert_eq!(settings.scale, 2);
+-        assert_eq!(settings.layout, Screens::Stacked);
++        assert_eq!(settings.layout, Screens::TopOnly);
+     }
+ 
+     /// a game plays w/ what it has of its own and w/ the general settings in everything else, and no other game gets touched
+diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs
+index 5199c13..9a48144 100644
+--- a/crates/zakuro/src/zig.rs
++++ b/crates/zakuro/src/zig.rs
+@@ -3,6 +3,16 @@
+ 
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Stdio};
++
++fn quiet(program: &str) -> Command {
++    #[allow(unused_mut)]
++    let mut command = Command::new(program);
++    #[cfg(windows)] {
++        use std::os::windows::process::CommandExt;
++        command.creation_flags(0x08000000);
++    }
++    command
++}
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Duration;
+ 
+@@ -70,7 +80,7 @@ enum Fetcher {
+ impl Fetcher {
+     fn find() -> Option<Fetcher> {
+         let runs = |program: &str| {
+-            Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
++            quiet(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+         };
+         [Fetcher::Curl, Fetcher::Wget].into_iter().find(|fetcher| runs(fetcher.program()))
+     }
+@@ -84,7 +94,7 @@ impl Fetcher {
+ 
+     /// a command downloading url to path, or to its output w/o one, giving up after seconds
+     fn command(self, url: &str, path: Option<&Path>, seconds: u32) -> Command {
+-        let mut command = Command::new(self.program());
++        let mut command = quiet(self.program());
+         match self {
+             Fetcher::Curl => {
+                 command.args(["-fL", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", &seconds.to_string()]);
+@@ -227,7 +237,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
+     let _ = std::fs::remove_dir_all(&staging);
+     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+     let xz = archive.to_string_lossy().ends_with(".tar.xz.part");
+-    let status = Command::new("tar")
++    let status = quiet("tar")
+         .arg(if xz { "-xJf" } else { "-xf" })
+         .arg(archive)
+         .arg("-C")

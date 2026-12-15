@@ -23,6 +23,20 @@ def main():
     git("apply", "--check", patch)
     git("apply", patch)
     git("diff", "--check")
+    shutil.copy(ROOT / "tools/victor.rs", TREE / "crates/zakuro/src")
+    shader = (ROOT / "tools/easu.glsl").read_text()
+    gpu = TREE / "crates/zakuro-gpu"
+    for path, mode, bounds in [
+        (gpu / "shaders/present.frag", "crop.mode", "bounds"),
+        (gpu / "src/backend/gl.rs", "mode", "vec4(0.5 / size, 1.0 - 0.5 / size)"),
+    ]:
+        source = path.read_text(encoding="utf8")
+        anchor = "vec3 shown(sampler2D image"
+        branch = f"if ({mode} == 1)"
+        assert source.count(anchor) == source.count(branch) == 1
+        source = source.replace(anchor, shader + "\n" + anchor)
+        source = source.replace(branch, f"if ({mode} == 3) return easu(image, texel, size, {bounds});\n        " + branch)
+        path.write_text(source, encoding="utf8", newline="\n")
     for ext in ("png", "ico", "rc"):
         shutil.copy(ROOT / f"assets/victor.{ext}", TREE / "crates/zakuro")
 
