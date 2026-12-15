@@ -266,10 +266,23 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..b9ee59c 100644
+index d3478f8..2b3c949 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -15,6 +15,8 @@ use crate::settings::{
+@@ -4,17 +4,19 @@ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ use std::sync::mpsc::{channel, Receiver};
+ 
+-use egui::{Align, Color32, Layout, RichText, Vec2};
++use egui::{Color32, RichText, Vec2};
+ use winit::keyboard::KeyCode;
+ use zakuro_core::services::keyboard::Request;
+ 
+-use crate::library::{Game, Library, ICON_SIZE};
++use crate::library::{Library, ICON_SIZE};
+ use crate::recompile::{Job, Stage, Wanted};
+ use crate::gamepad::button_name;
+ use crate::settings::{
      game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
  };
  
@@ -539,6 +552,14 @@ index d3478f8..b9ee59c 100644
                  ui.horizontal(|ui| {
                      ui.label("Library background");
                      match &settings.background {
+@@ -1136,6 +972,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
+ }
+ 
+ /// the games that aren't recompiling or waiting to, each once, the same game being in the folder twice as a .3ds and a .cci say
++#[cfg(test)]
+ fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -> Vec<Wanted> {
+     let busy = |id: u64| waiting.iter().any(|wanted| wanted.program_id == id) || jobs.iter().any(|job| job.program_id == id && !job.stage().finished());
+     let mut idle: Vec<Wanted> = Vec::new();
 diff --git a/crates/zakuro/src/report.rs b/crates/zakuro/src/report.rs
 index becb927..4023b51 100644
 --- a/crates/zakuro/src/report.rs

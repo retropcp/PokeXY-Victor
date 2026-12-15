@@ -148,7 +148,7 @@ impl Menus {
                                 actions.push(Action::Recompile(vec![game.wanted()]));
                             }
                             if control(ui,"Mods",Glyph::Layers,103.,None) { actions.push(Action::Mods(game.program_id)); }
-                            if control(ui,"Game settings",Glyph::Settings,156.,None) { self.game_settings = Some(game.program_id); }
+                            if control(ui,"Game settings",Glyph::Settings,156.,None) { self.game_settings = Some((game.program_id,game.name.clone())); }
                         });
                     }
                 }

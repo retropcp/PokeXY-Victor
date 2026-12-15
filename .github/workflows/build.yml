@@ -82,8 +82,8 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item runtime/target/release/zakuro.exe PokeXY-Victor.exe
-          ./PokeXY-Victor.exe --test-pattern --headless 1 --mute
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $smoke = Start-Process -FilePath ./PokeXY-Victor.exe -ArgumentList "--test-pattern --headless 1 --mute" -Wait -PassThru -WindowStyle Hidden
+          if ($smoke.ExitCode) { exit $smoke.ExitCode }
           Copy-Item runtime/LICENSE LICENSE-Zakuro
           Compress-Archive -Path PokeXY-Victor.exe, README.md, LICENSE, LICENSE-Zakuro, LICENSE-FidelityFX, assets/victor.ico -DestinationPath PokeXY-Victor-Windows-x64.zip
       - name: Smoke test and package Linux
