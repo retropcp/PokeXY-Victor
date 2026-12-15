@@ -13,7 +13,7 @@ No game files are included. Playability has yet to be verified.
 ## Setup
 
 1. Choose a folder with a decrypted Pokémon X or Y base image (.3ds, .cci, .cxi or .cia) and the matching decrypted v1.5 update (.cia). Extracted RomFS directories alone are insufficient. The launcher shows X in blue and Y in red. If both are present, select the edition.
-2. Check the matched update. The highest matching internal version wins. The internal number can differ from the published version, so check your source. This build does not enforce v1.5.
+2. Check the matched update. The highest matching internal version wins. The launcher checks the [v1.5 title revisions](https://hax0kartik.github.io/3dsdb/static.html) before enabling compilation or play. X uses 5232 and Y uses 5216.
 3. Choose **Compile**. The bundled 3dsrecomp translates ARM32 code to C locally. Use an installed C compiler or accept the Zig download. Choose **Rebuild** after replacing an update or mod.
 4. Choose **Play**. Zakuro provides system services, graphics, sound and interpreter fallback. Vulkan builds and caches pipelines as shaders appear. There is no complete offline shader set.
 

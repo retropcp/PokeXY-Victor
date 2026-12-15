@@ -107,7 +107,7 @@ index fbee7cd..d6fa437 100644
          match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
              Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{stack}"),
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..df560f4 100644
+index 301e984..cc4b7fe 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -185,6 +185,15 @@ index 301e984..df560f4 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
+@@ -1206,7 +1224,7 @@ impl App {
+             }
+             Action::CancelWaiting => self.waiting.clear(),
+             Action::ChooseFolder => {
+-                if let Some(folder) = rfd::FileDialog::new().set_title("Where your games are").pick_folder() {
++                if let Some(folder) = rfd::FileDialog::new().set_title("Choose the decrypted game and update folder").pick_folder() {
+                     self.settings.games = Some(folder.clone());
+                     self.settings.save();
+                     self.library.scan(&folder);
 @@ -1397,7 +1415,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
@@ -579,7 +588,7 @@ index becb927..4023b51 100644
      let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
      for line in &sink.recent {
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..bd54107 100644
+index 5f8d429..a85fb33 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -20,16 +20,19 @@ pub enum Renderer {
@@ -713,7 +722,24 @@ index 5f8d429..bd54107 100644
              background: None,
              background_opacity: 0.35,
              keys: Keys::default(),
-@@ -742,7 +761,7 @@ fn path() -> Option<PathBuf> {
+@@ -703,7 +722,15 @@ impl Settings {
+     pub fn load() -> Settings {
+         let Some(path) = path() else { return Settings::default() };
+         match std::fs::read_to_string(&path) {
+-            Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
++            Ok(text) => toml::from_str::<Settings>(&text).map(|mut s| {
++                // Only migrate the old stacked default. Preserve custom and per-title layouts.
++                if !text.lines().any(|line| line.starts_with("display_hz =")) && s.layout == Screens::Stacked {
++                    s.layout = Screens::TopOnly;
++                    s.show_fps = true;
++                    s.frame_interpolation = true;
++                }
++                s
++            }).unwrap_or_else(|error| {
+                 // kept aside, the next save would write over it
+                 let aside = path.with_extension("toml.bad");
+                 let _ = std::fs::copy(&path, &aside);
+@@ -742,7 +769,7 @@ fn path() -> Option<PathBuf> {
      } else {
          var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
      };
@@ -722,7 +748,7 @@ index 5f8d429..bd54107 100644
  }
  
  #[cfg(test)]
-@@ -774,7 +793,7 @@ mod tests {
+@@ -774,7 +801,7 @@ mod tests {
          assert_eq!(settings.keys.a, KeyCode::KeyK);
          assert_eq!(settings.keys.b, Keys::default().b);
          assert_eq!(settings.scale, 2);

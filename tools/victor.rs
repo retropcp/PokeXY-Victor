@@ -15,10 +15,19 @@ fn edition(id: u64) -> Option<(&'static str, Color32)> {
     }
 }
 
+// Title metadata from https://hax0kartik.github.io/3dsdb/static.html
+fn is_v15(id: u64, version: u16) -> bool {
+    matches!((id, version), (X_ID, 5232) | (Y_ID, 5216))
+}
+
 #[test]
 fn victor_editions() {
     assert_eq!(edition(X_ID).unwrap().1, BLUE);
     assert_eq!(edition(Y_ID).unwrap().1, RED);
+    assert!(is_v15(X_ID, 5232));
+    assert!(is_v15(Y_ID, 5216));
+    assert!(!is_v15(Y_ID, 5232));
+    assert!(!is_v15(X_ID, 5216));
     assert!(edition(0).is_none());
     assert!(edition(0x0004_000e_0005_5e00).is_none());
 }
@@ -109,6 +118,7 @@ impl Menus {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(title).size(34.).strong().color(Color32::WHITE));
                     if games.len() > 1 {
+                        if self.selected == 0 { self.selected = games[0].program_id; }
                         for g in &games {
                             ui.selectable_value(&mut self.selected, g.program_id, edition(g.program_id).unwrap().0);
                         }
@@ -125,7 +135,13 @@ impl Menus {
                     let update = selected.and_then(|g| g.update.as_ref());
                     let ready = selected.is_some_and(|g| g.recompiled && !g.outdated);
                     check(ui, selected.is_some(), "Base game", &selected.map(|g| g.path.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Decrypted Pokémon X or Y  (.3ds, .cci, .cxi or .cia)".into()));
-                    check(ui, update.is_some(), "Update", &update.map(|u| format!("Matched {}  /  internal version {}  /  verify v1.5",u.path.file_name().unwrap_or_default().to_string_lossy(),zakuro_fs::version_name(u.version))).unwrap_or_else(|| "Matching decrypted v1.5 update (.cia)".into()));
+                    let matched = selected.zip(update).is_some_and(|(g,u)| is_v15(g.program_id,u.version));
+                    let detail = match update {
+                        Some(u) if matched => format!("v1.5   /   {}", u.path.file_name().unwrap_or_default().to_string_lossy()),
+                        Some(u) => format!("Found revision {}. Replace with the v1.5 update and refresh.", u.version),
+                        None => "Matching decrypted v1.5 update (.cia)".to_owned(),
+                    };
+                    check(ui, matched, "Update", &detail);
                     check(ui, ready, "Native code", if ready { "Installed locally. Rebuild after changing files." } else { "Compile once with a C compiler or the offered Zig download." });
                     ui.label(RichText::new("Vulkan compiles shaders during play and saves its pipeline cache locally.").color(SOFT));
                     if selected.is_none() && settings.games.is_some() {
@@ -133,7 +149,7 @@ impl Menus {
                         if let Some(reason) = library.games.iter().find_map(|g| g.problem.as_ref()) { ui.label(reason); }
                     }
                 });
-                if let Some(game) = selected {
+                if let Some(game) = selected.filter(|g| g.update.as_ref().is_some_and(|u| is_v15(g.program_id, u.version))) {
                     let job = jobs.iter().find(|j| j.program_id == game.program_id);
                     let busy = job.is_some_and(|j| !j.stage().finished()) || waiting.iter().any(|w| w.program_id == game.program_id);
                     if busy {

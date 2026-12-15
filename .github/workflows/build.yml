@@ -57,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev pkg-config fonts-noto-cjk
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config fonts-noto-cjk xvfb xauth imagemagick libgl1-mesa-dri
       - name: Locate Windows resource compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -82,10 +82,21 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item runtime/target/release/zakuro.exe PokeXY-Victor.exe
+          $image = [IO.File]::ReadAllBytes((Resolve-Path ./PokeXY-Victor.exe).Path)
+          $pe = [BitConverter]::ToInt32($image, 60)
+          if ([BitConverter]::ToUInt16($image, $pe + 92) -ne 2) { throw "Expected Windows GUI subsystem" }
           $smoke = Start-Process -FilePath ./PokeXY-Victor.exe -ArgumentList "--test-pattern --headless 1 --mute" -Wait -PassThru -WindowStyle Hidden
           if ($smoke.ExitCode) { exit $smoke.ExitCode }
           Copy-Item runtime/LICENSE LICENSE-Zakuro
           Compress-Archive -Path PokeXY-Victor.exe, README.md, LICENSE, LICENSE-Zakuro, LICENSE-FidelityFX, assets/victor.ico -DestinationPath PokeXY-Victor-Windows-x64.zip
+      - name: Render setup on a virtual display
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 1100x720x24" bash tools/check-launcher.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: runner.os == 'Linux'
+        with:
+          name: launcher-preview
+          path: launcher.png
       - name: Smoke test and package Linux
         if: runner.os == 'Linux'
         run: |
