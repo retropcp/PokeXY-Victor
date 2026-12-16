@@ -1,116 +1,672 @@
+// Top bar, background panorama + animated sparkles, Saves, Settings, About, bottom bar, and modals.
+
 impl Menus {
-    pub fn library(&mut self, ui:&mut egui::Ui, library:&Library, settings:&mut Settings, jobs:&[Job], waiting:&[Wanted], root:Option<&Path>)->Vec<Action>{
-        let mut actions=Vec::new();
-        let games:Vec<_>=library.games.iter().filter(|g|edition(g.program_id).is_some() && g.problem.is_none()).collect();
-        let game=games.iter().copied().find(|g|g.program_id==self.selected).or_else(||games.first().copied());
-        let id=game.map_or(0,|g|g.program_id);
-        let red=id==Y_ID;
-        let accent=if red {RED}else{BLUE};
-        if self.scene.as_ref().is_none_or(|(y,_)|*y!=red) {
-            let bytes:&[u8]=if red {include_bytes!("../y.png")} else {include_bytes!("../x.png")};
-            let img=image::load_from_memory(bytes).expect("bundled panorama").into_rgba8();
-            let pixels=egui::ColorImage::from_rgba_unmultiplied([img.width() as usize,img.height() as usize],img.as_raw());
-            self.scene=Some((red,ui.ctx().load_texture("Kalos",pixels,egui::TextureOptions::LINEAR)));
-        }
-        if self.summary.as_ref().is_none_or(|(last,when,_)|*last!=id || when.elapsed().as_secs()>=5) {
-            self.summary=Some((id,std::time::Instant::now(),save_status(root,id)));
-        }
-        let save=self.summary.as_ref().unwrap().2.clone();
-        let job=jobs.iter().find(|j|j.program_id==id);
-        let queued=waiting.iter().any(|w|w.program_id==id);
-        let ready=game.is_some_and(|g|verified(g)&&g.recompiled&&!g.outdated);
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(INK)).show(ui,|ui|{
-            let size=ui.available_size();
-            let scale=(size.x/1280.).min(size.y/720.).max(0.68);
-            egui::ScrollArea::both().auto_shrink([false,false]).show(ui,|ui|{
-                let (area,_)=ui.allocate_exact_size(vec2(1280.,720.)*scale,egui::Sense::hover());
-                let start=area.min+(size-area.size()).max(Vec2::ZERO)*0.5;
-                let c=Canvas{ui,origin:start,scale,accent};
-                let painter=ui.painter();
-                let image_rect=c.rect(0.,65.,1280.,608.);
-                painter.image(self.scene.as_ref().unwrap().1.id(),image_rect,Rect::from_min_max(Pos2::ZERO,pos2(1.,1.)),Color32::WHITE);
-                if let Ok(Some(texture))=self.background.get(ui.ctx(),settings.background.as_deref()){
-                    painter.image(texture.id(),image_rect,cover(image_rect.size(),texture.size()),Color32::from_white_alpha((settings.background_opacity*255.) as u8));
-                }
-                c.brand();
-                if games.iter().any(|g|g.program_id!=id) && c.button(242.,13.,130.,38.,if red {"Switch to X"}else{"Switch to Y"},Glyph::None,false) {
-                    self.selected=if red {X_ID}else{Y_ID};
-                }
-                for (i,(label,x,w)) in [("Home",798.,69.),("Mods",872.,65.),("Saves",942.,66.),("Settings",1013.,87.),("About",1105.,69.)].into_iter().enumerate(){
-                    let r=c.rect(x,12.,w,40.);
-                    let response=ui.interact(r,ui.id().with(("tab",i)),egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if response.clicked(){self.tab=i;self.rebinding=None;self.rebinding_pad=None;}
-                    if self.tab==i || response.hovered() {painter.rect_filled(r,8.,accent.gamma_multiply(0.15));}
-                    if self.tab==i {painter.rect_filled(c.rect(x+w/2.-12.,50.,24.,3.),1.,accent);}
-                    painter.text(r.center(),Align2::CENTER_CENTER,label,FontId::proportional(14.5*scale),if self.tab==i{accent}else{TEXT});
-                }
-                for y in [64.,672.] {painter.rect_filled(c.rect(0.,y,1280.,1.),0.,BORDER);}
-                let busy=queued || job.is_some_and(|j|!j.stage().finished());
-                let status=if library.is_scanning(){"Checking game files…"}else if busy {"Compiling native game code…"}else if job.is_some_and(|j|matches!(j.stage(), Stage::Failed(_))) {"Compilation failed · see Logs in About"}else if ready {"All set · game files checked · game code built"}else if game.is_some_and(verified) {"Game files checked · ready to compile"}else{"Setup required · select a decrypted game and its v1.5 update"};
-                painter.circle_filled(c.point(30.,696.),4.*scale,if ready&&!busy{Color32::from_rgb(80,212,147)}else{accent});
-                c.text(44.,696.,13.5,TEXT,status);
-                let title=edition(id).map_or("Pokémon X & Y",|v|v.0);
-                match self.tab {
-                    0=>c.home(game,&save,library.is_scanning(),library.games.iter().find_map(|g|g.problem.as_deref()).or_else(||(settings.games.is_some() && game.is_none()).then_some("No supported X or Y base image in this folder.")),job,queued,&mut actions),
-                    1|2=>{
-                        let mods=self.tab==1;
-                        c.text(54.,114.,14.,LILAC,title);
-                        c.text(54.,167.,44.,TEXT,if mods{"Mods"}else{"Saves"});
-                        if let Some(g)=game {
-                            use crate::storage::Operation::*;
-                            if mods {
-                                let folder=root.map(|dir|zakuro_core::mods::dir(dir,id));
-                                let disabled=folder.as_ref().is_some_and(|p|crate::storage::disabled(p).is_dir());
-                                let active=folder.as_ref().is_some_and(|p|p.is_dir());
-                                c.text(54.,224.,18.,TEXT,if disabled {"Mods disabled"}else if g.modded {"Mods active"}else{"Mod files and textures"});
-                                c.text(54.,262.,16.,SOFT,"Installing a set backs up and replaces the current folder.");
-                                c.text(54.,289.,16.,SOFT,"Recompile after changing code. Texture changes apply on launch.");
-                                if c.button(54.,326.,196.,48.,"Open mods folder",Glyph::Folder,false){actions.push(Action::Mods(id));}
-                                if (active||disabled) && !busy && c.button(263.,326.,140.,48.,if disabled {"Enable all"} else {"Disable all"},Glyph::None,false){actions.push(Action::Manage(id,ToggleMods));}
-                                if c.button(416.,326.,160.,48.,"Game settings",Glyph::Layers,false){self.game_settings=Some((id,g.name.clone()));}
-                                if !busy && !disabled && c.button(54.,405.,243.,60.,"Install a folder…",Glyph::Up,true){actions.push(Action::Manage(id,InstallMods));}
-                            }else{
-                                c.text(54.,224.,18.,TEXT,&save);
-                                c.text(54.,262.,16.,SOFT,"Choose the folder containing main. Imports keep the previous save.");
-                                if c.button(54.,305.,196.,60.,"Import save…",Glyph::Up,true){actions.push(Action::Manage(id,Import));}
-                                if c.button(264.,311.,144.,48.,"Export folder",Glyph::Disk,false){actions.push(Action::Manage(id,Export));}
-                                if c.button(422.,311.,140.,48.,"Open folder",Glyph::Folder,false){actions.push(Action::Saves(id));}
-                                c.text(54.,421.,22.,TEXT,"Backups");
-                                for (i,(label,op)) in [("Back up now",Backup),("Restore…",Restore),("Open backups",Backups)].into_iter().enumerate(){
-                                    if c.button(54.+i as f32*164.,451.,152.,46.,label,Glyph::None,false){actions.push(Action::Manage(id,op));}
-                                }
+    pub fn handle_drop(&mut self, path: &Path, root: Option<&Path>) {
+        if self.tab == 0 {
+            let dir = if path.is_dir() { path.to_path_buf() } else { path.parent().unwrap_or(path).to_path_buf() };
+            self.setup_source = Some(dir);
+            self.setup_error = None;
+        } else if self.tab == 1 {
+            if let Some(r) = root {
+                let id = if self.selected != 0 { self.selected } else { X_ID };
+                if path.is_dir() && path.join("main").is_file() {
+                    let saves = crate::storage::savedata_dir(r, id);
+                    let backups = crate::storage::backups_dir(r, id);
+                    if let Err(e) = std::fs::create_dir_all(&saves) {
+                        self.save_notice = Some((true, e.to_string()));
+                    } else {
+                        match crate::storage::restore_backup(r, id, path) {
+                            Ok(_) => {
+                                self.save_notice = Some((false, "Save imported. Previous data is in Backups.".into()));
+                                self.summary = None;
+                                self.backups_cache = None;
                             }
-                        }else if c.button(54.,230.,236.,62.,"Choose folder",Glyph::Folder,true){actions.push(Action::ChooseFolder);}
-                    }
-                    3=>{
-                        painter.rect_filled(image_rect,0.,INK.gamma_multiply(0.91));
-                        c.text(54.,115.,32.,TEXT,"Settings");
-                        for (i,name) in ["Game files","Graphics","System","Audio","Interface","Keyboard","Controller"].iter().enumerate(){
-                            if c.button(54.,157.+i as f32*57.,190.,46.,name,Glyph::None,i==self.section){self.section=i;self.rebinding=None;self.rebinding_pad=None;}
+                            Err(e) => self.save_notice = Some((true, e.to_string())),
                         }
-                        let panel=c.rect(276.,99.,948.,533.);
-                        painter.rect_filled(panel,14.,CARD);
-                        let mut child=ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(22.*scale)));
-                        child.visuals_mut().selection.bg_fill=accent.gamma_multiply(0.45);
-                        child.visuals_mut().override_text_color=Some(TEXT);
-                        child.spacing_mut().item_spacing=vec2(12.,10.);
-                        let before=settings.clone();
-                        let section=self.section;
-                        egui::ScrollArea::vertical().id_salt(("settings",section)).show(&mut child,|ui|{
-                            let own=settings.has_own(id);
-                            self.settings_body(ui,settings,own,Some(section),&mut actions);
-                        });
-                        if before!=*settings {actions.push(Action::Settings);}
+                        let _ = backups;
                     }
-                    _=>{
-                        c.text(54.,114.,14.,LILAC,"KALOS   /   DEVELOPMENT BUILD");
-                        c.text(54.,167.,44.,TEXT,"PokeXY-Victor");
-                        for (i,line) in ["Native AOT only   ·   Zig 0.17.0","Launcher adapted from PokeLA-Victor by RetroPCP","Powered by 3dsrecomp and Zakuro by fearkov","FSR 1 by AMD   ·   Baloo 2 by Ek Type","F10   Touch screen      F11   Fullscreen      Esc   Pause"].iter().enumerate(){c.text(54.,224.+i as f32*38.,17.,SOFT,line);}
-                        if c.button(54.,438.,178.,54.,"Logs folder",Glyph::Folder,true){actions.push(Action::Logs);}
+                }
+            }
+        }
+    }
+
+    pub fn library(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &Library,
+        settings: &mut Settings,
+        jobs: &[Job],
+        waiting: &[Wanted],
+        root: Option<&Path>,
+        controller: Option<&str>,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.play_fullscreen_default = settings.fullscreen;
+
+        // Poll background setup copy job
+        if let Some(sj) = &self.setup_job {
+            match sj.phase() {
+                crate::storage::SetupPhase::Copying { .. } => {
+                    ui.ctx().request_repaint();
+                }
+                crate::storage::SetupPhase::Done(extracted) => {
+                    self.setup_job = None;
+                    self.changing_folder = false;
+                    self.setup_error = None;
+                    actions.push(Action::SetupFinished(extracted));
+                }
+                crate::storage::SetupPhase::Failed(err) => {
+                    self.setup_job = None;
+                    self.setup_error = Some(err);
+                }
+            }
+        }
+
+        let games: Vec<_> = library
+            .games
+            .iter()
+            .filter(|g| edition(g.program_id).is_some() && g.problem.is_none())
+            .collect();
+        let game = games
+            .iter()
+            .copied()
+            .find(|g| g.program_id == self.selected)
+            .or_else(|| games.first().copied());
+        let id = game.map_or(X_ID, |g| g.program_id);
+        let red = id == Y_ID;
+        let theme = Theme::of(red);
+
+        // Once setup finishes scanning extracted/, auto-start compilation if needed
+        if self.pending_auto_compile && !library.is_scanning() {
+            self.pending_auto_compile = false;
+            let to_compile: Vec<Wanted> = games
+                .iter()
+                .filter(|g| verified(g) && (!g.recompiled || g.outdated))
+                .map(|g| g.wanted())
+                .collect();
+            if !to_compile.is_empty() {
+                actions.push(Action::Recompile(to_compile));
+            }
+        }
+
+        if self.scene.as_ref().is_none_or(|(y, _)| *y != red) {
+            let bytes: &[u8] = if red { include_bytes!("../y.png") } else { include_bytes!("../x.png") };
+            let img = image::load_from_memory(bytes).expect("bundled panorama").into_rgba8();
+            let pixels = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            self.scene = Some((red, ui.ctx().load_texture("Kalos", pixels, egui::TextureOptions::LINEAR)));
+        }
+
+        if self.summary.as_ref().is_none_or(|(last, when, _, _)| *last != id || when.elapsed().as_secs() >= 5) {
+            let (st, bytes) = crate::storage::save_stats(root, id);
+            self.summary = Some((id, std::time::Instant::now(), st, bytes));
+        }
+        let (_, _, save_status, save_bytes) = self.summary.as_ref().unwrap().clone();
+
+        if self.tab == 1 && self.backups_cache.as_ref().is_none_or(|(last, when, _)| *last != id || when.elapsed().as_secs() >= 3) {
+            let list = root.map(|r| crate::storage::list_backups(r, id)).unwrap_or_default();
+            self.backups_cache = Some((id, std::time::Instant::now(), list));
+        }
+
+        if self.tab == 2 && self.section == 4 && self.launcher_cheats.as_ref().is_none_or(|(cid, _)| *cid != id) {
+            let loaded = root
+                .map(|r| {
+                    zakuro_core::cheats::load(&zakuro_core::cheats::path(r, id))
+                        .into_iter()
+                        .map(|c| (c.name, c.enabled, c.notes.join("\n"), c.builtin))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.launcher_cheats = Some((id, loaded));
+        }
+
+        let job = jobs.iter().find(|j| j.program_id == id);
+        let queued = waiting.iter().any(|w| w.program_id == id);
+        let ready = game.is_some_and(|g| verified(g) && g.recompiled && !g.outdated);
+        let busy = self.setup_job.is_some() || queued || job.is_some_and(|j| !j.stage().finished());
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(INK)).show(ui, |ui| {
+            let size = ui.available_size();
+            let scale = (size.x / 1280.).min(size.y / 720.).max(0.68);
+            let design = vec2(1280., 720.) * scale;
+            let start = ui.min_rect().min + (size - design).max(Vec2::ZERO) * 0.5;
+            let c = Canvas { ui, origin: start, scale, theme };
+            let painter = ui.painter();
+
+            // Background panorama + left gradient shade + animated sparkles on tower gems
+            let image_rect = c.rect(0., 64., 1280., 608.);
+            painter.image(
+                self.scene.as_ref().unwrap().1.id(),
+                image_rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+            c.draw_tower_sparkles(ui.ctx().input(|i| i.time));
+            ui.ctx().request_repaint();
+
+            c.draw_left_fade(image_rect);
+            if self.tab != 0 {
+                painter.rect_filled(image_rect, 0., Color32::from_rgba_unmultiplied(21, 19, 39, 214));
+            }
+
+            // Top Bar (64px)
+            let top_rect = c.rect(0., 0., 1280., 64.);
+            painter.rect_filled(top_rect, 0., TOPBAR_BG);
+            painter.line_segment(
+                [c.point(0., 64.), c.point(1280., 64.)],
+                Stroke::new(1.2 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
+
+            // Allow dragging the borderless window from the top bar
+            let drag_resp = ui.interact(top_rect, ui.id().with("topbar_drag"), egui::Sense::drag());
+            if drag_resp.drag_started() {
+                actions.push(Action::DragWindow);
+            }
+
+            let brand_end_x = c.brand();
+            if games.iter().any(|g| g.program_id != id)
+                && c.button(brand_end_x + 22., 14., 124., 36., if red { "Switch to X" } else { "Switch to Y" }, Glyph::None, false)
+            {
+                self.selected = if red { X_ID } else { Y_ID };
+                self.launcher_cheats = None;
+            }
+
+            // 4 Top Tabs: Home, Saves, Settings, About (NO Mods tab)
+            let tabs = ["Home", "Saves", "Settings", "About"];
+            let mut tx = 1280. - 36.;
+            let widths: Vec<f32> = tabs.iter().map(|lbl| c.measure(15., lbl) + 32.).collect();
+            let total_tabs_w: f32 = widths.iter().sum::<f32>() + (tabs.len() as f32 - 1.) * 4.;
+            tx = (tx - total_tabs_w).max(brand_end_x + 160.);
+
+            let prev_tab = self.tab;
+            for (i, (&label, &tw)) in tabs.iter().zip(&widths).enumerate() {
+                let r = c.rect(tx, 12., tw, 40.);
+                let en = !busy || i != 2;
+                let sense = if en { egui::Sense::click() } else { egui::Sense::hover() };
+                let mut resp = ui.interact(r, ui.id().with(("top_tab", i)), sense);
+                if en {
+                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                if en && resp.clicked() {
+                    self.tab = i;
+                }
+                let cur = self.tab == i;
+                if cur {
+                    painter.rect_filled(r, 7. * scale, theme.accent.gamma_multiply(0.16));
+                    painter.rect_filled(c.rect(tx + tw / 2. - 12., 50., 24., 3.), 1.5 * scale, theme.accent);
+                } else if en && resp.hovered() {
+                    painter.rect_filled(r, 10. * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+                }
+                let col = if cur {
+                    theme.accent_hi
+                } else if !en {
+                    Color32::from_rgba_unmultiplied(185, 174, 204, 110)
+                } else {
+                    SOFT
+                };
+                painter.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(15. * scale), col);
+                tx += tw + 4.;
+            }
+
+            // Keyboard Q/E tab switching when not in Settings or popup
+            if self.play_prompt.is_none() && !self.confirm_delete_files && self.confirm_restore_backup.is_none() && self.rebinding.is_none() && self.rebinding_pad.is_none() && self.tab != 2 {
+                let step: i32 = ui.input(|inp| {
+                    if inp.key_pressed(egui::Key::E) { 1 } else if inp.key_pressed(egui::Key::Q) { -1 } else { 0 }
+                });
+                if step != 0 {
+                    self.tab = (self.tab as isize + step as isize).rem_euclid(4) as usize;
+                }
+            }
+            if self.tab != prev_tab {
+                self.rebinding = None;
+                self.rebinding_pad = None;
+                self.controls_sub = false;
+                self.opt_focus = 0;
+                self.opt_desc.clear();
+            }
+
+            let mut bar_dot = if ready && !busy { GREEN } else { theme.accent };
+            let mut bar_text = if library.is_scanning() {
+                "Checking game files…".to_owned()
+            } else if busy {
+                "Setting up and compiling native game code…".to_owned()
+            } else if job.is_some_and(|j| matches!(j.stage(), Stage::Failed(_))) {
+                bar_dot = ERR_RED;
+                "Compilation failed · see Logs in About".to_owned()
+            } else if ready {
+                "All set · game files checked · game code built".to_owned()
+            } else if game.is_some_and(verified) {
+                "Game files checked · ready to compile".to_owned()
+            } else {
+                "Set up the game files to play".to_owned()
+            };
+
+            match self.tab {
+                0 => {
+                    let prob = library
+                        .games
+                        .iter()
+                        .find_map(|g| g.problem.as_deref())
+                        .or_else(|| (settings.games.is_some() && game.is_none()).then_some("No supported Pokémon X or Y image in this folder."));
+                    c.home(self, game, &save_status, controller, library.is_scanning(), prob, job, queued, &mut actions);
+                }
+                1 => {
+                    self.draw_saves_tab(&c, id, &save_status, save_bytes, root, &mut actions);
+                    bar_dot = LILAC;
+                    bar_text = "Saves live in the save folder next to PokeXY-Victor".into();
+                }
+                2 => {
+                    let s_rect = c.rect(40., 80., 1200., 576.);
+                    self.draw_settings_panel(
+                        ui,
+                        s_rect,
+                        scale,
+                        theme,
+                        false,
+                        settings,
+                        root,
+                        id,
+                        &[],
+                        controller,
+                        &mut actions,
+                    );
+                    bar_dot = LILAC;
+                    bar_text = "Settings are saved as you change them · in game: F1".into();
+                }
+                _ => {
+                    self.draw_about_tab(&c, &mut actions);
+                    if let Some(saved_msg) = &self.logs_saved {
+                        bar_dot = GREEN;
+                        bar_text = saved_msg.clone();
+                    } else {
+                        bar_dot = LILAC;
+                        bar_text = "Thank you for playing!".into();
                     }
+                }
+            }
+
+            // Bottom bar (48px: y = 672..720)
+            painter.rect_filled(c.rect(0., 672., 1280., 48.), 0., BOTTOMBAR_BG);
+            painter.line_segment(
+                [c.point(0., 672.), c.point(1280., 672.)],
+                Stroke::new(1.2 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
+            painter.circle_filled(c.point(32., 696.), 4.5 * scale, bar_dot);
+            c.text(46., 696., 14., SOFT, &bar_text);
+
+            // Modals (Play Fullscreen/Windowed, Delete Game Files, Restore Backup)
+            self.draw_launcher_modals(ui, scale, theme, root, id, settings, &mut actions);
+        });
+
+        actions
+    }
+
+    fn draw_saves_tab(
+        &mut self,
+        c: &Canvas<'_>,
+        id: u64,
+        save_status: &str,
+        save_bytes: u64,
+        root: Option<&Path>,
+        actions: &mut Vec<Action>,
+    ) {
+        use crate::storage::Operation::*;
+        let x = 56.;
+        let gap = 20.;
+        let cw = (1280. - 112. - gap) / 2.;
+        let y = 88.;
+        let h = 672. - 24. - y;
+
+        // Left card: Saves
+        c.panel(x, y, cw, h, PANEL_BG, Color32::from_rgba_unmultiplied(255, 255, 255, 28), 9.);
+        let mut ly = y + 22.;
+        ly += c.text_top(x + 26., ly, 32., TEXT, "Saves") + 12.;
+        c.panel(
+            x + 26.,
+            ly,
+            cw - 52.,
+            96.,
+            Color32::from_rgba_unmultiplied(189, 174, 255, 26),
+            Color32::from_rgba_unmultiplied(189, 174, 255, 90),
+            14.,
+        );
+        c.text_top(x + 44., ly + 14., 12., LILAC, "CURRENT SAVE");
+        c.text_top(x + 44., ly + 32., 20., TEXT, save_status);
+        if save_bytes > 0 {
+            let sub = format!("{} · save/savedata/{id:016X}", crate::storage::fmt_size(save_bytes));
+            c.text_top(x + 44., ly + 66., 13., SOFT, &sub);
+        }
+        ly += 112.;
+
+        let mut bx = x + 26.;
+        let imp_w = 166.;
+        if c.button(bx, ly, imp_w, 46., "Import save...", Glyph::Up, true) {
+            actions.push(Action::Manage(id, Import));
+        }
+        bx += imp_w + 10.;
+        let exp_w = 152.;
+        if c.button_ex(bx, ly, exp_w, 46., "Export (.zip)", Glyph::Down, BtnKind::Secondary, save_bytes > 0) {
+            actions.push(Action::Manage(id, Export));
+        }
+        bx += exp_w + 10.;
+        if c.button(bx, ly, 146., 46., "Open folder", Glyph::Folder, false) {
+            actions.push(Action::Saves(id));
+        }
+        ly += 64.;
+
+        let info = "Where from: a Checkpoint / JKSV backup from your 3DS, a save from Citra or Azahar, or another copy of PokeXY-Victor. Choose the folder holding the file \"main\", or drop it on this window. Your current save becomes a backup first, so nothing is lost.";
+        let fh = c.text_wrapped(x + 46., ly + 16., cw - 92., 14., SOFT, info);
+        c.panel(
+            x + 26.,
+            ly,
+            cw - 52.,
+            fh + 32.,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+            14.,
+        );
+        c.text_wrapped(x + 46., ly + 16., cw - 92., 14., SOFT, info);
+        ly += fh + 48.;
+
+        if let Some((is_err, msg)) = &self.save_notice {
+            c.text_wrapped(x + 26., ly, cw - 52., 14., if *is_err { ERR_RED } else { GREEN }, msg);
+        }
+
+        // Right card: Backups
+        let rx = x + cw + gap;
+        c.panel(rx, y, cw, h, PANEL_BG, Color32::from_rgba_unmultiplied(255, 255, 255, 28), 9.);
+        c.text_top(rx + 26., y + 22., 24., TEXT, "Backups");
+        let bw = c.measure(24., "Backups");
+        c.text_top(rx + 36. + bw, y + 30., 13., MUTED, "made on their own before an import or a restore");
+        if c.button(rx + cw - 156., y + 18., 130., 36., "Back up now", Glyph::None, false) {
+            actions.push(Action::Manage(id, Backup));
+        }
+
+        let list_rect = c.rect(rx + 20., y + 70., cw - 40., h - 90.);
+        let mut child = c.ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+        let backups = self
+            .backups_cache
+            .as_ref()
+            .map(|(_, _, b)| b.clone())
+            .unwrap_or_default();
+        let _ = root;
+        egui::ScrollArea::vertical().id_salt("saves_backups").auto_shrink([false, false]).show(&mut child, |u| {
+            if backups.is_empty() {
+                u.add_space(8. * c.scale);
+                u.label(RichText::new("No backups yet.").size(14. * c.scale).color(MUTED));
+                return;
+            }
+            for (i, b) in backups.iter().enumerate() {
+                let rw = list_rect.width() - 16. * c.scale;
+                let rh = 58. * c.scale;
+                let (row_r, _) = u.allocate_exact_size(vec2(rw, rh), egui::Sense::hover());
+                let rp = u.painter();
+                rp.rect_filled(row_r, 12. * c.scale, Color32::from_rgba_unmultiplied(255, 255, 255, 13));
+                let rc = Canvas { ui: u, origin: row_r.min, scale: c.scale, theme: c.theme };
+                rc.icon(Glyph::Restore, 26., 29., 20., MUTED);
+                rc.text_top(50., 9., 15., TEXT, &b.label);
+                rc.text_top(50., 32., 12., MUTED, &b.display_path);
+                let btn_r = rc.rect((rw / c.scale) - 128., 11., 116., 36.);
+                let resp = u
+                    .interact(btn_r, u.id().with(("restore_btn", i)), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let hot = resp.hovered();
+                u.painter().rect_filled(
+                    btn_r,
+                    8. * c.scale,
+                    if hot { Color32::from_rgba_unmultiplied(255, 255, 255, 34) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 16) },
+                );
+                u.painter().rect_stroke(
+                    btn_r,
+                    8. * c.scale,
+                    Stroke::new(1.2 * c.scale, if hot { c.accent() } else { Color32::from_rgba_unmultiplied(255, 255, 255, 42) }),
+                    StrokeKind::Inside,
+                );
+                u.painter().text(btn_r.center(), Align2::CENTER_CENTER, "Restore", FontId::proportional(14. * c.scale), TEXT);
+                if resp.clicked() {
+                    self.confirm_restore_backup = Some(b.dir.clone());
+                }
+                u.add_space(8. * c.scale);
+            }
+        });
+    }
+
+    fn draw_about_tab(&self, c: &Canvas<'_>, actions: &mut Vec<Action>) {
+        let x = 72.;
+        let w = 760.;
+        let mut y = 100.;
+        y += c.text_top(x, y, 40., TEXT, "PokeXY-Victor") + 4.;
+        y += c.text_top(x, y, 16., c.theme.accent_hi, &format!("Version {}", VERSION_STR.trim_start_matches('v'))) + 18.;
+        let about = "PokeXY-Victor is independently maintained by retropcp. It runs Pokémon X and Pokémon Y on PC by translating the original game code into native PC code.\n\nIt builds on 3dsrecomp and Zakuro by fearkov, with Citra as a reference and launcher design adapted from PokeLA-Victor.\n\nGame files and fonts are not included. Pokémon and Nintendo 3DS are trademarks of their respective owners. This project is not affiliated with the trademark owners.";
+        y += c.text_wrapped(x, y, w, 16., SOFT, about) + 26.;
+
+        let b1_w = 210.;
+        if c.button(x, y, b1_w, 48., "Project page (GitHub)", Glyph::None, false) {
+            actions.push(Action::OpenUrl(PROJECT_URL.into()));
+        }
+        let b2_x = x + b1_w + 12.;
+        let b2_w = 186.;
+        if c.button(b2_x, y, b2_w, 48., "Report a problem", Glyph::None, false) {
+            actions.push(Action::OpenUrl(format!("{PROJECT_URL}/issues")));
+        }
+        let b3_x = b2_x + b2_w + 12.;
+        if c.button(b3_x, y, 224., 48., "Open the logs folder", Glyph::Folder, false) {
+            actions.push(Action::Logs);
+        }
+        y += 60.;
+        let sl_w = 186.;
+        if c.button(x, y, sl_w, 48., "Save logs to...", Glyph::Disk, false) {
+            actions.push(Action::SaveLogsTo);
+        }
+        c.text_top(
+            x + sl_w + 14.,
+            y + 15.,
+            14.,
+            MUTED,
+            "Copies the logs and settings to a folder you pick, to attach to a bug report.",
+        );
+    }
+
+    fn draw_launcher_modals(
+        &mut self,
+        ui: &mut egui::Ui,
+        scale: f32,
+        theme: Theme,
+        root: Option<&Path>,
+        id: u64,
+        settings: &mut Settings,
+        actions: &mut Vec<Action>,
+    ) {
+        let modal_frame = |ctx: &egui::Context, title_id: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Area::new(egui::Id::new(title_id).with("dim"))
+                .fixed_pos(Pos2::ZERO)
+                .order(egui::Order::Middle)
+                .show(ctx, |u| {
+                    let sr = ctx.content_rect();
+                    u.painter().rect_filled(sr, 0., Color32::from_rgba_unmultiplied(11, 9, 25, 200));
+                    let _ = u.interact(sr, u.id().with("block"), egui::Sense::click());
+                });
+            egui::Window::new(title_id)
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(22, 19, 37, 248))
+                        .stroke(Stroke::new(1.5 * scale, theme.accent.gamma_multiply(0.55)))
+                        .corner_radius(16. * scale)
+                        .inner_margin(vec2(32. * scale, 26. * scale)),
+                )
+                .show(ctx, body);
+        };
+
+        let ctx = ui.ctx().clone();
+
+        // 1. Play game -> Full screen or Windowed prompt
+        if let Some(path) = self.play_prompt.clone() {
+            if settings.screen_mode_set {
+                self.play_prompt = None;
+                actions.push(Action::SetFullscreen(settings.fullscreen));
+                actions.push(Action::Play(path));
+                return;
+            }
+            let mut close = false;
+            let mut pick: Option<bool> = None;
+            modal_frame(&ctx, "screen_mode_modal", &mut |u| {
+                u.set_width(480. * scale);
+                u.label(RichText::new("How do you want to play?").size(22. * scale).color(TEXT));
+                u.add_space(16. * scale);
+                u.horizontal(|hu| {
+                    let bw = 228. * scale;
+                    let bh = 48. * scale;
+                    let draw_opt = |bu: &mut egui::Ui, label: &str, primary: bool| -> bool {
+                        let (r, resp) = bu.allocate_exact_size(vec2(bw, bh), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let fill = if primary {
+                            if resp.hovered() { theme.accent_hi } else { theme.accent }
+                        } else if resp.hovered() {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                        };
+                        bu.painter().rect_filled(r, 9. * scale, fill);
+                        if !primary {
+                            bu.painter().rect_stroke(
+                                r,
+                                9. * scale,
+                                Stroke::new(1.2 * scale, if resp.hovered() { theme.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 42) }),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        bu.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(16. * scale),
+                            if primary { INK } else { TEXT },
+                        );
+                        resp.clicked()
+                    };
+                    if draw_opt(hu, "Full screen", settings.fullscreen) {
+                        pick = Some(true);
+                    }
+                    hu.add_space(14. * scale);
+                    if draw_opt(hu, "Window", !settings.fullscreen) {
+                        pick = Some(false);
+                    }
+                });
+                u.add_space(14. * scale);
+                let mut dummy = usize::MAX;
+                let mut oc = OptContext::new(u, scale, theme.accent, &mut dummy);
+                let mut dont_ask = self.play_dont_ask;
+                if oc.toggle(
+                    "Don't ask again (F1 > Video)",
+                    &mut dont_ask,
+                    false,
+                    "",
+                ) {
+                    self.play_dont_ask = dont_ask;
+                }
+                u.add_space(6. * scale);
+                if u.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
                 }
             });
-        });
-        actions
+            if let Some(fs) = pick {
+                settings.fullscreen = fs;
+                settings.screen_mode_set = self.play_dont_ask;
+                settings.save();
+                self.play_prompt = None;
+                actions.push(Action::SetFullscreen(fs));
+                actions.push(Action::Play(path));
+            } else if close {
+                self.play_prompt = None;
+            }
+        }
+
+        // 2. Delete game files modal
+        if self.confirm_delete_files {
+            let gb = root.map(crate::storage::extracted_size_bytes).unwrap_or(0) as f64 / 1e9;
+            let mut close = false;
+            modal_frame(&ctx, "delete_files_modal", &mut |u| {
+                u.set_width(480. * scale);
+                u.label(RichText::new("Are you sure?").size(22. * scale).color(Color32::from_rgb(255, 184, 102)));
+                u.add_space(8. * scale);
+                u.add(
+                    egui::Label::new(
+                        RichText::new(format!("This deletes PokeXY-Victor's copy of the game files ({gb:.1} GB)."))
+                            .size(15. * scale)
+                            .color(TEXT),
+                    )
+                    .wrap(),
+                );
+                u.add_space(4. * scale);
+                u.label(
+                    RichText::new("Saves and settings are kept. Your own game files aren't touched.")
+                        .size(13.5 * scale)
+                        .color(MUTED),
+                );
+                u.add_space(18. * scale);
+                u.horizontal(|hu| {
+                    let bw = 228. * scale;
+                    let bh = 44. * scale;
+                    let (r1, resp1) = hu.allocate_exact_size(vec2(bw, bh), egui::Sense::click());
+                    let resp1 = resp1.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    hu.painter().rect_filled(r1, 8. * scale, Color32::from_rgba_unmultiplied(255, 110, 95, if resp1.hovered() { 95 } else { 55 }));
+                    hu.painter().text(r1.center(), Align2::CENTER_CENTER, "Delete", FontId::proportional(15. * scale), TEXT);
+                    if resp1.clicked() {
+                        actions.push(Action::DeleteGameFiles);
+                        close = true;
+                    }
+                    hu.add_space(14. * scale);
+                    let (r2, resp2) = hu.allocate_exact_size(vec2(bw, bh), egui::Sense::click());
+                    let resp2 = resp2.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    hu.painter().rect_filled(r2, 8. * scale, Color32::from_rgba_unmultiplied(255, 255, 255, if resp2.hovered() { 34 } else { 18 }));
+                    hu.painter().text(r2.center(), Align2::CENTER_CENTER, "Cancel", FontId::proportional(15. * scale), TEXT);
+                    if resp2.clicked() || hu.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.confirm_delete_files = false;
+            }
+        }
+
+        // 3. Restore backup modal
+        if let Some(bdir) = self.confirm_restore_backup.clone() {
+            let mut close = false;
+            modal_frame(&ctx, "restore_backup_modal", &mut |u| {
+                u.set_width(460. * scale);
+                u.label(RichText::new("Restore this backup?").size(22. * scale).color(TEXT));
+                u.add_space(6. * scale);
+                u.label(RichText::new("The save you have now becomes a backup too.").size(14. * scale).color(MUTED));
+                u.add_space(16. * scale);
+                u.horizontal(|hu| {
+                    let bw = 218. * scale;
+                    let bh = 44. * scale;
+                    let (r1, resp1) = hu.allocate_exact_size(vec2(bw, bh), egui::Sense::click());
+                    let resp1 = resp1.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    hu.painter().rect_filled(r1, 8. * scale, if resp1.hovered() { theme.accent_hi } else { theme.accent });
+                    hu.painter().text(r1.center(), Align2::CENTER_CENTER, "Restore", FontId::proportional(15. * scale), INK);
+                    if resp1.clicked() {
+                        actions.push(Action::RestoreBackup(id, bdir.clone()));
+                        close = true;
+                    }
+                    hu.add_space(14. * scale);
+                    let (r2, resp2) = hu.allocate_exact_size(vec2(bw, bh), egui::Sense::click());
+                    let resp2 = resp2.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    hu.painter().rect_filled(r2, 8. * scale, Color32::from_rgba_unmultiplied(255, 255, 255, if resp2.hovered() { 34 } else { 18 }));
+                    hu.painter().text(r2.center(), Align2::CENTER_CENTER, "Cancel", FontId::proportional(15. * scale), TEXT);
+                    if resp2.clicked() || hu.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.confirm_restore_backup = None;
+            }
+        }
     }
 }

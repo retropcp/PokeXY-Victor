@@ -1,7 +1,16 @@
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..b9341a7 100644
+index 5f4504b..32903f0 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
+@@ -245,7 +245,7 @@ impl System {
+         let app_bytes = 64 * 1024 * 1024;
+         let mut services = ServiceState::default();
+         if let Some(dir) = &config.data_dir {
+-            services.fs.user_dir = dir.join("user");
++            services.fs.user_dir = dir.join("save");
+         }
+         System {
+             cpu: Cpu::new(),
 @@ -437,24 +437,10 @@ impl System {
                  exit
              }
@@ -221,6 +230,40 @@ index b60cb43..3004d4a 100644
      #[test]
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
+diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
+index 617c3c5..517c3e6 100644
+--- a/crates/zakuro-gpu/src/raster/hardware.rs
++++ b/crates/zakuro-gpu/src/raster/hardware.rs
+@@ -660,24 +660,11 @@ pub(crate) fn pipeline_cache(title: u64) -> Option<std::path::PathBuf> {
+     if cfg!(test) {
+         return None;
+     }
+-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
+-    let dir = if cfg!(windows) {
+-        var("LOCALAPPDATA")
+-    } else if cfg!(target_os = "macos") {
+-        var("HOME").map(|home| home.join("Library/Caches"))
+-    } else {
+-        var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|home| home.join(".cache")))
+-    }?;
+-    let dir = dir.join("zakuro");
+-    // the one file every game shared before
+-    let old = dir.join("pipelines.bin");
+-    if old.exists() {
+-        match std::fs::remove_file(&old) {
+-            Ok(()) => log::info!("removed {}, each game keeps its own pipelines now", old.display()),
+-            Err(error) => log::warn!("could not remove {}, {error}", old.display()),
+-        }
+-    }
+-    Some(dir.join("pipelines").join(format!("{title:016X}.bin")))
++    let dir = std::env::var_os("ZAKURO_DATA_DIR")
++        .filter(|value| !value.is_empty())
++        .map(std::path::PathBuf::from)
++        .or_else(|| std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)))?;
++    Some(dir.join("cache").join("pipelines").join(format!("{title:016X}.bin")))
+ }
+ 
+ /// the pipelines kept for a game, none when there are none or they grew past MOST_PIPELINE_BYTES, which then go
 diff --git a/crates/zakuro/build.rs b/crates/zakuro/build.rs
 index fbee7cd..d6fa437 100644
 --- a/crates/zakuro/build.rs
@@ -242,6 +285,35 @@ index fbee7cd..d6fa437 100644
          let stack = 8 << 20;
          match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
              Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{stack}"),
+diff --git a/crates/zakuro/src/gamepad.rs b/crates/zakuro/src/gamepad.rs
+index 8547446..e1a531a 100644
+--- a/crates/zakuro/src/gamepad.rs
++++ b/crates/zakuro/src/gamepad.rs
+@@ -33,6 +33,24 @@ impl Gamepads {
+         Gamepads { gilrs, buttons, pro: Controllers::new(), pro_held: Vec::new() }
+     }
+ 
++    pub fn primary_name(&self) -> Option<String> {
++        let reports = self.pro.reports();
++        if !reports.is_empty() {
++            return Some("Nintendo Switch Pro Controller".to_owned());
++        }
++        let gilrs = self.gilrs.as_ref()?;
++        let (_, pad) = gilrs.gamepads().next()?;
++        let name = pad.name().trim();
++        if name.is_empty() {
++            Some("Controller".to_owned())
++        } else if name.chars().count() > 26 {
++            let short: String = name.chars().take(23).collect();
++            Some(format!("{short}..."))
++        } else {
++            Some(name.to_owned())
++        }
++    }
++
+     pub fn set_buttons(&mut self, buttons: PadButtons) {
+         self.buttons = buttons;
+     }
 diff --git a/crates/zakuro/src/gui.rs b/crates/zakuro/src/gui.rs
 index c35a919..e0083e5 100644
 --- a/crates/zakuro/src/gui.rs
@@ -256,7 +328,7 @@ index c35a919..e0083e5 100644
          let name = format!("system {i}");
          fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..ec7c97f 100644
+index 301e984..3d631aa 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -289,16 +361,106 @@ index 301e984..ec7c97f 100644
          skipped: 0,
          shown: 0,
          spent: Spent::default(),
-@@ -211,7 +220,7 @@ fn default_data_dir() -> Option<PathBuf> {
+@@ -168,7 +177,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         return;
+     }
+ 
+-    if let Some(folder) = app.settings.games.clone() {
++    if let Some(folder) = app.settings.games.clone().or_else(|| {
++        let extracted = app.data_dir.as_ref()?.join("extracted");
++        extracted.is_dir().then_some(extracted)
++    }) {
+         app.library.scan(&folder);
+     }
+     app.audio = if app.options.mute {
+@@ -185,8 +197,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+     }
+ }
+ 
+-/// opens a folder in the system's file manager
+-fn show_folder(folder: &Path) {
++/// opens a folder or URL in the system's default handler
++fn show_folder(target: &Path) {
+     let program = if cfg!(windows) {
+         "explorer"
+     } else if cfg!(target_os = "macos") {
+@@ -194,24 +206,35 @@ fn show_folder(folder: &Path) {
      } else {
-         var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
+         "xdg-open"
+     };
+-    match std::process::Command::new(program).arg(folder).spawn() {
++    match std::process::Command::new(program).arg(target).spawn() {
+         // waited for so it leaves nothing behind when it closes (no zombies here)
+         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+-        Err(error) => log::warn!("showing {}: {error}", folder.display()),
++        Err(error) => log::warn!("showing {}: {error}", target.display()),
+     }
+ }
+ 
+-/// the system's place for a program's data
+-fn default_data_dir() -> Option<PathBuf> {
+-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+-    let dir = if cfg!(windows) {
+-        var("APPDATA")
+-    } else if cfg!(target_os = "macos") {
+-        var("HOME").map(|home| home.join("Library/Application Support"))
+-    } else {
+-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
++fn open_url(url: &str) {
++    #[cfg(windows)]
++    let spawned = {
++        use std::os::windows::process::CommandExt;
++        std::process::Command::new("cmd")
++            .args(["/c", "start", "", url])
++            .creation_flags(0x0800_0000)
++            .spawn()
      };
 -    dir.map(|dir| dir.join("zakuro"))
-+    dir.map(|dir| dir.join("pokexy-victor"))
++    #[cfg(target_os = "macos")]
++    let spawned = std::process::Command::new("open").arg(url).spawn();
++    #[cfg(all(unix, not(target_os = "macos")))]
++    let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
++    match spawned {
++        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
++        Err(error) => log::warn!("opening {url}: {error}"),
++    }
++}
++
++/// the app's own folder, where saves, extracted game files, logs, and settings live together
++fn default_data_dir() -> Option<PathBuf> {
++    std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))
  }
  
  /// how long ago a state was saved, like a person would say it
-@@ -433,6 +442,8 @@ struct App {
+@@ -228,21 +251,20 @@ fn ago(time: std::time::SystemTime) -> String {
+     }
+ }
+ 
+-/// saves Zakuro kept in the cwd b4 it had a place for them, copied there the first time, the old ones stay as they were
++/// saves kept in ./user from earlier builds, moved into ./save next to the app
+ fn bring_saves(data: &Path) {
+-    let (old, new) = (Path::new("user"), data.join("user"));
++    let (old, new) = (data.join("user"), data.join("save"));
+     if new.exists() || !old.is_dir() {
+         return;
+     }
+-    // a copy cut short is left under another name, and tried again
+-    let partial = data.join("user.copying");
++    let partial = data.join("save.copying");
+     let copied = std::fs::remove_dir_all(&partial)
+         .or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) })
+-        .and_then(|()| copy_dir(old, &partial))
++        .and_then(|()| copy_dir(&old, &partial))
+         .and_then(|()| std::fs::rename(&partial, &new));
+     match copied {
+-        Ok(()) => log::info!("copied the saves in ./user to {}, the old ones stay as they were", new.display()),
+-        Err(error) => log::warn!("could not copy the saves in ./user to {}, {error}", new.display()),
++        Ok(()) => log::info!("copied the saves in {} to {}, the old ones stay as they were", old.display(), new.display()),
++        Err(error) => log::warn!("could not copy the saves in {} to {}, {error}", old.display(), new.display()),
+     }
+ }
+ 
+@@ -433,6 +455,8 @@ struct App {
      /// frames run to a schedule instead of one after another,
      /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
      next_frame: Instant,
@@ -307,19 +469,41 @@ index 301e984..ec7c97f 100644
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -526,8 +537,9 @@ impl ApplicationHandler for App {
+@@ -526,8 +550,12 @@ impl ApplicationHandler for App {
              return;
          }
  
 -        let size = self.window_size();
 -        let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
 +        let size = winit::dpi::LogicalSize::new(1280., 720.);
-+        let mut attributes = Window::default_attributes().with_title("PokeXY-Victor")
-+            .with_window_icon(victor_icon()).with_inner_size(size);
++        let mut attributes = Window::default_attributes()
++            .with_title("PokeXY-Victor")
++            .with_window_icon(victor_icon())
++            .with_inner_size(size)
++            .with_decorations(false);
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
          }
-@@ -634,7 +646,7 @@ impl App {
+@@ -598,12 +626,17 @@ impl ApplicationHandler for App {
+                 }
+             }
+             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
++            WindowEvent::DroppedFile(path) => {
++                if self.game.is_none() {
++                    self.menus.handle_drop(&path, self.data_dir.as_deref());
++                }
++            }
+             WindowEvent::MouseInput { state, button, .. } => {
+                 if button == MouseButton::Left {
+                     self.mouse_down = state == ElementState::Pressed && !self.pointer_taken(consumed);
+                     self.touch();
+                 }
+-                if button == MouseButton::Right {
++                if button == MouseButton::Right && self.settings.right_click_tilt {
+                     let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
+                     self.tilting_from = pressed.then_some(self.cursor);
+                     self.tilt();
+@@ -634,7 +667,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -328,7 +512,7 @@ index 301e984..ec7c97f 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -741,7 +753,10 @@ impl App {
+@@ -741,7 +774,10 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -340,8 +524,32 @@ index 301e984..ec7c97f 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -859,7 +874,11 @@ impl App {
-                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
+@@ -850,16 +886,31 @@ impl App {
+         if pressed && !event.repeat {
+             match code {
+                 KeyCode::Escape if self.game.is_some() => {
+-                    self.menus.menu_open = !self.menus.menu_open;
++                    if self.menus.settings_open {
++                        self.menus.settings_open = false;
++                        self.menus.rebinding = None;
++                        self.menus.rebinding_pad = None;
++                    } else if self.menus.cheats_open {
++                        self.menus.cheats_open = false;
++                    } else {
++                        self.menus.menu_open = !self.menus.menu_open;
++                    }
+                     self.keyboard.release();
+                     return;
+                 }
+-                KeyCode::F1 => {
+-                    self.paused = !self.paused;
+-                    log::info!("{}", if self.paused { "paused" } else { "resumed" });
++                KeyCode::F1 if self.game.is_some() => {
++                    self.menus.settings_open = !self.menus.settings_open;
++                    self.menus.rebinding = None;
++                    self.menus.rebinding_pad = None;
++                    self.keyboard.release();
++                    return;
                  }
                  KeyCode::F9 => self.set_layout(self.active.layout.next()),
 -                KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
@@ -353,7 +561,48 @@ index 301e984..ec7c97f 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -1084,6 +1103,12 @@ impl App {
+@@ -946,15 +997,27 @@ impl App {
+     fn toggle_fullscreen(&mut self) {
+         if let Some(window) = &self.window {
+             let full = window.fullscreen().is_some();
+-            if !full {
++            self.set_fullscreen(!full);
++            self.settings.fullscreen = !full;
++            self.settings.save();
++        }
++    }
++
++    fn set_fullscreen(&mut self, want: bool) {
++        if let Some(window) = &self.window {
++            let full = window.fullscreen().is_some();
++            if full == want {
++                return;
++            }
++            if want {
+                 self.maximized_before_full_screen = window.is_maximized();
+                 self.resize_after_full_screen = false;
+             }
+-            window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+-            // the layout may have changed meanwhile, full screen kept the window's size thru it
+-            // a window maximized b4 comes back maximized, resizing it would take it out of that
+-            if full && self.resize_after_full_screen && !self.maximized_before_full_screen {
++            window.set_fullscreen(want.then_some(Fullscreen::Borderless(None)));
++            if !want && self.resize_after_full_screen && !self.maximized_before_full_screen {
+                 let _ = window.request_inner_size(self.window_size());
++            } else if !want && self.game.is_none() {
++                let _ = window.request_inner_size(winit::dpi::LogicalSize::new(1280., 720.));
+             }
+         }
+     }
+@@ -968,6 +1031,7 @@ impl App {
+     /// saves the settings and puts to use what can change right away
+     fn apply_settings(&mut self) {
+         self.settings.save();
++        self.set_fullscreen(self.settings.fullscreen);
+         self.active = self.settings.for_game(self.program_id());
+         if let Some(game) = &mut self.game {
+             if game.system.gpu.interpolates() != self.active.frame_interpolation {
+@@ -1084,6 +1148,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -366,51 +615,155 @@ index 301e984..ec7c97f 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1206,9 @@ impl App {
+@@ -1181,6 +1251,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
++            Action::DragWindow => {
++                if let Some(window) = &self.window {
++                    let _ = window.drag_window();
++                }
++            }
++            Action::OpenUrl(url) => open_url(&url),
 +            Action::Logs => {
-+                if let Some(dir) = &self.data_dir { show_folder(&dir.join("logs")); }
++                if let Some(dir) = &self.data_dir {
++                    let logs = dir.join("logs");
++                    let _ = std::fs::create_dir_all(&logs);
++                    show_folder(&logs);
++                }
++            }
++            Action::SaveLogsTo => {
++                if let Some(dir) = &self.data_dir {
++                    if let Some(picked) = rfd::FileDialog::new().set_title("Save logs to...").pick_folder() {
++                        match storage::save_logs_to(dir, &picked) {
++                            Ok(dest) => {
++                                self.menus.logs_saved = Some(format!("Logs saved to {}", dest.display()));
++                                show_folder(&dest);
++                            }
++                            Err(e) => {
++                                self.menus.logs_saved = Some(format!("Couldn't save logs: {e}"));
++                            }
++                        }
++                    }
++                }
++            }
++            Action::OpenExtracted => {
++                if let Some(dir) = &self.data_dir {
++                    let extracted = dir.join("extracted");
++                    let _ = std::fs::create_dir_all(&extracted);
++                    show_folder(&extracted);
++                }
++            }
++            Action::DeleteGameFiles => {
++                if let Some(dir) = &self.data_dir {
++                    match storage::delete_game_files(dir) {
++                        Ok(()) => {
++                            if self.settings.games.as_ref().is_some_and(|p| p == &dir.join("extracted")) {
++                                self.settings.games = None;
++                                self.settings.save();
++                            }
++                            self.library.games.clear();
++                            self.library.children.clear();
++                            self.menus.setup_source = None;
++                            self.menus.setup_error = None;
++                            self.menus.files_message = Some("Game files deleted.".into());
++                        }
++                        Err(e) => self.menus.files_message = Some(format!("Could not delete game files: {e}")),
++                    }
++                }
++            }
++            Action::PickSetupFolder => {
++                if let Some(folder) = rfd::FileDialog::new().set_title("Choose the decrypted game and update folder").pick_folder() {
++                    self.menus.setup_source = Some(folder);
++                    self.menus.setup_error = None;
++                }
++            }
++            Action::SetupGame(source) => {
++                if let Some(dir) = &self.data_dir {
++                    self.menus.start_setup(source, dir.join("extracted"));
++                }
++            }
++            Action::SetupFinished(extracted) => {
++                self.settings.games = Some(extracted.clone());
++                self.settings.save();
++                self.library.scan(&extracted);
++                self.menus.pending_auto_compile = true;
++            }
++            Action::ImportFonts => {
++                if let Some(dir) = &self.data_dir {
++                    if let Some(files) = rfd::FileDialog::new()
++                        .set_title("Import 3DS system font")
++                        .add_filter("Font files", &["bin", "ttf", "bfttf"])
++                        .pick_files()
++                    {
++                        match storage::import_fonts(dir, &files) {
++                            Ok(note) => self.menus.font_message = Some(note),
++                            Err(e) => self.menus.font_message = Some(format!("Could not import fonts: {e}")),
++                        }
++                    }
++                }
++            }
++            Action::RemoveFonts => {
++                if let Some(dir) = &self.data_dir {
++                    storage::remove_fonts(dir);
++                    self.menus.font_message = Some("Using substitute font.".into());
++                }
++            }
++            Action::SetFullscreen(want) => {
++                self.settings.fullscreen = want;
++                self.settings.save();
++                self.set_fullscreen(want);
 +            }
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,9 +1216,33 @@ impl App {
+@@ -1188,13 +1353,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
+-            Action::Mods(program_id) => {
+-                if let Some(data_dir) = &self.data_dir {
+-                    let folder = zakuro_core::mods::dir(data_dir, program_id);
+-                    let made = std::fs::create_dir_all(folder.join("romfs")).and_then(|()| std::fs::create_dir_all(folder.join("textures")));
+-                    match made {
+-                        Ok(()) => show_folder(&folder),
+-                        Err(error) => self.menus.message = Some(format!("The mods folder can't be made: {error}")),
 +            Action::Manage(id, op) => {
 +                if let Some(root) = &self.data_dir {
-+                    match storage::run(op,root,id) {
++                    match storage::run(op, root, id) {
 +                        Ok(Some(note)) => {
-+                            self.menus.message = Some(note);
++                            self.menus.save_notice = Some((false, note));
 +                            self.menus.summary = None;
-+                            if let Some(dir) = &self.settings.games {self.library.scan(dir);}
++                            self.menus.backups_cache = None;
++                            if let Some(dir) = &self.settings.games { self.library.scan(dir); }
 +                        }
 +                        Ok(None) => {}
-+                        Err(e) => self.menus.message=Some(e.to_string()),
++                        Err(e) => self.menus.save_notice = Some((true, e.to_string())),
++                    }
++                }
++            }
++            Action::RestoreBackup(id, backup_dir) => {
++                if let Some(root) = &self.data_dir {
++                    match storage::restore_backup(root, id, &backup_dir) {
++                        Ok(note) => {
++                            self.menus.save_notice = Some((false, note));
++                            self.menus.summary = None;
++                            self.menus.backups_cache = None;
++                        }
++                        Err(e) => self.menus.save_notice = Some((true, e.to_string())),
 +                    }
 +                }
 +            }
 +            Action::Saves(id) => {
 +                if let Some(root) = &self.data_dir {
-+                    let path = root.join("user/savedata").join(format!("{id:016X}"));
++                    let path = root.join("save/savedata").join(format!("{id:016X}"));
 +                    match std::fs::create_dir_all(&path) {
 +                        Ok(()) => show_folder(&path),
-+                        Err(e) => self.menus.message = Some(format!("Could not open saves: {e}")),
-+                    }
-+                }
-+            }
-             Action::Mods(program_id) => {
-                 if let Some(data_dir) = &self.data_dir {
-                     let folder = zakuro_core::mods::dir(data_dir, program_id);
-+                    let disabled = storage::disabled(&folder);
-+                    let folder = if disabled.is_dir() { disabled } else { folder };
-                     let made = std::fs::create_dir_all(folder.join("romfs")).and_then(|()| std::fs::create_dir_all(folder.join("textures")));
-                     match made {
-                         Ok(()) => show_folder(&folder),
-@@ -1206,7 +1258,7 @@ impl App {
++                        Err(e) => self.menus.save_notice = Some((true, format!("Could not open saves: {e}"))),
+                     }
+                 }
+             }
+@@ -1206,7 +1396,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -419,7 +772,54 @@ index 301e984..ec7c97f 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1397,7 +1449,9 @@ impl App {
+@@ -1272,6 +1462,46 @@ impl App {
+                     self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
+                 }
+             }
++            Action::CheatForTitle(program_id, index, on) => {
++                if let Some(game) = self.game.as_mut().filter(|g| g.system.title.as_ref().is_some_and(|t| t.program_id() == program_id)) {
++                    if let Some(cheat) = game.system.cheats.get_mut(index) {
++                        cheat.enabled = on;
++                        if cheat.builtin {
++                            let names = self.settings.enhancements.entry(format!("{program_id:016X}")).or_default();
++                            names.retain(|name| *name != cheat.name);
++                            if on { names.push(cheat.name.clone()); }
++                            self.settings.save();
++                        } else {
++                            self.save_cheats();
++                        }
++                    }
++                } else if let Some(dir) = &self.data_dir {
++                    let path = zakuro_core::cheats::path(dir, program_id);
++                    let mut cheats = zakuro_core::cheats::load(&path);
++                    if let Some(cheat) = cheats.get_mut(index) {
++                        cheat.enabled = on;
++                        let _ = zakuro_core::cheats::save(&path, &cheats);
++                    }
++                }
++                self.menus.launcher_cheats = None;
++            }
++            Action::CheatsFolderForTitle(_program_id) => {
++                if let Some(dir) = &self.data_dir {
++                    let folder = dir.join("cheats");
++                    match std::fs::create_dir_all(&folder) {
++                        Ok(()) => show_folder(&folder),
++                        Err(error) => self.menus.message = Some(format!("The cheats folder can't be made: {error}")),
++                    }
++                }
++            }
++            Action::ReloadCheatsForTitle(_program_id) => {
++                self.menus.launcher_cheats = None;
++                if let (Some(path), Some(game)) = (self.cheats_path(), &mut self.game) {
++                    let enhancements: Vec<_> = game.system.cheats.drain(..).filter(|cheat| cheat.builtin).collect();
++                    game.system.cheats = zakuro_core::cheats::load(&path);
++                    game.system.cheats.extend(enhancements);
++                }
++            }
+             Action::Cheat(index, on) => {
+                 let Some(game) = &mut self.game else { return };
+                 let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
+@@ -1397,7 +1627,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
@@ -430,7 +830,7 @@ index 301e984..ec7c97f 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1407,25 +1461,33 @@ impl App {
+@@ -1407,25 +1639,33 @@ impl App {
              // the next one a frame later, or right away after falling behind, at the console's rate on average
              self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
@@ -470,7 +870,16 @@ index 301e984..ec7c97f 100644
                  };
                  window.set_title(&title);
              }
-@@ -1685,7 +1747,7 @@ impl App {
+@@ -1604,7 +1844,7 @@ impl App {
+     /// the file of a slot of the running game's save states
+     fn state_path(&self, slot: u8) -> Option<PathBuf> {
+         let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
+-        Some(self.data_dir.as_ref()?.join("states").join(format!("{program_id:016X}")).join(format!("{slot}.state")))
++        Some(self.data_dir.as_ref()?.join("save").join("states").join(format!("{program_id:016X}")).join(format!("{slot}.state")))
+     }
+ 
+     /// saves the running game's state to the slot chosen
+@@ -1685,7 +1925,7 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -479,16 +888,34 @@ index 301e984..ec7c97f 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1711,7 +1773,7 @@ impl App {
+@@ -1697,10 +1937,12 @@ impl App {
+                 port: self.room_server.as_ref().map(|server| server.port()),
+             }
+         });
+-        let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
++        let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open || self.menus.settings_open).map(|game| {
+             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
+         });
+         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
++        let pad_name = self.gamepads.primary_name();
++        let data_dir = self.data_dir.clone();
+         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
+         let mut actions = Vec::new();
+         let overlay = gui.frame(window, |ui| {
+@@ -1711,10 +1953,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
 -                None => actions.extend(menus.library(ui, library, settings, jobs, waiting)),
-+                None => actions.extend(menus.library(ui, library, settings, jobs, waiting, self.data_dir.as_deref())),
++                None => actions.extend(menus.library(ui, library, settings, jobs, waiting, data_dir.as_deref(), pad_name.as_deref())),
              }
              let own = program_id.is_some_and(|id| settings.has_own(id));
-             actions.extend(menus.settings(ui.ctx(), settings, own));
-@@ -1759,7 +1821,8 @@ impl App {
+-            actions.extend(menus.settings(ui.ctx(), settings, own));
++            actions.extend(menus.settings(ui.ctx(), settings, own, data_dir.as_deref(), program_id, cheats.as_deref(), pad_name.as_deref()));
+             actions.extend(menus.game_settings(ui.ctx(), settings));
+             if menus.multiplayer_open {
+                 actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
+@@ -1759,7 +2001,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -498,6 +925,42 @@ index 301e984..ec7c97f 100644
              Err(error) => {
                  log::error!("presentation failed: {error}");
                  event_loop.exit();
+diff --git a/crates/zakuro/src/library.rs b/crates/zakuro/src/library.rs
+index 8d9df9c..7e81790 100644
+--- a/crates/zakuro/src/library.rs
++++ b/crates/zakuro/src/library.rs
+@@ -140,11 +140,26 @@ impl Library {
+ /// the games in folder, and the Download Play children
+ fn scan(folder: &Path, data_dir: Option<&Path>) -> (Vec<Game>, Vec<Addon>) {
+     let Ok(entries) = std::fs::read_dir(folder) else { return (Vec::new(), Vec::new()) };
+-    let paths = entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).filter(|path| {
+-        path.extension()
+-            .and_then(|extension| extension.to_str())
+-            .is_some_and(|extension| GAME_FILES.contains(&extension.to_ascii_lowercase().as_str()))
+-    });
++    let mut paths = Vec::new();
++    for entry in entries.flatten() {
++        let path = entry.path();
++        if path.is_dir() {
++            let name = entry.file_name();
++            let name = name.to_string_lossy();
++            if name != "cache" && !name.starts_with('.') {
++                if let Ok(sub) = std::fs::read_dir(&path) {
++                    for sub_entry in sub.flatten() {
++                        let sp = sub_entry.path();
++                        if sp.extension().and_then(|e| e.to_str()).is_some_and(|e| GAME_FILES.contains(&e.to_ascii_lowercase().as_str())) {
++                            paths.push(sp);
++                        }
++                    }
++                }
++            }
++        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| GAME_FILES.contains(&e.to_ascii_lowercase().as_str())) {
++            paths.push(path);
++        }
++    }
+     let (mut games, mut addons, mut children) = (Vec::new(), Vec::new(), Vec::new());
+     for path in paths {
+         match addon(&path) {
 diff --git a/crates/zakuro/src/main.rs b/crates/zakuro/src/main.rs
 index 8a5163d..1469bdf 100644
 --- a/crates/zakuro/src/main.rs
@@ -509,10 +972,10 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..33c7604 100644
+index d3478f8..a6fb61d 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -4,17 +4,19 @@ use std::collections::HashMap;
+@@ -4,32 +4,42 @@ use std::collections::HashMap;
  use std::path::{Path, PathBuf};
  use std::sync::mpsc::{channel, Receiver};
  
@@ -534,17 +997,51 @@ index d3478f8..33c7604 100644
  /// what the user asked for
  #[derive(Debug, Clone, PartialEq)]
  pub enum Action {
-@@ -47,6 +49,9 @@ pub enum Action {
++    DragWindow,
++    OpenUrl(String),
+     Play(PathBuf),
++    SetFullscreen(bool),
+     /// recompile these games of the library, one after another
+     Recompile(Vec<Wanted>),
+     /// download a compiler, then recompile these games of the library w/ it
+     DownloadCompiler(Vec<Wanted>),
+-    /// show the mods folder of the game w/ this program id
+-    Mods(u64),
+     /// stop recompiling the game w/ this id, or waiting to
+     CancelRecompile(u64),
+     /// leave only the game recompiling now, none of those waiting
+     CancelWaiting,
+     ChooseFolder,
++    PickSetupFolder,
++    SetupGame(PathBuf),
++    SetupFinished(PathBuf),
++    OpenExtracted,
++    DeleteGameFiles,
++    ImportFonts,
++    RemoveFonts,
+     ChooseBackground,
+     /// pick the picture the cameras see
+     ChooseCameraPicture,
+@@ -47,6 +57,11 @@ pub enum Action {
      Resume,
      Reset,
      Library,
 +    Saves(u64),
 +    Manage(u64, crate::storage::Operation),
++    RestoreBackup(u64, PathBuf),
 +    Logs,
++    SaveLogsTo,
      Fullscreen,
      /// copy what a report on the game needs
      CopyReport,
-@@ -67,6 +72,11 @@ pub enum Action {
+@@ -63,10 +78,40 @@ pub enum Action {
+     ReloadCheats,
+     /// show the cheats folder (no judgment)
+     CheatsFolder,
++    CheatForTitle(u64, usize, bool),
++    ReloadCheatsForTitle(u64),
++    CheatsFolderForTitle(u64),
+ }
  
  #[derive(Default)]
  pub struct Menus {
@@ -552,11 +1049,33 @@ index d3478f8..33c7604 100644
 +    tab: usize,
 +    section: usize,
 +    scene: Option<(bool, egui::TextureHandle)>,
-+    pub(crate) summary: Option<(u64, std::time::Instant, String)>,
++    pub(crate) summary: Option<(u64, std::time::Instant, String, u64)>,
++    pub(crate) backups_cache: Option<(u64, std::time::Instant, Vec<crate::storage::BackupEntry>)>,
++    pub(crate) save_notice: Option<(bool, String)>,
++    pub(crate) logs_saved: Option<String>,
++    pub(crate) files_message: Option<String>,
++    pub(crate) font_message: Option<String>,
++    pub(crate) setup_source: Option<PathBuf>,
++    pub(crate) setup_error: Option<String>,
++    pub(crate) setup_job: Option<crate::storage::SetupJob>,
++    pub(crate) pending_auto_compile: bool,
++    pub(crate) changing_folder: bool,
++    pub(crate) play_prompt: Option<PathBuf>,
++    pub(crate) play_dont_ask: bool,
++    pub(crate) play_fullscreen_default: bool,
++    pub(crate) confirm_delete_files: bool,
++    pub(crate) confirm_restore_backup: Option<PathBuf>,
++    pub(crate) opt_focus: usize,
++    pub(crate) opt_desc: String,
++    pub(crate) controls_sub: bool,
++    pub(crate) controls_cat: usize,
++    pub(crate) controls_dev_pad: bool,
++    pub(crate) controls_msg: String,
++    pub(crate) launcher_cheats: Option<(u64, Vec<(String, bool, String, bool)>)>,
      /// the menu over a running game
      pub menu_open: bool,
      /// the cheats window, and the cheat being written in it
-@@ -97,7 +107,6 @@ pub struct Menus {
+@@ -97,10 +142,16 @@ pub struct Menus {
      typing: Option<(Request, String)>,
      /// the library's games to recompile once the player agrees to download a compiler for them
      pub compiler_offer: Option<Vec<Wanted>>,
@@ -564,7 +1083,25 @@ index d3478f8..33c7604 100644
      background: Background,
  }
  
-@@ -204,185 +213,6 @@ impl Menus {
++impl Menus {
++    pub fn start_setup(&mut self, source: PathBuf, extracted: PathBuf) {
++        self.setup_error = None;
++        self.setup_job = Some(crate::storage::SetupJob::start(source, extracted));
++    }
++}
++
+ /// the room the player is in, as the multiplayer window shows it
+ pub struct RoomView {
+     pub name: String,
+@@ -133,6 +184,7 @@ pub struct OfferView {
+ 
+ /// the picture behind the library, decoded away from the UI
+ #[derive(Default)]
++#[allow(dead_code)]
+ struct Background {
+     /// the file shown or being read
+     path: Option<PathBuf>,
+@@ -204,185 +256,6 @@ impl Menus {
          self.menu_open || self.settings_open || self.game_settings.is_some()
      }
  
@@ -750,7 +1287,7 @@ index d3478f8..33c7604 100644
      /// what goes over a running game, the menu when it's open and the frame rate when asked for
      #[allow(clippy::too_many_arguments)]
      pub fn game(
-@@ -424,11 +254,11 @@ impl Menus {
+@@ -424,11 +297,11 @@ impl Menus {
                      });
                  });
          }
@@ -764,14 +1301,92 @@ index d3478f8..33c7604 100644
                  });
              });
          }
-@@ -679,23 +509,12 @@ impl Menus {
+@@ -515,35 +388,33 @@ impl Menus {
+     pub fn cheats(&mut self, ctx: &egui::Context, cheats: &[(String, bool, String, bool)]) -> Vec<Action> {
+         let mut actions = Vec::new();
+         let mut open = self.cheats_open;
+-        egui::Window::new("Cheats").open(&mut open).default_width(380.0).show(ctx, |ui| {
+-            let mut checkbox = |ui: &mut egui::Ui, index: usize, name: &str, enabled: bool, notes: &str| {
+-                let mut on = enabled;
+-                let mut response = ui.checkbox(&mut on, name);
+-                if !notes.is_empty() {
+-                    response = response.on_hover_text(notes);
+-                }
+-                if response.changed() {
+-                    actions.push(Action::Cheat(index, on));
+-                }
+-            };
+-            // Zakuro's own, tested on this build of the game
++        egui::Window::new("Cheats").open(&mut open).default_width(420.0).show(ctx, |ui| {
++            let mut dummy = usize::MAX;
++            let mut oc = OptContext::new(ui, 0.9, BLUE, &mut dummy);
+             if cheats.iter().any(|cheat| cheat.3) {
+-                ui.label(RichText::new("Enhancements").strong());
++                oc.section("Enhancements");
+                 for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| cheat.3) {
+-                    checkbox(ui, index, name, *enabled, "");
+-                    // what it does to the game and who made it, in sight b4 it gets turned on
+-                    ui.indent(index, |ui| ui.label(RichText::new(notes).weak().small()));
++                    let mut on = *enabled;
++                    if oc.toggle(name, &mut on, false, notes) {
++                        actions.push(Action::Cheat(index, on));
++                    }
+                 }
+-                ui.separator();
+             }
+             if !cheats.iter().any(|cheat| !cheat.3) {
+                 ui.label(RichText::new("No cheats yet. Add one below, or put the cheat file Citra or Azahar has for this game in the cheats folder.").weak());
++            } else {
++                oc.section("Cheats");
++                egui::ScrollArea::vertical().max_height(300.0).show(ui, |u| {
++                    let mut d2 = usize::MAX;
++                    let mut sc = OptContext::new(u, 0.9, BLUE, &mut d2);
++                    for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| !cheat.3) {
++                        let mut on = *enabled;
++                        if sc.toggle(name, &mut on, false, notes) {
++                            actions.push(Action::Cheat(index, on));
++                        }
++                    }
++                });
+             }
+-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+-                for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| !cheat.3) {
+-                    checkbox(ui, index, name, *enabled, notes);
+-                }
+-            });
+             ui.separator();
+             ui.label("Add a cheat");
+             ui.add(egui::TextEdit::singleline(&mut self.cheat_name).hint_text("Name"));
+@@ -678,179 +549,56 @@ impl Menus {
+         actions
      }
  
-     /// the settings window, when open, own says the running game has settings of its own, which go over these
+-    /// the settings window, when open, own says the running game has settings of its own, which go over these
 -    pub fn settings(&mut self, ctx: &egui::Context, settings: &mut Settings, own: bool) -> Vec<Action> {
--        let mut actions = Vec::new();
++    #[allow(clippy::too_many_arguments)]
++    pub fn settings(
++        &mut self,
++        ctx: &egui::Context,
++        settings: &mut Settings,
++        _own: bool,
++        root: Option<&Path>,
++        program_id: Option<u64>,
++        cheats: Option<&[(String, bool, String, bool)]>,
++        pad_name: Option<&str>,
++    ) -> Vec<Action> {
+         let mut actions = Vec::new();
 -        let before = settings.clone();
--        let mut open = self.settings_open;
++        if !self.settings_open {
++            return actions;
++        }
++        let id = program_id.unwrap_or(X_ID);
++        let theme = Theme::of(id == Y_ID);
++        let sr = ctx.content_rect();
++        let scale = (sr.width() / 1280.).min(sr.height() / 720.).clamp(0.55, 1.4);
++        let w = (sr.width() - 48. * scale).min(1160. * scale).max(320.);
++        let h = (sr.height() - 48. * scale).min(600. * scale).max(240.);
++        let panel_rect = egui::Rect::from_center_size(sr.center(), egui::vec2(w, h));
+         let mut open = self.settings_open;
 -        // taller than a screen has room for, so it scrolls, and it can be dragged to any size that fits
 -        let room = ctx.content_rect().height() - 16.0;
 -        egui::Window::new("Settings")
@@ -780,125 +1395,255 @@ index d3478f8..33c7604 100644
 -            .vscroll(true)
 -            .default_size([460.0, room])
 -            .max_height(room)
--            .show(ctx, |ui| {
-+    fn settings_body(&mut self, ui: &mut egui::Ui, settings: &mut Settings, own: bool, section: Option<usize>, actions: &mut Vec<Action>) {
-                 if own {
-                     ui.label(RichText::new("This game has settings of its own, which go over these. They are in Settings for this game, in the menu.").weak());
-                 }
++        egui::Area::new(egui::Id::new("settings"))
++            .fixed_pos(panel_rect.min)
++            .order(egui::Order::Foreground)
+             .show(ctx, |ui| {
+-                if own {
+-                    ui.label(RichText::new("This game has settings of its own, which go over these. They are in Settings for this game, in the menu.").weak());
+-                }
 -                ui.heading("Games");
-+                if section.is_none() || section == Some(0) {
-+                ui.heading("Game files");
-                 ui.horizontal(|ui| {
-                     match &settings.games {
-                         Some(folder) => ui.label(folder.display().to_string()),
-@@ -707,6 +526,8 @@ impl Menus {
-                 });
- 
-                 ui.separator();
-+                }
-+                if section.is_none() || section == Some(1) {
-                 ui.heading("Graphics");
-                 egui::ComboBox::from_label("Presented with")
-                     .selected_text(match settings.renderer {
-@@ -724,6 +545,18 @@ impl Menus {
-                 });
-                 let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
-                 ui.add_enabled_ui(interpolates, |ui| interpolation(ui, &mut settings.frame_interpolation));
-+                ui.horizontal(|ui| {
-+                    ui.label("Presentation rate");
-+                    for rate in [30, 60, 120] {
-+                        ui.selectable_value(&mut settings.display_hz, rate, format!("{rate} Hz"));
-+                    }
-+                });
-+                ui.small("120 Hz repeats frames when time permits. The 3DS clock stays at 1x.");
-+                egui::ComboBox::from_label("Touch screen position (F10)").selected_text(settings.dock.name()).show_ui(ui, |ui| {
-+                    for dock in [Screens::DockLeftTop, Screens::DockRightTop, Screens::DockLeftBottom, Screens::LargeTop] {
-+                        ui.selectable_value(&mut settings.dock, dock, dock.name());
-+                    }
-+                });
-                 window_scale(ui, &mut settings.scale);
-                 screens(ui, &mut settings.layout);
-                 rotation(ui, &mut settings.orientation);
-@@ -737,12 +570,14 @@ impl Menus {
-                 ui.checkbox(&mut settings.swap_eyes, "Swap eyes")
-                     .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
-                 ui.label(
+-                ui.horizontal(|ui| {
+-                    match &settings.games {
+-                        Some(folder) => ui.label(folder.display().to_string()),
+-                        None => ui.label(RichText::new("none").weak()),
+-                    };
+-                    if ui.button("Choose…").clicked() {
+-                        actions.push(Action::ChooseFolder);
+-                    }
+-                });
+-
+-                ui.separator();
+-                ui.heading("Graphics");
+-                egui::ComboBox::from_label("Presented with")
+-                    .selected_text(match settings.renderer {
+-                        Renderer::Vulkan => "Vulkan",
+-                        Renderer::OpenGl => "OpenGL",
+-                    })
+-                    .show_ui(ui, |ui| {
+-                        ui.selectable_value(&mut settings.renderer, Renderer::Vulkan, "Vulkan");
+-                        ui.selectable_value(&mut settings.renderer, Renderer::OpenGl, "OpenGL");
+-                    });
+-                rasterizer(ui, &mut settings.hardware_rasterizer);
+-                ui.add_enabled_ui(settings.hardware_rasterizer, |ui| {
+-                    resolution(ui, &mut settings.resolution);
+-                    texture_packs(ui, &mut settings.texture_packs);
+-                });
+-                let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
+-                ui.add_enabled_ui(interpolates, |ui| interpolation(ui, &mut settings.frame_interpolation));
+-                window_scale(ui, &mut settings.scale);
+-                screens(ui, &mut settings.layout);
+-                rotation(ui, &mut settings.orientation);
+-                filter(ui, &mut settings.filter);
+-                integer_scale(ui, &mut settings.integer_scale);
+-                top_shape(ui, &mut settings.top_shape);
+-                stereo_3d(ui, &mut settings.stereo);
+-                let stereo = settings.stereo != Stereo3d::Off;
+-                ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
+-                // on whatever the 3D is here, a game can have its own
+-                ui.checkbox(&mut settings.swap_eyes, "Swap eyes")
+-                    .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
+-                ui.label(
 -                    RichText::new("F9 switches them while playing, F10 between the top and the bottom screen alone.").weak(),
-+                    RichText::new("F10 toggles the touch screen. F9 cycles layouts. F11 toggles fullscreen.").weak(),
++                let (rect, _) = ui.allocate_exact_size(panel_rect.size(), egui::Sense::hover());
++                self.draw_settings_panel(
++                    ui,
++                    rect,
++                    scale,
++                    theme,
++                    true,
++                    settings,
++                    root,
++                    id,
++                    cheats.unwrap_or(&[]),
++                    pad_name,
++                    &mut actions,
                  );
 -                ui.label(RichText::new("The presenter changes the next time Zakuro starts, the 3D with the next game.").weak());
-+                ui.label(RichText::new("The presenter changes the next time PokeXY-Victor starts, the 3D with the next game.").weak());
- 
-                 ui.separator();
+-
+-                ui.separator();
 -                ui.heading("Emulation");
-+                }
-+                if section.is_none() || section == Some(2) {
-+                ui.heading("System");
-                 language(ui, &mut settings.language);
-                 egui::ComboBox::from_label("Cameras").selected_text(settings.camera.name()).show_ui(ui, |ui| {
-                     for source in CameraSource::ALL {
-@@ -774,13 +609,17 @@ impl Menus {
-                 ui.label(RichText::new("It changes with the next game started, or Reset.").weak());
- 
-                 ui.separator();
-+                }
-+                if section.is_none() || section == Some(3) {
-                 ui.heading("Sound");
-                 ui.add(egui::Slider::new(&mut settings.volume, 0.0..=1.0).text("Volume").show_value(false));
-                 ui.checkbox(&mut settings.mute, "Mute");
- 
-                 ui.separator();
-+                }
-+                if section.is_none() || section == Some(4) {
-                 ui.heading("Interface");
+-                language(ui, &mut settings.language);
+-                egui::ComboBox::from_label("Cameras").selected_text(settings.camera.name()).show_ui(ui, |ui| {
+-                    for source in CameraSource::ALL {
+-                        ui.selectable_value(&mut settings.camera, source, source.name());
+-                    }
+-                })
+-                .response
+-                .on_hover_text("What the console's cameras see. The computer's camera turns on only while a game takes pictures.");
+-                if settings.camera == CameraSource::Picture {
+-                    ui.horizontal(|ui| {
+-                        ui.label("Picture");
+-                        match &settings.camera_picture {
+-                            Some(path) => ui.label(path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()),
+-                            None => ui.label(RichText::new("none").weak()),
+-                        };
+-                        if ui.button("Choose…").clicked() {
+-                            actions.push(Action::ChooseCameraPicture);
+-                        }
+-                    });
+-                }
+-                egui::ComboBox::from_label("Microphone").selected_text(settings.microphone.name()).show_ui(ui, |ui| {
+-                    for source in MicrophoneSource::ALL {
+-                        ui.selectable_value(&mut settings.microphone, source, source.name());
+-                    }
+-                })
+-                .response
+-                .on_hover_text("What the console's microphone hears. The computer's microphone is open only while a game listens, which some do all the time, Super Mario 3D Land among them. Holding M blows into it either way, for games that ask you to.");
+-                code(ui, &mut settings.recompiled);
+-                ui.label(RichText::new("It changes with the next game started, or Reset.").weak());
+-
+-                ui.separator();
+-                ui.heading("Sound");
+-                ui.add(egui::Slider::new(&mut settings.volume, 0.0..=1.0).text("Volume").show_value(false));
+-                ui.checkbox(&mut settings.mute, "Mute");
+-
+-                ui.separator();
+-                ui.heading("Interface");
 -                ui.checkbox(&mut settings.show_fps, "Show the frame rate");
-+                ui.checkbox(&mut settings.show_fps, "Show FPS, average frame time and CPU mode");
-                 ui.horizontal(|ui| {
-                     ui.label("Library background");
-                     match &settings.background {
-@@ -803,6 +642,8 @@ impl Menus {
- 
- 
-                 ui.separator();
-+                }
-+                if section.is_none() || section == Some(5) {
-                 ui.heading("Controls");
-                 egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-                     for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
-@@ -824,6 +665,8 @@ impl Menus {
-                 ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
- 
-                 ui.separator();
-+                }
-+                if section.is_none() || section == Some(6) {
-                 ui.heading("Controller");
-                 egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-                     for (i, (name, button)) in settings.pad.all_mut().into_iter().enumerate() {
-@@ -843,6 +686,23 @@ impl Menus {
-                     settings.pad = PadButtons::default();
-                     self.rebinding_pad = None;
+-                ui.horizontal(|ui| {
+-                    ui.label("Library background");
+-                    match &settings.background {
+-                        Some(path) => ui.label(path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()),
+-                        None => ui.label(RichText::new("none").weak()),
+-                    };
+-                    if ui.button("Choose…").clicked() {
+-                        actions.push(Action::ChooseBackground);
+-                    }
+-                    if settings.background.is_some() && ui.button("Remove").clicked() {
+-                        settings.background = None;
+-                    }
+-                });
+-                ui.add_enabled(
+-                    settings.background.is_some(),
+-                    egui::Slider::new(&mut settings.background_opacity, 0.0..=1.0)
+-                        .text("Opacity")
+-                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+-                );
+-
+-
+-                ui.separator();
+-                ui.heading("Controls");
+-                egui::Grid::new("controls").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+-                    for (i, (name, key)) in settings.keys.all_mut().into_iter().enumerate() {
+-                        ui.label(name);
+-                        let text = if self.rebinding == Some(i) { "press a key…".to_owned() } else { key_name(*key) };
+-                        if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {
+-                            self.rebinding = Some(i);
+-                            self.rebinding_pad = None;
+-                        }
+-                        if i % 2 == 1 {
+-                            ui.end_row();
+-                        }
+-                    }
+-                });
+-                if ui.button("Default controls").clicked() {
+-                    settings.keys = Keys::default();
+-                    self.rebinding = None;
+-                }
+-                ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
+-
+-                ui.separator();
+-                ui.heading("Controller");
+-                egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+-                    for (i, (name, button)) in settings.pad.all_mut().into_iter().enumerate() {
+-                        ui.label(name);
+-                        let text = if self.rebinding_pad == Some(i) { "press a button…" } else { button_name(*button) };
+-                        if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {
+-                            self.rebinding_pad = Some(i);
+-                            self.rebinding = None;
+-                        }
+-                        if i % 2 == 1 {
+-                            ui.end_row();
+-                        }
+-                    }
+-                });
+-                ui.label(RichText::new("The circle pad is the left stick, and Home opens the menu over the game.").weak());
+-                if ui.button("Default controller").clicked() {
+-                    settings.pad = PadButtons::default();
+-                    self.rebinding_pad = None;
++                if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.controls_sub && self.rebinding.is_none() && self.rebinding_pad.is_none() {
++                    open = false;
                  }
-+                }
-+    }
-+
-+    pub fn settings(&mut self, ctx: &egui::Context, settings: &mut Settings, own: bool) -> Vec<Action> {
-+        let mut actions = Vec::new();
-+        let before = settings.clone();
-+        let mut open = self.settings_open;
-+        // taller than a screen has room for, so it scrolls, and it can be dragged to any size that fits
-+        let room = ctx.content_rect().height() - 16.0;
-+        egui::Window::new("Settings")
-+            .id(egui::Id::new("settings"))
-+            .open(&mut open)
-+            .vscroll(true)
-+            .default_size([460.0, room])
-+            .max_height(room)
-+            .show(ctx, |ui| {
-+                self.settings_body(ui, settings, own, None, &mut actions);
              });
          self.settings_open = open;
          if !open {
-@@ -1119,8 +979,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
+             self.rebinding = None;
+             self.rebinding_pad = None;
+-        }
+-        if *settings != before {
+-            actions.push(Action::Settings);
++            self.controls_sub = false;
+         }
+         actions
+     }
+@@ -1005,13 +753,13 @@ impl Menus {
+     }
+ }
+ 
+-/// a row of a game's own settings
+-/// ticked, the game has a value of its own, starting from the general one
+-/// unticked, it follows the general one, which shows greyed out
++/// a row of a game's own settings using arrow toggle (no checkboxes)
+ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl FnOnce(&mut egui::Ui, &mut T)) {
+     ui.horizontal(|ui| {
+         let mut ticked = own.is_some();
+-        if ui.checkbox(&mut ticked, "").on_hover_text("This game's own, rather than the general setting.").changed() {
++        let lbl = if ticked { "◀ Custom ▶" } else { "◀ Default ▶" };
++        if ui.button(lbl).on_hover_text("This game's own, rather than the general setting.").clicked() {
++            ticked = !ticked;
+             *own = ticked.then(|| general.clone());
+         }
+         let mut value = own.clone().unwrap_or_else(|| general.clone());
+@@ -1022,8 +770,21 @@ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl
+     });
+ }
+ 
++fn arrow_toggle(ui: &mut egui::Ui, label: &str, value: &mut bool) -> bool {
++    let mut changed = false;
++    ui.horizontal(|ui| {
++        ui.label(label);
++        let text = if *value { "◀ On ▶" } else { "◀ Off ▶" };
++        if ui.button(text).clicked() {
++            *value = !*value;
++            changed = true;
++        }
++    });
++    changed
++}
++
+ fn rasterizer(ui: &mut egui::Ui, value: &mut bool) {
+-    ui.checkbox(value, "Draw the 3D on the GPU");
++    arrow_toggle(ui, "Draw the 3D on the GPU", value);
+ }
+ 
+ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
+@@ -1032,13 +793,11 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
+ }
+ 
+ fn texture_packs(ui: &mut egui::Ui, value: &mut bool) {
+-    ui.checkbox(value, "Texture packs")
+-        .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
++    arrow_toggle(ui, "Texture packs", value);
+ }
+ 
+ fn interpolation(ui: &mut egui::Ui, value: &mut bool) {
+-    ui.checkbox(value, "Frame interpolation")
+-        .on_hover_text("A game at 30 frames a second gets a picture drawn in between each two of its own, with everything halfway between where it was in both, so it moves at 60. The screens show a 60th of a second late. It takes the 3D drawn on the GPU and the Vulkan presenter.");
++    arrow_toggle(ui, "Frame interpolation", value);
+ }
+ 
+ fn window_scale(ui: &mut egui::Ui, value: &mut u32) {
+@@ -1074,7 +833,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+ }
+ 
+ fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
+-    ui.checkbox(value, "Scale by whole numbers only").on_hover_text("Every pixel gets the same size, with a border around the screens.");
++    arrow_toggle(ui, "Scale by whole numbers only", value);
+ }
+ 
+ fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
+@@ -1119,8 +878,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
  
  /// what runs the game's code
  fn code(ui: &mut egui::Ui, recompiled: &mut bool) {
@@ -909,7 +1654,7 @@ index d3478f8..33c7604 100644
  }
  
  /// a line a GameOverlay keeps over the game, in the bottom right corner
-@@ -1136,6 +996,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
+@@ -1136,6 +895,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
  }
  
  /// the games that aren't recompiling or waiting to, each once, the same game being in the folder twice as a .3ds and a .cci say
@@ -917,6 +1662,15 @@ index d3478f8..33c7604 100644
  fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -> Vec<Wanted> {
      let busy = |id: u64| waiting.iter().any(|wanted| wanted.program_id == id) || jobs.iter().any(|job| job.program_id == id && !job.stage().finished());
      let mut idle: Vec<Wanted> = Vec::new();
+@@ -1212,7 +972,7 @@ mod tests {
+         for _ in 0..3 {
+             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+             ctx.run_ui(input, |ui| {
+-                menus.settings(ui.ctx(), &mut settings, false);
++                menus.settings(ui.ctx(), &mut settings, false, None, None, None, None);
+             })
+             .drop_without_applying_deltas();
+         }
 diff --git a/crates/zakuro/src/report.rs b/crates/zakuro/src/report.rs
 index becb927..4023b51 100644
 --- a/crates/zakuro/src/report.rs
@@ -936,7 +1690,7 @@ index becb927..4023b51 100644
      let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
      for line in &sink.recent {
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..a85fb33 100644
+index 5f8d429..7279c03 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -20,16 +20,19 @@ pub enum Renderer {
@@ -1037,16 +1791,24 @@ index 5f8d429..a85fb33 100644
          }
      }
  }
-@@ -524,6 +539,8 @@ pub struct GameSettings {
+@@ -524,6 +539,16 @@ pub struct GameSettings {
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
  #[serde(default)]
  pub struct Settings {
 +    pub dock: Screens,
 +    pub display_hz: u32,
++    pub fullscreen: bool,
++    pub screen_mode_set: bool,
++    pub bg_input: bool,
++    pub rumble: bool,
++    pub rumble_strength: u32,
++    pub button_icons: u8,
++    pub menu_confirm: u8,
++    pub right_click_tilt: bool,
      /// the folder the library lists games from
      pub games: Option<PathBuf>,
      /// the console's system language, titles pick their localized text and files by it
-@@ -602,10 +619,12 @@ impl Default for Settings {
+@@ -602,10 +627,20 @@ impl Default for Settings {
              hardware_rasterizer: true,
              resolution: 3,
              texture_packs: true,
@@ -1058,10 +1820,18 @@ index 5f8d429..a85fb33 100644
 +            layout: Screens::TopOnly,
 +            dock: Screens::LargeTop,
 +            display_hz: 60,
++            fullscreen: false,
++            screen_mode_set: false,
++            bg_input: false,
++            rumble: true,
++            rumble_strength: 100,
++            button_icons: 0,
++            menu_confirm: 1,
++            right_click_tilt: true,
              orientation: Orientation::North,
              filter: Filter::Smooth,
              integer_scale: false,
-@@ -615,7 +634,7 @@ impl Default for Settings {
+@@ -615,7 +650,7 @@ impl Default for Settings {
              swap_eyes: false,
              volume: 1.0,
              mute: false,
@@ -1070,7 +1840,7 @@ index 5f8d429..a85fb33 100644
              background: None,
              background_opacity: 0.35,
              keys: Keys::default(),
-@@ -703,7 +722,15 @@ impl Settings {
+@@ -703,7 +738,15 @@ impl Settings {
      pub fn load() -> Settings {
          let Some(path) = path() else { return Settings::default() };
          match std::fs::read_to_string(&path) {
@@ -1087,16 +1857,30 @@ index 5f8d429..a85fb33 100644
                  // kept aside, the next save would write over it
                  let aside = path.with_extension("toml.bad");
                  let _ = std::fs::copy(&path, &aside);
-@@ -742,7 +769,7 @@ fn path() -> Option<PathBuf> {
-     } else {
-         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
-     };
+@@ -732,17 +775,12 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
+     std::fs::write(path, text)
+ }
+ 
+-/// the system's place for a program's settings
++/// where the executable keeps its settings file, in the same folder as itself
+ fn path() -> Option<PathBuf> {
+-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+-    let dir = if cfg!(windows) {
+-        var("APPDATA")
+-    } else if cfg!(target_os = "macos") {
+-        var("HOME").map(|home| home.join("Library/Application Support"))
+-    } else {
+-        var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
+-    };
 -    dir.map(|dir| dir.join("zakuro").join("settings.toml"))
-+    dir.map(|dir| dir.join("pokexy-victor").join("settings.toml"))
++    if let Some(dir) = std::env::var_os("ZAKURO_DATA_DIR").filter(|value| !value.is_empty()) {
++        return Some(PathBuf::from(dir).join("settings.toml"));
++    }
++    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("settings.toml")))
  }
  
  #[cfg(test)]
-@@ -774,7 +801,7 @@ mod tests {
+@@ -774,7 +812,7 @@ mod tests {
          assert_eq!(settings.keys.a, KeyCode::KeyK);
          assert_eq!(settings.keys.b, Keys::default().b);
          assert_eq!(settings.scale, 2);
@@ -1106,7 +1890,7 @@ index 5f8d429..a85fb33 100644
  
      /// a game plays w/ what it has of its own and w/ the general settings in everything else, and no other game gets touched
 diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs
-index 5199c13..9a48144 100644
+index 5199c13..d8ea8af 100644
 --- a/crates/zakuro/src/zig.rs
 +++ b/crates/zakuro/src/zig.rs
 @@ -3,6 +3,16 @@
@@ -1126,7 +1910,21 @@ index 5199c13..9a48144 100644
  use std::sync::atomic::{AtomicBool, Ordering};
  use std::time::Duration;
  
-@@ -70,7 +80,7 @@ enum Fetcher {
+@@ -42,12 +52,7 @@ pub fn download_size() -> Option<u64> {
+ 
+ /// where Zakuro keeps the tools it downloads, the local app data on Windows (doesn't roam w/ the user) and the data folder elsewhere
+ pub fn tools_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
+-    if cfg!(windows) {
+-        let local = std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty())?;
+-        Some(PathBuf::from(local).join("zakuro").join("tools"))
+-    } else {
+-        data_dir.map(|dir| dir.join("tools"))
+-    }
++    data_dir.map(|dir| dir.join("tools"))
+ }
+ 
+ fn folder(tools: &Path) -> PathBuf {
+@@ -70,7 +75,7 @@ enum Fetcher {
  impl Fetcher {
      fn find() -> Option<Fetcher> {
          let runs = |program: &str| {
@@ -1135,7 +1933,7 @@ index 5199c13..9a48144 100644
          };
          [Fetcher::Curl, Fetcher::Wget].into_iter().find(|fetcher| runs(fetcher.program()))
      }
-@@ -84,7 +94,7 @@ impl Fetcher {
+@@ -84,7 +89,7 @@ impl Fetcher {
  
      /// a command downloading url to path, or to its output w/o one, giving up after seconds
      fn command(self, url: &str, path: Option<&Path>, seconds: u32) -> Command {
@@ -1144,7 +1942,7 @@ index 5199c13..9a48144 100644
          match self {
              Fetcher::Curl => {
                  command.args(["-fL", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", &seconds.to_string()]);
-@@ -227,7 +237,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
+@@ -227,7 +232,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
      let _ = std::fs::remove_dir_all(&staging);
      std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
      let xz = archive.to_string_lossy().ends_with(".tar.xz.part");

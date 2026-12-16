@@ -35,6 +35,50 @@ def quiet_compiler():
                         "creation_flags(BELOW_NORMAL_PRIORITY_CLASS | 0x0800_0000)")
     source.write_text(code, encoding="utf8", newline="\n")
 
+    abi_lib = compiler / "abi/src/lib.rs"
+    abi_code = abi_lib.read_text(encoding="utf8")
+    old_lib_dir = '''pub fn library_dir() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        var("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
+    };
+    dir.map(|dir| dir.join("3dsrecomp"))
+}'''
+    new_lib_dir = '''pub fn library_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ZAKURO_DATA_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir).join("extracted"));
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("extracted")))
+}'''
+    assert abi_code.count(old_lib_dir) == 1
+    abi_lib.write_text(abi_code.replace(old_lib_dir, new_lib_dir), encoding="utf8", newline="\n")
+
+    build_rs = compiler / "src/build.rs"
+    build_code = build_rs.read_text(encoding="utf8")
+    old_cache_dir = '''pub fn cache_dir(program_id: u64) -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| home.join("Library/Caches"))
+    } else {
+        var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|home| home.join(".cache")))
+    };
+    base.unwrap_or_else(std::env::temp_dir).join("3dsrecomp").join(format!("{program_id:016X}"))
+}'''
+    new_cache_dir = '''pub fn cache_dir(program_id: u64) -> PathBuf {
+    let base = abi::library_dir().unwrap_or_else(|| std::env::temp_dir().join("3dsrecomp"));
+    base.join("cache").join(format!("{program_id:016X}"))
+}'''
+    assert build_code.count(old_cache_dir) == 1
+    build_rs.write_text(build_code.replace(old_cache_dir, new_cache_dir), encoding="utf8", newline="\n")
+
     manifest = TREE / "Cargo.toml"
     with manifest.open("a", encoding="utf8") as f:
         f.write(f'\n[patch."{url}"]\n')

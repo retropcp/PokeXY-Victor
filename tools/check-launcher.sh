@@ -10,9 +10,9 @@ for i in {1..30}; do
     if import -silent -window root launcher.png; then
         colors=$(identify -format "%k" launcher.png)
         if (( colors > 50 )); then
-            xdotool mousemove 1055 30 click 1
+            xdotool mousemove 1124 32 click 1
             sleep 1
-            xdotool mousemove 138 233 click 1
+            xdotool mousemove 160 117 click 1
             sleep 1
             import -silent -window root launcher-settings.png
             if cmp -s launcher.png launcher-settings.png; then
