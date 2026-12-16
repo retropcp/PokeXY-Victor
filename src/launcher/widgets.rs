@@ -245,13 +245,15 @@ impl Canvas<'_> {
     fn brand(&self) -> f32 {
         let p = self.ui.painter();
         let q = |x, y| self.point(x, y);
+        let wing_neutral = Color32::from_rgb(184, 178, 216);
+        let orb_neutral = Color32::from_rgb(226, 221, 245);
         for (points, col) in [
-            (vec![q(26., 20.), q(41., 30.), q(46., 37.), q(41., 46.)], self.accent()),
+            (vec![q(26., 20.), q(41., 30.), q(46., 37.), q(41., 46.)], wing_neutral),
             (vec![q(41., 30.), q(56., 20.), q(41., 46.), q(36., 38.)], TEXT),
         ] {
             p.add(egui::Shape::convex_polygon(points, col, Stroke::NONE));
         }
-        p.circle_filled(q(41., 23.), 3.8 * self.scale, self.accent());
+        p.circle_filled(q(41., 23.), 3.8 * self.scale, orb_neutral);
         self.text(64., 32., 20., TEXT, "PokeXY-Victor");
         let title_w = self.measure(20., "PokeXY-Victor");
         let vx = 64. + title_w + 10.;

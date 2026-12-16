@@ -83,7 +83,14 @@ impl Canvas<'_> {
 
             if let Some(j) = job {
                 let secs = j.elapsed().as_secs();
-                let tm = format!("Time {:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
+                let mut tm = format!("Time: {:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
+                if let Stage::Compiling { done, total } = j.stage() {
+                    if secs >= 10 && done >= 2 && done < total {
+                        let rem = (secs as f64) * ((total - done) as f64) / (done as f64);
+                        let mins = (rem / 60.0).ceil().max(1.0) as u64;
+                        tm.push_str(&format!(" ~{mins} min"));
+                    }
+                }
                 let tw = self.measure(16., &tm);
                 self.text_top(x + w - 24. - tw, cy + 22., 16., TEXT, &tm);
             }

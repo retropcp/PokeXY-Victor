@@ -476,7 +476,7 @@ pub fn save_logs_to(root: &Path, dest_parent: &Path) -> io::Result<PathBuf> {
     let dst = dest_parent.join(format!("PokeXY-Victor-logs-{}", stamp()));
     fs::create_dir_all(&dst)?;
     let mut copied = 0usize;
-    for file in ["victor.log", "victor.previous.log"] {
+    for file in ["xy-victor.log", "xy-victor.previous.log"] {
         let src = root.join("logs").join(file);
         if src.is_file() {
             fs::copy(src, dst.join(file))?;
