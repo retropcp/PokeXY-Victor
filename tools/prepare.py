@@ -52,6 +52,12 @@ def quiet_compiler():
     if let Some(dir) = std::env::var_os("ZAKURO_DATA_DIR").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(dir).join("extracted"));
     }
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|value| !value.is_empty()) {
+        let appimage_path = PathBuf::from(appimage);
+        if let Some(dir) = appimage_path.parent() {
+            return Some(dir.join("extracted"));
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("extracted")))

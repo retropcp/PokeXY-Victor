@@ -231,10 +231,10 @@ index b60cb43..3004d4a 100644
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
-index 617c3c5..517c3e6 100644
+index 617c3c5..649eeb2 100644
 --- a/crates/zakuro-gpu/src/raster/hardware.rs
 +++ b/crates/zakuro-gpu/src/raster/hardware.rs
-@@ -660,24 +660,11 @@ pub(crate) fn pipeline_cache(title: u64) -> Option<std::path::PathBuf> {
+@@ -660,24 +660,16 @@ pub(crate) fn pipeline_cache(title: u64) -> Option<std::path::PathBuf> {
      if cfg!(test) {
          return None;
      }
@@ -259,6 +259,11 @@ index 617c3c5..517c3e6 100644
 +    let dir = std::env::var_os("ZAKURO_DATA_DIR")
 +        .filter(|value| !value.is_empty())
 +        .map(std::path::PathBuf::from)
++        .or_else(|| {
++            std::env::var_os("APPIMAGE")
++                .filter(|value| !value.is_empty())
++                .and_then(|p| std::path::PathBuf::from(p).parent().map(std::path::Path::to_path_buf))
++        })
 +        .or_else(|| std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)))?;
 +    Some(dir.join("cache").join("pipelines").join(format!("{title:016X}.bin")))
  }
@@ -328,7 +333,7 @@ index c35a919..e0083e5 100644
          let name = format!("system {i}");
          fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..3d631aa 100644
+index 301e984..986974c 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -384,7 +389,7 @@ index 301e984..3d631aa 100644
      let program = if cfg!(windows) {
          "explorer"
      } else if cfg!(target_os = "macos") {
-@@ -194,24 +206,35 @@ fn show_folder(folder: &Path) {
+@@ -194,24 +206,40 @@ fn show_folder(folder: &Path) {
      } else {
          "xdg-open"
      };
@@ -426,13 +431,18 @@ index 301e984..3d631aa 100644
 +    }
 +}
 +
-+/// the app's own folder, where saves, extracted game files, logs, and settings live together
++/// the app's own folder (or the .AppImage file's folder on Linux), where saves, extracted game files, logs, and settings live together
 +fn default_data_dir() -> Option<PathBuf> {
++    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|value| !value.is_empty()) {
++        if let Some(dir) = Path::new(&appimage).parent() {
++            return Some(dir.to_path_buf());
++        }
++    }
 +    std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))
  }
  
  /// how long ago a state was saved, like a person would say it
-@@ -228,21 +251,20 @@ fn ago(time: std::time::SystemTime) -> String {
+@@ -228,21 +256,20 @@ fn ago(time: std::time::SystemTime) -> String {
      }
  }
  
@@ -460,7 +470,7 @@ index 301e984..3d631aa 100644
      }
  }
  
-@@ -433,6 +455,8 @@ struct App {
+@@ -433,6 +460,8 @@ struct App {
      /// frames run to a schedule instead of one after another,
      /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
      next_frame: Instant,
@@ -469,7 +479,7 @@ index 301e984..3d631aa 100644
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -526,8 +550,12 @@ impl ApplicationHandler for App {
+@@ -526,8 +555,12 @@ impl ApplicationHandler for App {
              return;
          }
  
@@ -484,7 +494,7 @@ index 301e984..3d631aa 100644
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
          }
-@@ -598,12 +626,17 @@ impl ApplicationHandler for App {
+@@ -598,12 +631,17 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
@@ -503,7 +513,7 @@ index 301e984..3d631aa 100644
                      let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.tilting_from = pressed.then_some(self.cursor);
                      self.tilt();
-@@ -634,7 +667,7 @@ impl App {
+@@ -634,7 +672,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -512,7 +522,7 @@ index 301e984..3d631aa 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -741,7 +774,10 @@ impl App {
+@@ -741,7 +779,10 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -524,7 +534,7 @@ index 301e984..3d631aa 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -850,16 +886,31 @@ impl App {
+@@ -850,16 +891,31 @@ impl App {
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
@@ -561,7 +571,7 @@ index 301e984..3d631aa 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -946,15 +997,27 @@ impl App {
+@@ -946,15 +1002,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -594,7 +604,7 @@ index 301e984..3d631aa 100644
              }
          }
      }
-@@ -968,6 +1031,7 @@ impl App {
+@@ -968,6 +1036,7 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -602,7 +612,7 @@ index 301e984..3d631aa 100644
          self.active = self.settings.for_game(self.program_id());
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
-@@ -1084,6 +1148,12 @@ impl App {
+@@ -1084,6 +1153,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -615,7 +625,7 @@ index 301e984..3d631aa 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1251,101 @@ impl App {
+@@ -1181,6 +1256,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -717,7 +727,7 @@ index 301e984..3d631aa 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1353,38 @@ impl App {
+@@ -1188,13 +1358,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -763,7 +773,7 @@ index 301e984..3d631aa 100644
                      }
                  }
              }
-@@ -1206,7 +1396,7 @@ impl App {
+@@ -1206,7 +1401,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -772,7 +782,7 @@ index 301e984..3d631aa 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1462,46 @@ impl App {
+@@ -1272,6 +1467,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -819,7 +829,7 @@ index 301e984..3d631aa 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1397,7 +1627,9 @@ impl App {
+@@ -1397,7 +1632,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
@@ -830,7 +840,7 @@ index 301e984..3d631aa 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1407,25 +1639,33 @@ impl App {
+@@ -1407,25 +1644,33 @@ impl App {
              // the next one a frame later, or right away after falling behind, at the console's rate on average
              self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
@@ -870,7 +880,7 @@ index 301e984..3d631aa 100644
                  };
                  window.set_title(&title);
              }
-@@ -1604,7 +1844,7 @@ impl App {
+@@ -1604,7 +1849,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -879,7 +889,7 @@ index 301e984..3d631aa 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1685,7 +1925,7 @@ impl App {
+@@ -1685,7 +1930,7 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -888,7 +898,7 @@ index 301e984..3d631aa 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +1937,12 @@ impl App {
+@@ -1697,10 +1942,12 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -902,7 +912,7 @@ index 301e984..3d631aa 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +1953,10 @@ impl App {
+@@ -1711,10 +1958,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -915,7 +925,7 @@ index 301e984..3d631aa 100644
              actions.extend(menus.game_settings(ui.ctx(), settings));
              if menus.multiplayer_open {
                  actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2001,8 @@ impl App {
+@@ -1759,7 +2006,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -1690,7 +1700,7 @@ index becb927..4023b51 100644
      let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
      for line in &sink.recent {
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..7279c03 100644
+index 5f8d429..79f4194 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -20,16 +20,19 @@ pub enum Renderer {
@@ -1857,12 +1867,12 @@ index 5f8d429..7279c03 100644
                  // kept aside, the next save would write over it
                  let aside = path.with_extension("toml.bad");
                  let _ = std::fs::copy(&path, &aside);
-@@ -732,17 +775,12 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
+@@ -732,17 +775,17 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
      std::fs::write(path, text)
  }
  
 -/// the system's place for a program's settings
-+/// where the executable keeps its settings file, in the same folder as itself
++/// where the executable (or .AppImage) keeps its settings file, in the same folder as itself
  fn path() -> Option<PathBuf> {
 -    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
 -    let dir = if cfg!(windows) {
@@ -1876,11 +1886,16 @@ index 5f8d429..7279c03 100644
 +    if let Some(dir) = std::env::var_os("ZAKURO_DATA_DIR").filter(|value| !value.is_empty()) {
 +        return Some(PathBuf::from(dir).join("settings.toml"));
 +    }
++    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|value| !value.is_empty()) {
++        if let Some(dir) = Path::new(&appimage).parent() {
++            return Some(dir.join("settings.toml"));
++        }
++    }
 +    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("settings.toml")))
  }
  
  #[cfg(test)]
-@@ -774,7 +812,7 @@ mod tests {
+@@ -774,7 +817,7 @@ mod tests {
          assert_eq!(settings.keys.a, KeyCode::KeyK);
          assert_eq!(settings.keys.b, Keys::default().b);
          assert_eq!(settings.scale, 2);

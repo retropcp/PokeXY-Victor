@@ -114,10 +114,34 @@ jobs:
           ./PokeXY-Victor --test-pattern --headless 1 --mute
           cp runtime/LICENSE LICENSE-Zakuro
           tar czf PokeXY-Victor-Linux-x64.tar.gz PokeXY-Victor README.md LICENSE LICENSE-Zakuro LICENSE-FidelityFX LICENSE-Baloo2.txt assets/victor.png zig
+          mkdir -p PokeXY-Victor.AppDir/usr/bin
+          cp PokeXY-Victor README.md LICENSE LICENSE-Zakuro LICENSE-FidelityFX LICENSE-Baloo2.txt PokeXY-Victor.AppDir/usr/bin/
+          cp -r zig PokeXY-Victor.AppDir/usr/bin/
+          cp assets/victor.png PokeXY-Victor.AppDir/victor.png
+          cp assets/victor.png PokeXY-Victor.AppDir/.DirIcon
+          cat <<'EOF' > PokeXY-Victor.AppDir/PokeXY-Victor.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=PokeXY-Victor
+          Exec=PokeXY-Victor
+          Icon=victor
+          Categories=Game;
+          EOF
+          cat <<'EOF' > PokeXY-Victor.AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/PokeXY-Victor" "$@"
+          EOF
+          chmod +x PokeXY-Victor.AppDir/AppRun
+          curl -fL -o appimagetool-x86_64.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ./appimagetool-x86_64.AppImage --appimage-extract
+          ARCH=x86_64 ./squashfs-root/AppRun PokeXY-Victor.AppDir PokeXY-Victor-Linux-x64.AppImage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: PokeXY-Victor-${{ runner.os }}-x64
           path: |
             PokeXY-Victor-Windows-x64.zip
             PokeXY-Victor-Linux-x64.tar.gz
+            PokeXY-Victor-Linux-x64.AppImage
           if-no-files-found: error

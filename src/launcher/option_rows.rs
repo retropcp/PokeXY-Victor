@@ -95,7 +95,7 @@ impl<'a> OptContext<'a> {
         }
 
         let hov = resp.hovered();
-        if hov && self.ui.input(|i| i.pointer.any_click() || i.pointer.has_moved()) {
+        if hov && self.ui.input(|i| i.pointer.any_click() || i.pointer.delta() != Vec2::ZERO) {
             *self.focused_idx = idx;
         }
         let foc = *self.focused_idx == idx;
@@ -468,6 +468,6 @@ fn two_pane_settings(
 
     let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect.shrink2(vec2(12. * scale, 6. * scale))));
     egui::ScrollArea::vertical().id_salt((id, "desc")).auto_shrink([false, false]).show(&mut right_ui, |ui| {
-        ui.add(egui::Label::new(RichText::new(last_desc.as_str()).size(20. * scale).color(TEXT)).wrap());
+        ui.add(egui::Label::new(RichText::new(last_desc.as_str()).size(20. * scale).color(TEXT)).wrap_mode(egui::TextWrapMode::Wrap));
     });
 }

@@ -476,31 +476,6 @@ impl Menus {
         settings: &mut Settings,
         actions: &mut Vec<Action>,
     ) {
-        let modal_frame = |ctx: &egui::Context, title_id: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::Area::new(egui::Id::new(title_id).with("dim"))
-                .fixed_pos(Pos2::ZERO)
-                .order(egui::Order::Middle)
-                .show(ctx, |u| {
-                    let sr = ctx.content_rect();
-                    u.painter().rect_filled(sr, 0., Color32::from_rgba_unmultiplied(11, 9, 25, 200));
-                    let _ = u.interact(sr, u.id().with("block"), egui::Sense::click());
-                });
-            egui::Window::new(title_id)
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .order(egui::Order::Foreground)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(22, 19, 37, 248))
-                        .stroke(Stroke::new(1.5 * scale, theme.accent.gamma_multiply(0.55)))
-                        .corner_radius(16. * scale)
-                        .inner_margin(vec2(32. * scale, 26. * scale)),
-                )
-                .show(ctx, body);
-        };
-
         let ctx = ui.ctx().clone();
 
         // 1. Play game -> Full screen or Windowed prompt
@@ -509,79 +484,79 @@ impl Menus {
                 self.play_prompt = None;
                 actions.push(Action::SetFullscreen(settings.fullscreen));
                 actions.push(Action::Play(path));
-                return;
-            }
-            let mut close = false;
-            let mut pick: Option<bool> = None;
-            modal_frame(&ctx, "screen_mode_modal", &mut |u| {
-                u.set_width(480. * scale);
-                u.label(RichText::new("How do you want to play?").size(22. * scale).color(TEXT));
-                u.add_space(16. * scale);
-                u.horizontal(|hu| {
-                    let bw = 228. * scale;
-                    let bh = 48. * scale;
-                    let draw_opt = |bu: &mut egui::Ui, label: &str, primary: bool| -> bool {
-                        let (r, resp) = bu.allocate_exact_size(vec2(bw, bh), egui::Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let fill = if primary {
-                            if resp.hovered() { theme.accent_hi } else { theme.accent }
-                        } else if resp.hovered() {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
-                        };
-                        bu.painter().rect_filled(r, 9. * scale, fill);
-                        if !primary {
-                            bu.painter().rect_stroke(
-                                r,
-                                9. * scale,
-                                Stroke::new(1.2 * scale, if resp.hovered() { theme.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 42) }),
-                                StrokeKind::Inside,
+            } else {
+                let mut close = false;
+                let mut pick: Option<bool> = None;
+                draw_modal(&ctx, "screen_mode_modal", scale, theme.accent, |u| {
+                    u.set_width(480. * scale);
+                    u.label(RichText::new("How do you want to play?").size(22. * scale).color(TEXT));
+                    u.add_space(16. * scale);
+                    u.horizontal(|hu| {
+                        let bw = 228. * scale;
+                        let bh = 48. * scale;
+                        let draw_opt = |bu: &mut egui::Ui, label: &str, primary: bool| -> bool {
+                            let (r, resp) = bu.allocate_exact_size(vec2(bw, bh), egui::Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let fill = if primary {
+                                if resp.hovered() { theme.accent_hi } else { theme.accent }
+                            } else if resp.hovered() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                            };
+                            bu.painter().rect_filled(r, 9. * scale, fill);
+                            if !primary {
+                                bu.painter().rect_stroke(
+                                    r,
+                                    9. * scale,
+                                    Stroke::new(1.2 * scale, if resp.hovered() { theme.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 42) }),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            bu.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                FontId::proportional(16. * scale),
+                                if primary { INK } else { TEXT },
                             );
+                            resp.clicked()
+                        };
+                        if draw_opt(hu, "Full screen", settings.fullscreen) {
+                            pick = Some(true);
                         }
-                        bu.painter().text(
-                            r.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::proportional(16. * scale),
-                            if primary { INK } else { TEXT },
-                        );
-                        resp.clicked()
-                    };
-                    if draw_opt(hu, "Full screen", settings.fullscreen) {
-                        pick = Some(true);
+                        hu.add_space(14. * scale);
+                        if draw_opt(hu, "Window", !settings.fullscreen) {
+                            pick = Some(false);
+                        }
+                    });
+                    u.add_space(14. * scale);
+                    let mut dummy = usize::MAX;
+                    let mut oc = OptContext::new(u, scale, theme.accent, &mut dummy);
+                    let mut dont_ask = self.play_dont_ask;
+                    if oc.toggle(
+                        "Don't ask again (F1 > Video)",
+                        &mut dont_ask,
+                        false,
+                        "",
+                    ) {
+                        self.play_dont_ask = dont_ask;
                     }
-                    hu.add_space(14. * scale);
-                    if draw_opt(hu, "Window", !settings.fullscreen) {
-                        pick = Some(false);
+                    u.add_space(6. * scale);
+                    if u.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
                     }
                 });
-                u.add_space(14. * scale);
-                let mut dummy = usize::MAX;
-                let mut oc = OptContext::new(u, scale, theme.accent, &mut dummy);
-                let mut dont_ask = self.play_dont_ask;
-                if oc.toggle(
-                    "Don't ask again (F1 > Video)",
-                    &mut dont_ask,
-                    false,
-                    "",
-                ) {
-                    self.play_dont_ask = dont_ask;
+                if let Some(fs) = pick {
+                    settings.fullscreen = fs;
+                    settings.screen_mode_set = self.play_dont_ask;
+                    settings.save();
+                    self.play_prompt = None;
+                    actions.push(Action::SetFullscreen(fs));
+                    actions.push(Action::Play(path));
+                } else if close {
+                    self.play_prompt = None;
                 }
-                u.add_space(6. * scale);
-                if u.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    close = true;
-                }
-            });
-            if let Some(fs) = pick {
-                settings.fullscreen = fs;
-                settings.screen_mode_set = self.play_dont_ask;
-                settings.save();
-                self.play_prompt = None;
-                actions.push(Action::SetFullscreen(fs));
-                actions.push(Action::Play(path));
-            } else if close {
-                self.play_prompt = None;
             }
         }
 
@@ -589,7 +564,7 @@ impl Menus {
         if self.confirm_delete_files {
             let gb = root.map(crate::storage::extracted_size_bytes).unwrap_or(0) as f64 / 1e9;
             let mut close = false;
-            modal_frame(&ctx, "delete_files_modal", &mut |u| {
+            draw_modal(&ctx, "delete_files_modal", scale, theme.accent, |u| {
                 u.set_width(480. * scale);
                 u.label(RichText::new("Are you sure?").size(22. * scale).color(Color32::from_rgb(255, 184, 102)));
                 u.add_space(8. * scale);
@@ -599,7 +574,7 @@ impl Menus {
                             .size(15. * scale)
                             .color(TEXT),
                     )
-                    .wrap(),
+                    .wrap_mode(egui::TextWrapMode::Wrap),
                 );
                 u.add_space(4. * scale);
                 u.label(
@@ -637,7 +612,7 @@ impl Menus {
         // 3. Restore backup modal
         if let Some(bdir) = self.confirm_restore_backup.clone() {
             let mut close = false;
-            modal_frame(&ctx, "restore_backup_modal", &mut |u| {
+            draw_modal(&ctx, "restore_backup_modal", scale, theme.accent, |u| {
                 u.set_width(460. * scale);
                 u.label(RichText::new("Restore this backup?").size(22. * scale).color(TEXT));
                 u.add_space(6. * scale);
@@ -669,4 +644,35 @@ impl Menus {
             }
         }
     }
+}
+
+fn draw_modal(
+    ctx: &egui::Context,
+    title_id: &str,
+    scale: f32,
+    accent: Color32,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Area::new(egui::Id::new(title_id).with("dim"))
+        .fixed_pos(Pos2::ZERO)
+        .order(egui::Order::Middle)
+        .show(ctx, |u| {
+            let sr = ctx.content_rect();
+            u.painter().rect_filled(sr, 0., Color32::from_rgba_unmultiplied(11, 9, 25, 200));
+            let _ = u.interact(sr, u.id().with("block"), egui::Sense::click());
+        });
+    egui::Window::new(title_id)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .frame(
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(22, 19, 37, 248))
+                .stroke(Stroke::new(1.5 * scale, accent.gamma_multiply(0.55)))
+                .corner_radius(16. * scale)
+                .inner_margin(egui::Margin::symmetric((32. * scale) as i8, (26. * scale) as i8)),
+        )
+        .show(ctx, body);
 }

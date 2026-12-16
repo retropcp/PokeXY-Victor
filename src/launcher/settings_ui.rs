@@ -193,7 +193,7 @@ impl Menus {
                 .size(13.5 * scale)
                 .color(MUTED),
             )
-            .wrap(),
+            .wrap_mode(egui::TextWrapMode::Wrap),
         );
         if let Some(msg) = &self.font_message {
             inner_ui.add_space(6. * scale);
@@ -397,7 +397,7 @@ impl Menus {
         let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect.shrink2(vec2(8. * scale, 0.))));
         egui::ScrollArea::vertical().id_salt("cfg_inputs_right").auto_shrink([false, false]).show(&mut right_ui, |u| {
             if restore_hovered && !restore_desc.is_empty() {
-                u.add(egui::Label::new(RichText::new(restore_desc).size(20. * scale).color(TEXT)).wrap());
+                u.add(egui::Label::new(RichText::new(restore_desc).size(20. * scale).color(TEXT)).wrap_mode(egui::TextWrapMode::Wrap));
                 return;
             }
             let mut dummy_focus = usize::MAX;
@@ -456,7 +456,7 @@ impl Menus {
                 ctx.ui.label(RichText::new("Esc cancels.").size(13.5 * scale).color(MUTED));
             } else if !self.controls_msg.is_empty() {
                 ctx.ui.add_space(8. * scale);
-                ctx.ui.label(RichText::new(&self.controls_msg).size(13.5 * scale).color(MUTED));
+                ctx.ui.label(RichText::new(self.controls_msg.as_str()).size(13.5 * scale).color(MUTED));
             }
         });
     }
