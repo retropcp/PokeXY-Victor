@@ -513,7 +513,6 @@ fn export_zip(saves: &Path, out: &Path) -> io::Result<()> {
 }
 
 pub fn run(op: Operation, root: &Path, id: u64) -> io::Result<Option<String>> {
-    let key = format!("{id:016X}");
     let saves = savedata_dir(root, id);
     let backups = backups_dir(root, id);
     let dialog = rfd::FileDialog::new();

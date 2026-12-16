@@ -217,28 +217,21 @@ impl<'a> OptContext<'a> {
             click_step = 2;
         }
 
+        let has_value = !value_text.is_empty();
         let mut vx = val_right;
-        if !value_text.is_empty() {
+        let mut value_w = 0.0;
+        if has_value {
             let galley = p.layout_no_wrap(value_text, FontId::proportional(fs), val_col);
-            vx = val_right - galley.size().x;
+            value_w = galley.size().x;
+            vx = val_right - value_w;
             p.galley(pos2(vx, rect.center().y - galley.size().y * 0.5), galley, val_col);
         }
 
-        let label_max_x = if has_arrows && !value_text.is_empty() {
+        let label_max_x = if has_arrows && has_value {
             let aw = fs * 0.45;
             let gap = fs * 0.55;
-            let vw = p.layout_no_wrap(
-                match &spec.kind {
-                    RowKind::Toggle(v, _) => if **v { "On" } else { "Off" }.to_owned(),
-                    RowKind::Choice { idx: cur, names, .. } => names.get((**cur).min(names.len().saturating_sub(1))).copied().unwrap_or("").to_owned(),
-                    RowKind::Int { val, suffix, .. } => format!("{}{}", **val, suffix),
-                    _ => String::new(),
-                },
-                FontId::proportional(fs),
-                val_col,
-            ).size().x;
-            (right_edge - aw - gap - vw - gap - aw - 8. * self.scale).max(rect.min.x + pad)
-        } else if !value_text.is_empty() {
+            (right_edge - aw - gap - value_w - gap - aw - 8. * self.scale).max(rect.min.x + pad)
+        } else if has_value {
             (vx - 8. * self.scale).max(rect.min.x + pad)
         } else {
             val_right - 4. * self.scale
