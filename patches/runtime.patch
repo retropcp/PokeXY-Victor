@@ -11,8 +11,21 @@ index 36dd150..546cdd8 100644
  rayon.workspace = true
  ab_glyph = "0.2"
  
+diff --git a/crates/zakuro-core/src/hints.rs b/crates/zakuro-core/src/hints.rs
+index 5ac7cc7..910536b 100644
+--- a/crates/zakuro-core/src/hints.rs
++++ b/crates/zakuro-core/src/hints.rs
+@@ -60,7 +60,7 @@ impl Hints {
+         if self.seen.len() == self.saved {
+             return;
+         }
+-        let mut text = String::from("# where Zakuro interpreted this title's code, odd for Thumb, which 3dsrecomp build recompiles\n");
++        let mut text = String::from("# native entry points for the next build, odd for Thumb\n");
+         for address in &self.seen {
+             text.push_str(&format!("{address:08X}\n"));
+         }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..42cf13d 100644
+index 5f4504b..d22a32b 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,6 +15,7 @@ pub mod microphone;
@@ -103,10 +116,35 @@ index 5f4504b..42cf13d 100644
          }
          Some(match stop {
              recompiled::Stop::Svc(number) => Some(Exit::Supervisor(number)),
-@@ -1600,6 +1600,29 @@ mod tests {
+@@ -1600,6 +1600,54 @@ mod tests {
          waiter_gets_it(&mut system, threads);
      }
  
++    #[test]
++    fn victor_object_cache_checks_headers_and_corruption() {
++        use recomp3ds::compile::{objects, Compiler};
++        use std::{fs, time::UNIX_EPOCH};
++        let dir = recomp_abi::library_dir().unwrap().join("cache/test-objects");
++        fs::create_dir_all(&dir).unwrap();
++        let compiler = Compiler::new(std::env::var_os("VICTOR_TEST_ZIG").unwrap(), &["cc"]);
++        let header = dir.join("test.h");
++        fs::write(&header, "#define VALUE 42\n").unwrap();
++        fs::write(dir.join("test.c"), "#include \"test.h\"\nint answer(void) {return VALUE;}").unwrap();
++        let build = || objects(&compiler, &dir, &["test.c".into()], &|_, _| true, false).unwrap().remove(0);
++        let obj = build();
++        let stamp = obj.with_extension("stamp");
++        let signature = fs::read(&stamp).unwrap();
++        fs::File::options().write(true).open(&stamp).unwrap().set_modified(UNIX_EPOCH).unwrap();
++        build();
++        assert_eq!(fs::metadata(&stamp).unwrap().modified().unwrap(), UNIX_EPOCH);
++        fs::write(&obj, b"broken").unwrap();
++        build();
++        assert_ne!(fs::read(&obj).unwrap(), b"broken");
++        fs::write(header, "#define VALUE 17\n").unwrap();
++        build();
++        assert_ne!(signature, fs::read(stamp).unwrap());
++    }
++
 +    #[test]
 +    fn victor_jit_translates_and_reuses_arm_and_thumb() {
 +        let mut system = System::new(Config::default());
@@ -133,8 +171,98 @@ index 5f4504b..42cf13d 100644
      /// one thread at create_thread's entry, its code a branch to itself, current and running
      fn one_spinning_thread(system: &mut System) -> ThreadId {
          one_thread_running(system, &[0xEAFF_FFFE])
+diff --git a/crates/zakuro-core/src/loader.rs b/crates/zakuro-core/src/loader.rs
+index b06a27c..5bc31d1 100644
+--- a/crates/zakuro-core/src/loader.rs
++++ b/crates/zakuro-core/src/loader.rs
+@@ -139,7 +139,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+     if let Some(linked) = &system.config.linked {
+         if linked.program_id() != title.program_id() {
+             log::warn!(
+-                "the code linked in is for title {:016X}, not {:016X}, interpreting everything",
++                "the code linked in is for title {:016X}, not {:016X}, native execution unavailable",
+                 linked.program_id(),
+                 title.program_id()
+             );
+@@ -147,7 +147,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+             match crate::recompiled::Library::linked(linked) {
+                 // code a mod or the update changed would keep running as recompiled and crash where the update moved stuff
+                 Ok(library) if (modded || updated) && !library.checks_itself() => log::warn!(
+-                    "{} changed the game's code and the code linked in can't tell where, which a program 3dsrecomp port makes now can, interpreting everything",
++                    "{} changed the game's code and the code linked in can't tell where, which a program 3dsrecomp port makes now can, native execution unavailable",
+                     if modded { "a mod" } else { "the update" }
+                 ),
+                 Ok(mut library) => {
+@@ -155,12 +155,12 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+                     let stale = library.check(&mut system.memory);
+                     if stale > 0 {
+                         log::warn!(
+-                            "{stale} functions changed since the game was recompiled, by a mod or in another version of the game, they run in the interpreter"
++                            "{stale} functions changed since the game was recompiled, by a mod or in another version of the game, missing entries will be compiled on demand"
+                         );
+                     }
+                     system.recompiled = Some(library);
+                 }
+-                Err(error) => log::warn!("could not use the code linked in, {error}, interpreting everything"),
++                Err(error) => log::warn!("could not use the code linked in, {error}, native execution unavailable"),
+             }
+         }
+     } else if let Some(path) = system.config.recompiled.clone().or_else(|| installed(&system, &title)) {
+@@ -169,7 +169,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+             // code a mod or the update changed would keep running as recompiled
+             // a lib that can't tell is older than recompiling w/ the update, it was made from the game w/o it
+             Ok(library) if (modded || updated) && !library.checks_itself() => log::warn!(
+-                "{} changed the game's code and {} can't tell where, which code recompiled again can, interpreting everything",
++                "{} changed the game's code and {} can't tell where, which code recompiled again can, native execution unavailable",
+                 if modded { "a mod" } else { "the update" },
+                 path.display()
+             ),
+@@ -181,14 +181,14 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+                 let stale = library.check(&mut system.memory);
+                 if stale > 0 {
+                     log::warn!(
+-                        "{stale} functions changed since the game was recompiled, by a mod or in another version of the game, they run in the interpreter"
++                        "{stale} functions changed since the game was recompiled, by a mod or in another version of the game, missing entries will be compiled on demand"
+                     );
+                 }
+                 system.recompiled = Some(library);
+                 let text = exheader_text(&title);
+                 system.hints = Some(crate::hints::Hints::new(&path, text));
+             }
+-            Err(error) => log::warn!("could not load {}, {error}, interpreting everything", path.display()),
++            Err(error) => log::warn!("could not load {}, {error}, native execution unavailable", path.display()),
+         }
+     }
+ 
+@@ -229,7 +229,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+ /// the game carries on from where it was, an error says why it can't
+ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<(), String> {
+     if system.config.linked.is_some() || !system.config.find_recompiled {
+-        return Err("the game runs code linked in, or a library given to it, or nothing but the interpreter".to_owned());
++        return Err("the game runs code linked in, or a library given to it, or no native code".to_owned());
+     }
+     let title = system.title.as_ref().ok_or("no game is running")?;
+     let text = exheader_text(title);
+@@ -249,7 +249,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
+     log::info!("running recompiled code from {} from here on, {}", path.display(), library.describe());
+     let stale = library.check(&mut system.memory);
+     if stale > 0 {
+-        log::warn!("{stale} functions changed since the game was recompiled, by a mod or in another version of the game, they run in the interpreter");
++        log::warn!("{stale} functions changed since the game was recompiled, by a mod or in another version of the game, missing entries will be compiled on demand");
+     }
+     for module in &system.cro.modules {
+         library.place(&module.name, module.base, &mut system.memory);
+@@ -273,7 +273,7 @@ fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
+     let found = recomp_abi::installed(title.program_id());
+     if found.is_none() {
+         log::info!(
+-            "no recompiled code for {:016X}, interpreting, 3dsrecomp build makes it",
++            "no recompiled code for {:016X}, build the game in the launcher first",
+             title.program_id()
+         );
+     }
 diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
-index 514e86f..3cf187c 100644
+index 514e86f..309d6bf 100644
 --- a/crates/zakuro-core/src/recompiled.rs
 +++ b/crates/zakuro-core/src/recompiled.rs
 @@ -39,6 +39,7 @@ pub struct Library {
@@ -196,10 +324,13 @@ index 514e86f..3cf187c 100644
                  slot.set((address, code));
                  code
              }
-@@ -503,7 +499,14 @@ impl Library {
+@@ -501,9 +497,15 @@ impl Library {
+         self.lookup(address).is_some()
+     }
  
-     /// marks the exe's funcs whose code in memory isn't what they were recompiled from (a mod or another game version does that)
-     /// so the interpreter runs them, returns how many
+-    /// marks the exe's funcs whose code in memory isn't what they were recompiled from (a mod or another game version does that)
+-    /// so the interpreter runs them, returns how many
++    /// Compile a missing entry, then invalidate cached lookup misses.
 +    pub fn fill_gap(&mut self, memory: &mut Memory, id:u64, address:u32) -> Result<(),String> {
 +        self.pages.compile(memory,id,address)?;
 +        self.found = Library::nothing_found();
@@ -211,7 +342,7 @@ index 514e86f..3cf187c 100644
          let stale = self.code.check(0, 0, |address, bytes| memory.read_bytes(address, bytes));
          self.found = Library::nothing_found();
          stale
-@@ -511,6 +514,8 @@ impl Library {
+@@ -511,6 +513,8 @@ impl Library {
  
      /// tells module name's code where the title loaded it (0 on unload) and checks its code once it's in memory
      pub fn place(&mut self, name: &str, base: u32, memory: &mut Memory) {
@@ -220,7 +351,7 @@ index 514e86f..3cf187c 100644
          let Some(index) = self.code.module_index(name) else { return };
          self.code.place(index, base);
          // what was found b4 may have moved or gone
-@@ -521,7 +526,7 @@ impl Library {
+@@ -521,7 +525,7 @@ impl Library {
          log::info!("recompiled code for {name} runs at 0x{base:08X}");
          let stale = self.code.check(index + 1, base, |address, bytes| memory.read_bytes(address, bytes));
          if stale > 0 {
@@ -229,7 +360,7 @@ index 514e86f..3cf187c 100644
          }
      }
  
-@@ -958,24 +963,11 @@ impl Bus for SideBus<'_> {
+@@ -958,24 +962,11 @@ impl Bus for SideBus<'_> {
      }
  }
  
@@ -346,7 +477,7 @@ index b60cb43..3004d4a 100644
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
-index 617c3c5..649eeb2 100644
+index 617c3c5..cc53ee9 100644
 --- a/crates/zakuro-gpu/src/raster/hardware.rs
 +++ b/crates/zakuro-gpu/src/raster/hardware.rs
 @@ -660,24 +660,16 @@ pub(crate) fn pipeline_cache(title: u64) -> Option<std::path::PathBuf> {
@@ -380,7 +511,7 @@ index 617c3c5..649eeb2 100644
 +                .and_then(|p| std::path::PathBuf::from(p).parent().map(std::path::Path::to_path_buf))
 +        })
 +        .or_else(|| std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)))?;
-+    Some(dir.join("cache").join("pipelines").join(format!("{title:016X}.bin")))
++    Some(dir.join("extracted").join("cache").join("pipelines").join(format!("{title:016X}.bin")))
  }
  
  /// the pipelines kept for a game, none when there are none or they grew past MOST_PIPELINE_BYTES, which then go
@@ -448,7 +579,7 @@ index c35a919..e0083e5 100644
          let name = format!("system {i}");
          fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..1c962c8 100644
+index 301e984..cdbd456 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -481,7 +612,17 @@ index 301e984..1c962c8 100644
          skipped: 0,
          shown: 0,
          spent: Spent::default(),
-@@ -168,7 +177,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -150,6 +159,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         app.start();
+         if let Some(game) = &mut app.game {
+             run_headless(&mut game.system, frames);
++            if !game.system.fatal_errors.is_empty() {
++                std::process::exit(4);
++            }
+             if let Some(file) = app.options.state_save.clone() {
+                 // written beside it first, so a state cut short never replaces a whole one
+                 let partial = PathBuf::from(format!("{file}.new"));
+@@ -168,7 +180,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          return;
      }
  
@@ -493,7 +634,7 @@ index 301e984..1c962c8 100644
          app.library.scan(&folder);
      }
      app.audio = if app.options.mute {
-@@ -185,8 +197,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -185,8 +200,8 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
      }
  }
  
@@ -504,7 +645,7 @@ index 301e984..1c962c8 100644
      let program = if cfg!(windows) {
          "explorer"
      } else if cfg!(target_os = "macos") {
-@@ -194,24 +206,40 @@ fn show_folder(folder: &Path) {
+@@ -194,24 +209,40 @@ fn show_folder(folder: &Path) {
      } else {
          "xdg-open"
      };
@@ -557,7 +698,7 @@ index 301e984..1c962c8 100644
  }
  
  /// how long ago a state was saved, like a person would say it
-@@ -228,21 +256,20 @@ fn ago(time: std::time::SystemTime) -> String {
+@@ -228,21 +259,20 @@ fn ago(time: std::time::SystemTime) -> String {
      }
  }
  
@@ -585,12 +726,12 @@ index 301e984..1c962c8 100644
      }
  }
  
-@@ -331,14 +358,14 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -331,14 +361,14 @@ fn run_headless(system: &mut System, frames: u64) {
          }
      }
      let elapsed = start.elapsed();
 -    println!("{outcome:?} after {ran} frames in {elapsed:.2?}");
-+    log::info!("{outcome:?} after {ran} frames in {elapsed:.2?}");
++    log::info!("{outcome:?} after {ran} frames in {elapsed:.2?}, {}", system.status_line());
      println!(
          "{:.1} MIPS, {}",
          system.cpu.cycles as f64 / elapsed.as_secs_f64() / 1e6,
@@ -602,7 +743,7 @@ index 301e984..1c962c8 100644
      }
      for (thread, pc, hits) in system.hot_spots(10) {
          println!("  hot {thread:<8} 0x{pc:08X} {hits}");
-@@ -433,6 +460,8 @@ struct App {
+@@ -433,6 +463,8 @@ struct App {
      /// frames run to a schedule instead of one after another,
      /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
      next_frame: Instant,
@@ -611,7 +752,7 @@ index 301e984..1c962c8 100644
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -520,16 +549,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
+@@ -520,16 +552,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
  Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
  what went wrong. To draw in software without this message, turn off \"Draw the 3D on the GPU\" in Settings, Graphics.";
  
@@ -664,7 +805,7 @@ index 301e984..1c962c8 100644
          }
          let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
              Renderer::Vulkan => RendererKind::Vulkan,
-@@ -553,6 +614,17 @@ impl ApplicationHandler for App {
+@@ -553,6 +617,17 @@ impl ApplicationHandler for App {
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
                  backend.set_stereo(self.active.stereo());
                  self.gui = Some(Gui::new(&window));
@@ -682,7 +823,7 @@ index 301e984..1c962c8 100644
                  self.window = Some(window);
                  self.backend = Some(backend);
                  if self.options.fullscreen {
-@@ -598,12 +670,17 @@ impl ApplicationHandler for App {
+@@ -598,12 +673,17 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
@@ -701,7 +842,7 @@ index 301e984..1c962c8 100644
                      let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.tilting_from = pressed.then_some(self.cursor);
                      self.tilt();
-@@ -634,7 +711,7 @@ impl App {
+@@ -634,7 +714,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -710,7 +851,7 @@ index 301e984..1c962c8 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -706,6 +783,15 @@ impl App {
+@@ -706,6 +786,15 @@ impl App {
              self.active = self.settings.clone();
          }
          self.apply_layout();
@@ -726,7 +867,7 @@ index 301e984..1c962c8 100644
          started
      }
  
-@@ -741,7 +827,10 @@ impl App {
+@@ -741,7 +830,10 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -738,7 +879,7 @@ index 301e984..1c962c8 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -811,6 +900,11 @@ impl App {
+@@ -811,6 +903,11 @@ impl App {
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
          self.apply_layout();
@@ -750,7 +891,7 @@ index 301e984..1c962c8 100644
      }
  
      /// arranges the screens another way, for the running game alone when it has an arrangement of its own
-@@ -850,16 +944,31 @@ impl App {
+@@ -850,16 +947,31 @@ impl App {
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
@@ -787,7 +928,7 @@ index 301e984..1c962c8 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -946,15 +1055,27 @@ impl App {
+@@ -946,15 +1058,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -820,7 +961,7 @@ index 301e984..1c962c8 100644
              }
          }
      }
-@@ -968,6 +1089,7 @@ impl App {
+@@ -968,6 +1092,7 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -828,7 +969,7 @@ index 301e984..1c962c8 100644
          self.active = self.settings.for_game(self.program_id());
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
-@@ -1053,13 +1175,15 @@ impl App {
+@@ -1053,13 +1178,15 @@ impl App {
                  backend.set_layout(self.layout.screens());
                  backend.set_orientation(self.orientation.screen_orientation());
              }
@@ -850,7 +991,7 @@ index 301e984..1c962c8 100644
              }
          }
      }
-@@ -1084,6 +1208,12 @@ impl App {
+@@ -1084,6 +1211,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -863,7 +1004,7 @@ index 301e984..1c962c8 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1311,101 @@ impl App {
+@@ -1181,6 +1314,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -965,7 +1106,7 @@ index 301e984..1c962c8 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1413,38 @@ impl App {
+@@ -1188,13 +1416,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -1011,7 +1152,7 @@ index 301e984..1c962c8 100644
                      }
                  }
              }
-@@ -1206,7 +1456,7 @@ impl App {
+@@ -1206,7 +1459,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -1020,7 +1161,7 @@ index 301e984..1c962c8 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1522,46 @@ impl App {
+@@ -1272,6 +1525,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -1067,7 +1208,7 @@ index 301e984..1c962c8 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1397,7 +1687,9 @@ impl App {
+@@ -1397,7 +1690,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
@@ -1078,7 +1219,7 @@ index 301e984..1c962c8 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1407,25 +1699,33 @@ impl App {
+@@ -1407,25 +1702,33 @@ impl App {
              // the next one a frame later, or right away after falling behind, at the console's rate on average
              self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
@@ -1117,7 +1258,7 @@ index 301e984..1c962c8 100644
                  };
                  window.set_title(&title);
              }
-@@ -1604,7 +1904,7 @@ impl App {
+@@ -1604,7 +1907,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -1126,7 +1267,7 @@ index 301e984..1c962c8 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1685,7 +1985,7 @@ impl App {
+@@ -1685,7 +1988,7 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -1135,7 +1276,7 @@ index 301e984..1c962c8 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +1997,12 @@ impl App {
+@@ -1697,10 +2000,12 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -1149,7 +1290,7 @@ index 301e984..1c962c8 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +2013,10 @@ impl App {
+@@ -1711,10 +2016,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -1162,7 +1303,7 @@ index 301e984..1c962c8 100644
              actions.extend(menus.game_settings(ui.ctx(), settings));
              if menus.multiplayer_open {
                  actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2061,8 @@ impl App {
+@@ -1759,7 +2064,8 @@ impl App {
              &overlay,
          );
          match result {

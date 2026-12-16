@@ -56,6 +56,7 @@ impl Pages {
 
 fn link(dir:&Path, zig:&Path, files:&[(String,String)], output:&Path)->Result<(),String>{
     let mut cmd=Command::new(zig);
+    recomp3ds::compile::zig_cache(&mut cmd);
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);

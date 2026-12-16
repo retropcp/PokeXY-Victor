@@ -3,6 +3,15 @@
 use sha2::{Digest, Sha256};
 use std::fs;
 
+/// Keep Zig's intermediate files beside the native objects, including JIT links.
+pub fn zig_cache(command: &mut Command) {
+    if let Some(dir) = crate::abi::library_dir() {
+        let cache = dir.join("cache");
+        command.env("ZIG_LOCAL_CACHE_DIR", cache.join("zig-local"))
+            .env("ZIG_GLOBAL_CACHE_DIR", cache.join("zig-global"));
+    }
+}
+
 struct Cache {
     dir: PathBuf,
     key: Option<Vec<u8>>,

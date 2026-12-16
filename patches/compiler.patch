@@ -10,7 +10,15 @@
  /// what only matters for ELF and Mach-O, and that compilers for Windows
  /// refuse or ignore.
  const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden"];
-@@ -197,6 +198,8 @@
+@@ -78,6 +79,7 @@
+         #[cfg(windows)]
+         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
++        if self.leading == ["cc"] { zig_cache(&mut command); }
+         command.args(&self.leading);
+         command
+     }
+ 
+@@ -197,6 +199,8 @@
      progress: Progress,
      background: bool,
  ) -> Result<Vec<PathBuf>, String> {
