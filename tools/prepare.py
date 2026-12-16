@@ -36,6 +36,12 @@ def quiet_compiler():
     source.write_text(code, encoding="utf8", newline="\n")
 
     git("-C", "compiler", "apply", str(ROOT / "patches/compiler.patch"))
+    code = source.read_text(encoding="utf8")
+    # Leave CPU and memory headroom while Zig and the GPU driver are both active.
+    code = code.replace("cores.saturating_sub(1).max(1)", "cores.saturating_sub(2).clamp(1, 4)")
+    code = code.replace("const RESERVE: u64 = 1 << 30;", "const RESERVE: u64 = 3 << 30;")
+    code = code.replace("if cfg!(windows) && compiler.is_gcc() {", "lower(&mut command);\n    if cfg!(windows) && compiler.is_gcc() {")
+    source.write_text(code, encoding="utf8", newline="\n")
     shutil.copy(ROOT / "src/native/cache.rs", compiler / "src")
     shutil.copy(ROOT / "src/native/jit.rs", TREE / "crates/zakuro-core/src")
     with (compiler / "Cargo.toml").open("a") as dependencies:

@@ -59,7 +59,7 @@ fn link(dir:&Path, zig:&Path, files:&[(String,String)], output:&Path)->Result<()
     recomp3ds::compile::zig_cache(&mut cmd);
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
+        cmd.creation_flags(0x08000000 | 0x00004000); // hidden, below normal priority
     }
     cmd.current_dir(dir).args(["cc","-O0","-g0","-fno-sanitize=undefined","-ffp-contract=off","-fno-math-errno","-w","-shared"]);
     if !cfg!(windows){cmd.arg("-fPIC");}

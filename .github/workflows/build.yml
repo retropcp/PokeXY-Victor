@@ -82,7 +82,7 @@ jobs:
         run: cargo test --locked --release -p zakuro --lib
       - name: Test touchscreen placement
         working-directory: runtime
-        run: cargo test --locked --release -p zakuro-gpu --lib victor_docks
+        run: cargo test --locked --release -p zakuro-gpu --lib victor_
       - name: Bundle verified Zig and test its C compiler
         run: python tools/build/bundle_zig.py
       - name: Test native ARM and Thumb gap compilation

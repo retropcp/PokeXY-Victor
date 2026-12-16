@@ -63,6 +63,7 @@ impl Canvas<'_> {
             } else if let Some(j) = job {
                 let st = j.stage();
                 let (sidx, txt) = match &st {
+                    Stage::Warming => (2, "Preparing startup code and shaders".to_owned()),
                     Stage::Generating => (1, "Translating ARM code".to_owned()),
                     Stage::Compiling { done, total } => (1, format!("Compiling the game's code ({done} of {total})")),
                     Stage::Downloading(_) => (1, "Preparing Zig".to_owned()),

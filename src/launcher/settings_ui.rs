@@ -249,6 +249,8 @@ impl Menus {
             );
 
             ctx.section("Controller");
+            ctx.toggle("Smooth keyboard turns", &mut settings.smooth_turns, true,
+                "Ease direction changes on the Circle Pad keys. Stops are immediate. D-pad and analog sticks keep their original response.");
             ctx.toggle("Rumble", &mut settings.rumble, true, "Controller vibration.");
             if settings.rumble {
                 let mut idx = (settings.rumble_strength / 25).saturating_sub(1).min(3) as usize;
@@ -510,9 +512,9 @@ impl Menus {
                 if ctx.choice(
                     "Frame rate",
                     &mut ri,
-                    &["30 fps", "60 fps", "120 fps"],
+                    &["30 Hz", "60 Hz", "120 Hz"],
                     1,
-                    "Target frame rate. 120 fps repeats frames when time permits while keeping the 3DS clock at 1x.",
+                    "Presentation target at 1× speed. 120 Hz can repeat pictures on nonblocking displays. Game FPS counts top-screen buffer changes.",
                     true,
                 ) {
                     settings.display_hz = [30, 60, 120][ri];
