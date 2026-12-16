@@ -709,7 +709,7 @@ impl Menus {
                     settings.microphone = MicrophoneSource::ALL[mi];
                 }
             }
-            ctx.action("Execution mode", "Native AOT only", "Only ahead-of-time compiled native code is executed.", false, true, false);
+            ctx.action("Execution mode", "Native AOT + JIT", "Missing ARM and Thumb entries compile locally on first use.", false, true, false);
         });
         self.opt_focus = focus;
         self.opt_desc = desc;

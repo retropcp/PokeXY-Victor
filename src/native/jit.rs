@@ -1,0 +1,73 @@
+// Translate missing ARM/Thumb entry points from the currently mapped code.
+// Each native page uses the same host ABI, scheduler and memory as the AOT image.
+use crate::memory::Memory;
+use recomp3ds::{codegen, discover, image::Segment};
+use recomp_abi::{Code, Library};
+use sha2::{Digest,Sha256};
+use std::{fs, path::Path, process::Command, time::Instant};
+
+#[derive(Default)]
+pub(crate) struct Pages(Vec<Library>);
+
+impl Pages {
+    pub fn lookup(&self, pc: u32) -> Option<Code> {
+        self.0.iter().rev().find_map(|page| page.lookup(pc))
+    }
+    pub fn clear(&mut self) { self.0.clear(); }
+
+    pub fn compile(&mut self, memory:&mut Memory, id:u64, entry:u32) -> Result<(),String> {
+        let start=Instant::now();
+        let pc=entry & !1;
+        let base=pc & !4095;
+        if !memory.is_executable(pc) || base >= 0xffff_e000 { return Err("Invalid executable address".into()); }
+        let mut bytes=vec![0u8;4096];
+        memory.read_bytes(base,&mut bytes);
+        if memory.is_executable(base+4096) {
+            bytes.resize(8192,0);
+            memory.read_bytes(base+4096,&mut bytes[4096..]);
+        }
+        let root=recomp_abi::library_dir().ok_or("Missing extracted folder")?
+            .join("jit").join(format!("{id:016X}"));
+        let key=format!("{entry:08X}-{:x}",Sha256::digest(&bytes));
+        let dir=root.join(format!("v1-{}-{key}",recomp_abi::GENERATION));
+        let output=dir.join(format!("page.{}",std::env::consts::DLL_EXTENSION));
+        let cached=output.is_file();
+        if !cached {
+            let program=discover::Program {text:Segment {base,bytes},seeds:vec![(entry,discover::Source::Entry)],slots:None};
+            let analysis=discover::analyze(&program);
+            if !analysis.functions.values().any(|f|f.labels.contains(&pc) && (f.mode==discover::Mode::Thumb)==(entry & 1 != 0)) {
+                return Err(format!("No translatable entry at {entry:08X}"));
+            }
+            fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+            let sources=codegen::generate(&[codegen::Unit{module:None,program:&program,analysis:&analysis}],&[]);
+            let zig=std::env::current_exe().map_err(|e|e.to_string())?.with_file_name("zig")
+                .join(if cfg!(windows) {"zig.exe"} else {"zig"});
+            #[cfg(test)]
+            let zig=std::env::var_os("VICTOR_TEST_ZIG").map(std::path::PathBuf::from).unwrap_or(zig);
+            link(&dir,&zig,&sources,&output)?;
+        }
+        let page=Library::open(&output)?;
+        if page.lookup(entry).is_none(){return Err(format!("JIT entry {entry:08X} missing after linking"));}
+        self.0.push(page);
+        log::info!("Native page {entry:08X} {} in {:.1?}",if cached {"loaded"}else{"compiled"},start.elapsed());
+        Ok(())
+    }
+}
+
+fn link(dir:&Path, zig:&Path, files:&[(String,String)], output:&Path)->Result<(),String>{
+    let mut cmd=Command::new(zig);
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.current_dir(dir).args(["cc","-O0","-g0","-fno-sanitize=undefined","-ffp-contract=off","-fno-math-errno","-w","-shared"]);
+    if !cfg!(windows){cmd.arg("-fPIC");}
+    for (name,contents) in files {
+        fs::write(dir.join(name),contents).map_err(|e|e.to_string())?;
+        if name.ends_with(".c"){cmd.arg(name);}
+    }
+    let temp=dir.join(format!("build-{}.{}",std::process::id(),std::env::consts::DLL_EXTENSION));
+    let result=cmd.arg("-o").arg(&temp).output().map_err(|e|format!("Cannot start Zig: {e}"))?;
+    if !result.status.success(){return Err(String::from_utf8_lossy(&result.stderr).chars().take(800).collect());}
+    fs::rename(temp,output).map_err(|e|e.to_string())
+}

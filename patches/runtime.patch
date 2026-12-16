@@ -1,8 +1,29 @@
+diff --git a/crates/zakuro-core/Cargo.toml b/crates/zakuro-core/Cargo.toml
+index 36dd150..546cdd8 100644
+--- a/crates/zakuro-core/Cargo.toml
++++ b/crates/zakuro-core/Cargo.toml
+@@ -22,6 +22,8 @@ sha1 = "0.11.0"
+ thiserror.workspace = true
+ bitflags.workspace = true
+ recomp-abi.workspace = true
++recomp3ds = { git = "https://github.com/fearkov/3dsrecomp" }
++sha2 = "0.10"
+ rayon.workspace = true
+ ab_glyph = "0.2"
+ 
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..32903f0 100644
+index 5f4504b..42cf13d 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
-@@ -245,7 +245,7 @@ impl System {
+@@ -15,6 +15,7 @@ pub mod microphone;
+ pub mod mods;
+ pub mod replay;
+ pub mod room;
++mod jit;
+ pub mod recompiled;
+ pub mod services;
+ pub mod state;
+@@ -245,7 +246,7 @@ impl System {
          let app_bytes = 64 * 1024 * 1024;
          let mut services = ServiceState::default();
          if let Some(dir) = &config.data_dir {
@@ -11,7 +32,7 @@ index 5f4504b..32903f0 100644
          }
          System {
              cpu: Cpu::new(),
-@@ -437,24 +437,10 @@ impl System {
+@@ -437,24 +438,10 @@ impl System {
                  exit
              }
              None => {
@@ -34,13 +55,33 @@ index 5f4504b..32903f0 100644
 -                self.memory.clear_gpu_sync();
 -                exit
 +                let pc = self.cpu.regs[15];
-+                self.fatal_errors.push(format!("Native code missing at 0x{pc:08X}. Strict AOT stopped before interpretation. Check the update and rebuild."));
++                self.fatal_errors.push(format!("Native code missing at 0x{pc:08X}. Native execution stopped without interpreting."));
 +                self.broke = true;
 +                return StepOutcome::Faulted;
              }
          };
          if exit.is_some() {
-@@ -519,11 +505,15 @@ impl System {
+@@ -501,9 +488,16 @@ impl System {
+     /// runs recompiled code from the pc to the next thing the scheduler must look at, when the lib has code there
+     /// its return stands in for what one interpreted step would give
+     fn run_recompiled(&mut self, deadline: Option<u64>) -> Option<Option<Exit>> {
+-        let library = self.recompiled.as_ref()?;
+-        if !library.has_code(self.cpu.regs[15] | self.cpu.cpsr.thumb as u32) {
+-            return None;
++        let library = self.recompiled.as_mut()?;
++        let pc = self.cpu.regs[15];
++        let thumb = self.cpu.cpsr.thumb;
++        let address = pc | thumb as u32;
++        if !library.has_code(address) {
++            if let Some(hints) = &mut self.hints { hints.interpreted(pc,thumb); }
++            if let Err(e) = library.fill_gap(&mut self.memory,self.kernel.program_id,address) {
++                self.fatal_errors.push(format!("JIT failed at 0x{address:08X}: {e}"));
++                return None;
++            }
+         }
+         let Some((budget, event, limit)) = self.recompiled_budget(deadline) else {
+             return Some(None);
+@@ -519,11 +513,17 @@ impl System {
              self.kernel.reschedule_pending = true;
          }
          if (ran == 0 && matches!(stop, recompiled::Stop::Left)) || matches!(stop, recompiled::Stop::Declined) {
@@ -50,20 +91,36 @@ index 5f4504b..32903f0 100644
 +            // A translated block can exceed the short remainder before a timer.
 +            // Yield that remainder to the scheduler without interpreting an instruction.
 +            let address = self.cpu.regs[15] | self.cpu.cpsr.thumb as u32;
-+            if !self.recompiled.as_ref()?.has_code(address) || budget > 4096 {
-+                return None;
++            // A supervisor call may return to an entry outside this image.
++            // Dispatch it on the next step so the JIT sees its actual address.
++            if !self.recompiled.as_ref()?.has_code(address) { return Some(None); }
++            if ran == 0 && self.cpu.cycles < limit {
++                self.cpu.cycles = limit;
              }
 -            return None;
-+            self.cpu.cycles = self.cpu.cycles.max(limit);
 +            self.kernel.reschedule_pending = true;
 +            return Some(None);
          }
          Some(match stop {
              recompiled::Stop::Svc(number) => Some(Exit::Supervisor(number)),
-@@ -1600,6 +1590,15 @@ mod tests {
+@@ -1600,6 +1600,29 @@ mod tests {
          waiter_gets_it(&mut system, threads);
      }
  
++    #[test]
++    fn victor_jit_translates_and_reuses_arm_and_thumb() {
++        let mut system = System::new(Config::default());
++        one_thread_running(&mut system, &[0xe3a0002a, 0xe12fff1e, 0x47702007]);
++        let mut pages = jit::Pages::default();
++        for address in [0x00100000,0x00100009] {
++            pages.compile(&mut system.memory, 0, address).unwrap();
++            assert!(pages.lookup(address).is_some());
++            pages.clear();
++            pages.compile(&mut system.memory, 0, address).unwrap();
++            assert!(pages.lookup(address).is_some());
++        }
++    }
++
 +    #[test]
 +    fn victor_missing_native_code_never_interprets() {
 +        let mut system = System::new(Config::default());
@@ -77,10 +134,18 @@ index 5f4504b..32903f0 100644
      fn one_spinning_thread(system: &mut System) -> ThreadId {
          one_thread_running(system, &[0xEAFF_FFFE])
 diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
-index 514e86f..c42357a 100644
+index 514e86f..3cf187c 100644
 --- a/crates/zakuro-core/src/recompiled.rs
 +++ b/crates/zakuro-core/src/recompiled.rs
-@@ -236,24 +236,18 @@ unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
+@@ -39,6 +39,7 @@ pub struct Library {
+     release_at: Cell<u32>,
+     /// code found for addrs lately, each in a slot its addr picks
+     /// a jump thru a reg looks its target up, otherwise that's a search thru every func
++    pub(crate) pages: crate::jit::Pages,
+     found: Box<[Found]>,
+ }
+ 
+@@ -236,24 +237,18 @@ unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
      unsafe { memory(ctx).write32(address, value) }
  }
  
@@ -114,7 +179,57 @@ index 514e86f..c42357a 100644
      }
  }
  
-@@ -958,24 +952,11 @@ impl Bus for SideBus<'_> {
+@@ -450,6 +445,7 @@ impl Library {
+             tick_at: Cell::new(recomp_abi::NO_TICKS),
+             wait_at: Cell::new(recomp_abi::NO_TICKS),
+             release_at: Cell::new(recomp_abi::NO_TICKS),
++            pages: Default::default(),
+             found: Library::nothing_found(),
+         }
+     }
+@@ -490,7 +486,7 @@ impl Library {
+         match slot.get() {
+             (seen, code) if seen == address => code,
+             _ => {
+-                let code = self.code.lookup(address);
++                let code = self.code.lookup(address).or_else(|| self.pages.lookup(address));
+                 slot.set((address, code));
+                 code
+             }
+@@ -503,7 +499,14 @@ impl Library {
+ 
+     /// marks the exe's funcs whose code in memory isn't what they were recompiled from (a mod or another game version does that)
+     /// so the interpreter runs them, returns how many
++    pub fn fill_gap(&mut self, memory: &mut Memory, id:u64, address:u32) -> Result<(),String> {
++        self.pages.compile(memory,id,address)?;
++        self.found = Library::nothing_found();
++        Ok(())
++    }
++
+     pub fn check(&mut self, memory: &mut Memory) -> usize {
++        self.pages.clear();
+         let stale = self.code.check(0, 0, |address, bytes| memory.read_bytes(address, bytes));
+         self.found = Library::nothing_found();
+         stale
+@@ -511,6 +514,8 @@ impl Library {
+ 
+     /// tells module name's code where the title loaded it (0 on unload) and checks its code once it's in memory
+     pub fn place(&mut self, name: &str, base: u32, memory: &mut Memory) {
++        self.pages.clear();
++        self.found = Library::nothing_found();
+         let Some(index) = self.code.module_index(name) else { return };
+         self.code.place(index, base);
+         // what was found b4 may have moved or gone
+@@ -521,7 +526,7 @@ impl Library {
+         log::info!("recompiled code for {name} runs at 0x{base:08X}");
+         let stale = self.code.check(index + 1, base, |address, bytes| memory.read_bytes(address, bytes));
+         if stale > 0 {
+-            log::warn!("{stale} functions of {name} changed since it was recompiled, they run in the interpreter");
++            log::warn!("{stale} functions of {name} changed since it was recompiled, they will need native translation");
+         }
+     }
+ 
+@@ -958,24 +963,11 @@ impl Bus for SideBus<'_> {
      }
  }
  
@@ -333,7 +448,7 @@ index c35a919..e0083e5 100644
          let name = format!("system {i}");
          fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..95c2abd 100644
+index 301e984..1c962c8 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -470,6 +585,23 @@ index 301e984..95c2abd 100644
      }
  }
  
+@@ -331,14 +358,14 @@ fn run_headless(system: &mut System, frames: u64) {
+         }
+     }
+     let elapsed = start.elapsed();
+-    println!("{outcome:?} after {ran} frames in {elapsed:.2?}");
++    log::info!("{outcome:?} after {ran} frames in {elapsed:.2?}");
+     println!(
+         "{:.1} MIPS, {}",
+         system.cpu.cycles as f64 / elapsed.as_secs_f64() / 1e6,
+         system.status_line()
+     );
+     if !system.fatal_errors.is_empty() {
+-        println!("fatal errors: {}", system.fatal_errors.join("; "));
++        log::error!("fatal errors: {}", system.fatal_errors.join("; "));
+     }
+     for (thread, pc, hits) in system.hot_spots(10) {
+         println!("  hot {thread:<8} 0x{pc:08X} {hits}");
 @@ -433,6 +460,8 @@ struct App {
      /// frames run to a schedule instead of one after another,
      /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
@@ -967,10 +1099,9 @@ index 301e984..95c2abd 100644
              self.last_title_update = Instant::now();
              if let Some(game) = &self.game {
                  let Spent { emulating, showing } = std::mem::take(&mut self.spent);
--                log::debug!(
+                 log::debug!(
 -                    target: "zakuro::fps",
 -                    "{:.1} frames emulated and {shown:.1} shown a second, emulating took {emulating}, showing {showing}",
-+                log::info!(
 +                    target: "victor::fps",
 +                    "{shown:.1} FPS, {:.2} ms per presentation, {:.1} system ticks/s, CPU {emulating}, presenter {showing}",
 +                    1000.0 / shown.max(0.001),
@@ -1088,7 +1219,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..fd86f4e 100644
+index d3478f8..98ff1a1 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,32 +4,42 @@ use std::collections::HashMap;
@@ -1766,7 +1897,7 @@ index d3478f8..fd86f4e 100644
 -    ui.radio_value(recompiled, true, "Recompiled code when there is some");
 -    ui.radio_value(recompiled, false, "Interpreter only");
 +    *recompiled = true;
-+    ui.label("Native AOT only");
++    ui.label("Native AOT + JIT");
  }
  
  /// a line a GameOverlay keeps over the game, in the bottom right corner
@@ -1787,6 +1918,40 @@ index d3478f8..fd86f4e 100644
              })
              .drop_without_applying_deltas();
          }
+diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
+index 6d8b6b7..59b0d75 100644
+--- a/crates/zakuro/src/recompile.rs
++++ b/crates/zakuro/src/recompile.rs
+@@ -90,7 +90,16 @@ impl Job {
+         let (progress, stop, rom, update) = (state.clone(), cancel.clone(), rom.to_owned(), update.map(Path::to_owned));
+         let (game, data_dir) = (name.to_owned(), data_dir.map(Path::to_owned));
+         std::thread::spawn(move || {
++            let started = std::time::Instant::now();
+             let events = |event: Event| {
++                match &event {
++                    Event::Generated {files,bytes,..} => log::info!("Generated {files} files ({bytes} bytes) in {:.1?}",started.elapsed()),
++                    Event::Compiled {done,total} if done % 50 == 0 || done == total => log::info!("Native build {done}/{total} after {:.1?}",started.elapsed()),
++                    Event::Built {took,..} => log::info!("Compiled and linked in {took:.1?}"),
++                    Event::Installed(path) => log::info!("Installed {}",path.display()),
++                    Event::Note(note) => log::info!("{note}"),
++                    _=>{}
++                }
+                 if let (Some(stage), Ok(mut state)) = (Stage::after(&event), progress.lock()) {
+                     state.stage = stage;
+                 }
+@@ -165,10 +174,10 @@ fn recompile(
+     let changes = Changes::read(rom, update, program_id, data_dir);
+     let files = |path: &str| changes.as_ref()?.module(path);
+     log::info!("recompiling {name} with {}", compiler.describe());
+-    let mut options = build::Options { cancel: Some(cancel), compiler: Some(compiler), background: true, ..build::Options::default() };
++    let mut options = build::Options { cancel: Some(cancel), compiler: Some(compiler), background: false, ..build::Options::default() };
+     if let Some(changes) = &changes {
+         log::info!(
+-            "recompiling {name} with its update or mods, which change {}. the library replaces one made without them, and should they go, the functions they changed run in the interpreter",
++            "recompiling {name} with its update or mods, which change {}. the library replaces one made without them, and should they go, changed functions need native translation",
+             changes.describe()
+         );
+         options.mods = recomp3ds::Mods { code: changes.code.as_deref(), exheader: changes.exheader.as_deref(), romfs: Some(&files) };
 diff --git a/crates/zakuro/src/report.rs b/crates/zakuro/src/report.rs
 index becb927..b3d83c9 100644
 --- a/crates/zakuro/src/report.rs

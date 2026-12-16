@@ -62,3 +62,11 @@ Run `python tools/prepare.py` in a fresh checkout to fetch the pinned upstream `
 - [Citra](https://github.com/citra-mirror/citra) and its contributors for the 3DS architecture reference.
 - [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) for the FSR 1 EASU algorithm ([license](LICENSE-FidelityFX)).
 - [Baloo 2](https://github.com/EkType/Baloo2) by Ek Type, distributed under the [OFL](assets/fonts/OFL.txt).
+
+## Native compilation
+
+The fast build profile favors compile time over peak runtime performance. Generated source and reusable objects stay under `extracted/cache`. The compiler, shared headers, source and object content determine whether a cached object can be reused.
+
+Missing ARM and Thumb entry points trigger on-demand native compilation with bundled Zig. First encounters can pause gameplay. Native pages live under `extracted/jit`, keyed by loaded bytes, entry point and compiler generation. Unsupported instructions can still stop execution. Logs record build stages and translation failures under `logs`. Keep generated files private.
+
+The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided an additional reference for ARM11-to-C translation. This runtime uses fearkov’s generator and ABI.

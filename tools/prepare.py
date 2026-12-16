@@ -35,6 +35,11 @@ def quiet_compiler():
                         "creation_flags(BELOW_NORMAL_PRIORITY_CLASS | 0x0800_0000)")
     source.write_text(code, encoding="utf8", newline="\n")
 
+    git("-C", "compiler", "apply", str(ROOT / "patches/compiler.patch"))
+    shutil.copy(ROOT / "src/native/cache.rs", compiler / "src")
+    shutil.copy(ROOT / "src/native/jit.rs", TREE / "crates/zakuro-core/src")
+    with (compiler / "Cargo.toml").open("a") as dependencies:
+        dependencies.write('\n[dependencies.sha2]\nversion = "0.10"\n[dependencies.log]\nversion = "0.4"\n')
     abi_lib = compiler / "abi/src/lib.rs"
     abi_code = abi_lib.read_text(encoding="utf8")
     old_lib_dir = '''pub fn library_dir() -> Option<PathBuf> {
@@ -94,7 +99,13 @@ def quiet_compiler():
     locked = lock.read_text()
     entry = f'source = "git+{url}#{rev}"\n'
     assert locked.count(entry) == 2
-    lock.write_text(locked.replace(entry, ""), newline="\n")
+    locked = locked.replace(entry, "")
+    for package, extra in [("recomp3ds", ["log", "sha2"]), ("zakuro-core", ["recomp3ds", "sha2"])]:
+        start = locked.index('dependencies = [\n', locked.index(f'name = "{package}"\n')) + len("dependencies = [\n")
+        end = locked.index("]\n", start)
+        deps = locked[start:end].splitlines() + [f' "{name}",' for name in extra]
+        locked = locked[:start] + "\n".join(sorted(deps)) + "\n" + locked[end:]
+    lock.write_text(locked, newline="\n")
 
 
 def main():

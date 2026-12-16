@@ -1,0 +1,82 @@
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -9,7 +9,8 @@
+ 
+ /// floating point has to round exactly the way the interpreter does, so
+ /// nothing may be fused into a multiply-add.
+-const FLAGS: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"];
++include!("cache.rs");
++const FLAGS: &[&str] = &["-O0", "-g0", "-fno-sanitize=undefined", "-ffp-contract=off", "-fno-math-errno", "-w"];
+ /// what only matters for ELF and Mach-O, and that compilers for Windows
+ /// refuse or ignore.
+ const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden"];
+@@ -197,6 +198,8 @@
+     progress: Progress,
+     background: bool,
+ ) -> Result<Vec<PathBuf>, String> {
++    let cache = Cache::new(dir,compiler);
++    let reused = AtomicUsize::new(0);
+     let gcc = compiler.is_gcc();
+     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+     let jobs = if background { cores.saturating_sub(1).max(1) } else { cores };
+@@ -235,23 +238,33 @@
+                 let Some(index) = index else { break };
+                 let source = &sources[index];
+                 let path = dir.join(source);
+-                let mut command = compiler.command();
+-                if background {
+-                    lower(&mut command);
+-                }
+-                let status = command
+-                    .args(FLAGS)
+-                    .args(if gcc { GCC_FLAGS } else { &[] })
+-                    .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
+-                    .arg("-I")
+-                    .arg(dir)
+-                    .arg("-c")
+-                    .arg(&path)
+-                    .arg("-o")
+-                    .arg(path.with_extension("o"))
+-                    .status();
+-                if !status.is_ok_and(|s| s.success()) {
+-                    failures.lock().unwrap().push(source.clone());
++                let object = cache.object(&path);
++                let signature = cache.signature(&path);
++                if signature.as_ref().is_some_and(|sig|cache.hit(&object,sig)) {
++                    reused.fetch_add(1,Ordering::Relaxed);
++                } else {
++                    let mut command = compiler.command();
++                    if background { lower(&mut command); }
++                    let result = command.args(FLAGS)
++                        .args(if gcc { GCC_FLAGS } else { &[] })
++                        .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
++                        .arg("-I").arg(dir).arg("-c").arg(&path).arg("-o").arg(&object).output();
++                    match result {
++                        Ok(r) if r.status.success() => {
++                            if let (Some(mut stamp), Ok(hash)) = (signature,digest(&object)) {
++                                stamp.extend(hash);
++                                let _ = fs::write(object.with_extension("stamp"),stamp);
++                            }
++                        }
++                        failed => {
++                            let error = match failed {
++                                Err(e) => e.to_string(),
++                                Ok(r) => String::from_utf8_lossy(&r.stderr).chars().take(800).collect(),
++                            };
++                            log::error!("Failed to compile {source}: {error}");
++                            failures.lock().unwrap().push(source.clone());
++                        }
++                    }
+                 }
+                 if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, sources.len()) {
+                     stopped.store(true, Ordering::Relaxed);
+@@ -270,7 +283,8 @@
+     if !failures.is_empty() {
+         return Err(format!("{} failed to compile, {}", failures.len(), failures.join(" ")));
+     }
+-    Ok(sources.iter().map(|source| dir.join(source).with_extension("o")).collect())
++    log::info!("Reused {} of {} native objects",reused.into_inner(),sources.len());
++    Ok(sources.iter().map(|source| cache.object(&dir.join(source))).collect())
+ }
+ 
+ /// links objects into a shared library. on Windows gcc's runtime goes in

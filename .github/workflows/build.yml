@@ -80,14 +80,17 @@ jobs:
       - name: Test frontend
         working-directory: runtime
         run: cargo test --locked --release -p zakuro --lib
-      - name: Test strict AOT coverage guard
-        working-directory: runtime
-        run: cargo test --locked --release -p zakuro-core --lib victor_missing_native_code
       - name: Test touchscreen placement
         working-directory: runtime
         run: cargo test --locked --release -p zakuro-gpu --lib victor_docks
       - name: Bundle verified Zig and test its C compiler
         run: python tools/build/bundle_zig.py
+      - name: Test native ARM and Thumb gap compilation
+        working-directory: runtime
+        env:
+          VICTOR_TEST_ZIG: ${{ github.workspace }}/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+          ZAKURO_DATA_DIR: ${{ runner.temp }}/victor-synthetic
+        run: cargo test --locked --release -p zakuro-core --lib victor_
       - name: Smoke test and package Windows
         if: runner.os == 'Windows'
         shell: pwsh
