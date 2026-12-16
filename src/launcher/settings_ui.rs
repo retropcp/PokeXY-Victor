@@ -25,7 +25,7 @@ impl Menus {
             StrokeKind::Inside,
         );
 
-        let inner = rect.shrink2(vec2(26. * scale, 20. * scale));
+        let inner = rect.shrink2(vec2(24. * scale, 18. * scale));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         child.spacing_mut().item_spacing = vec2(8. * scale, 8. * scale);
 
@@ -39,7 +39,7 @@ impl Menus {
         }
 
         // Top horizontal tab bar (Screenshot 1, 2, 3)
-        let tab_h = 34. * scale;
+        let tab_h = 42. * scale;
         let bar_rect = Rect::from_min_size(inner.min, vec2(inner.width(), tab_h));
         let mut tx = bar_rect.min.x;
         let gap = 4. * scale;
@@ -47,10 +47,10 @@ impl Menus {
         for (i, &name) in tab_names.iter().enumerate() {
             let tw = child
                 .painter()
-                .layout_no_wrap(name.to_owned(), FontId::proportional(14.5 * scale), TEXT)
+                .layout_no_wrap(name.to_owned(), FontId::proportional(17. * scale), TEXT)
                 .size()
                 .x
-                + 34. * scale;
+                + 40. * scale;
             let tr = Rect::from_min_size(pos2(tx, bar_rect.min.y), vec2(tw, tab_h));
             let resp = child
                 .interact(tr, child.id().with(("settings_subtab", i)), egui::Sense::click())
@@ -85,7 +85,7 @@ impl Menus {
                 tr.center(),
                 Align2::CENTER_CENTER,
                 name,
-                FontId::proportional(14.5 * scale),
+                FontId::proportional(17. * scale),
                 if cur { TEXT } else { SOFT },
             );
             tx += tw + gap;
@@ -136,18 +136,18 @@ impl Menus {
         let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(24. * scale)));
 
         let heading = |u: &mut egui::Ui, label: &str| {
-            u.label(RichText::new(label).size(22. * scale).color(theme.accent));
+            u.label(RichText::new(label).size(28. * scale).color(theme.accent));
             let r = u.available_rect_before_wrap();
             u.painter().line_segment(
                 [pos2(r.min.x, r.min.y + 4. * scale), pos2(r.max.x, r.min.y + 4. * scale)],
                 Stroke::new(1. * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
             );
-            u.add_space(12. * scale);
+            u.add_space(14. * scale);
         };
 
         let glass_btn = |u: &mut egui::Ui, label: &str| -> bool {
-            let tw = u.painter().layout_no_wrap(label.to_owned(), FontId::proportional(14. * scale), TEXT).size().x;
-            let sz = vec2(tw + 28. * scale, 34. * scale);
+            let tw = u.painter().layout_no_wrap(label.to_owned(), FontId::proportional(16. * scale), TEXT).size().x;
+            let sz = vec2(tw + 36. * scale, 42. * scale);
             let (r, resp) = u.allocate_exact_size(sz, egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let fill = if resp.hovered() {
@@ -156,7 +156,7 @@ impl Menus {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 20)
             };
             u.painter().rect_filled(r, 6. * scale, fill);
-            u.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(14. * scale), TEXT);
+            u.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(16. * scale), TEXT);
             resp.clicked()
         };
 
@@ -183,21 +183,21 @@ impl Menus {
             if has_text_font { "Nintendo font (imported)" } else { "substitute" },
             if has_btn_font { "imported" } else { "substitute" }
         );
-        inner_ui.label(RichText::new(status_line).size(14. * scale).color(TEXT));
+        inner_ui.label(RichText::new(status_line).size(16. * scale).color(TEXT));
         inner_ui.add_space(6. * scale);
         inner_ui.add(
             egui::Label::new(
                 RichText::new(
                     "Fonts aren't included. For the original look, import your own copy of: shared_font.bin (system font). .ttf and .bfttf files work too.",
                 )
-                .size(13.5 * scale)
+                .size(15.5 * scale)
                 .color(MUTED),
             )
             .wrap_mode(egui::TextWrapMode::Wrap),
         );
         if let Some(msg) = &self.font_message {
             inner_ui.add_space(6. * scale);
-            inner_ui.label(RichText::new(msg.as_str()).size(13.5 * scale).color(SOFT));
+            inner_ui.label(RichText::new(msg.as_str()).size(15. * scale).color(SOFT));
         }
         inner_ui.add_space(12. * scale);
         inner_ui.horizontal(|u| {
@@ -397,7 +397,7 @@ impl Menus {
         let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect.shrink2(vec2(8. * scale, 0.))));
         egui::ScrollArea::vertical().id_salt("cfg_inputs_right").auto_shrink([false, false]).show(&mut right_ui, |u| {
             if restore_hovered && !restore_desc.is_empty() {
-                u.add(egui::Label::new(RichText::new(restore_desc).size(20. * scale).color(TEXT)).wrap_mode(egui::TextWrapMode::Wrap));
+                u.add(egui::Label::new(RichText::new(restore_desc).size(22. * scale).color(TEXT)).wrap_mode(egui::TextWrapMode::Wrap));
                 return;
             }
             let mut dummy_focus = usize::MAX;
@@ -508,11 +508,11 @@ impl Menus {
             {
                 let mut ri = [30u32, 60, 120].iter().position(|&r| r == settings.display_hz).unwrap_or(1);
                 if ctx.choice(
-                    "Presentation rate",
+                    "Frame rate",
                     &mut ri,
-                    &["30 Hz", "60 Hz", "120 Hz"],
+                    &["30 fps", "60 fps", "120 fps"],
                     1,
-                    "Target presentation rate. 120 Hz repeats frames when time permits while keeping the 3DS clock at 1x.",
+                    "Target frame rate. 120 fps repeats frames when time permits while keeping the 3DS clock at 1x.",
                     true,
                 ) {
                     settings.display_hz = [30, 60, 120][ri];

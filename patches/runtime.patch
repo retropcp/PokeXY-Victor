@@ -333,7 +333,7 @@ index c35a919..e0083e5 100644
          let name = format!("system {i}");
          fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..986974c 100644
+index 301e984..fbacbb6 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -479,22 +479,58 @@ index 301e984..986974c 100644
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -526,8 +555,12 @@ impl ApplicationHandler for App {
+@@ -526,10 +555,29 @@ impl ApplicationHandler for App {
              return;
          }
  
 -        let size = self.window_size();
 -        let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
+-        if let Some((x, y)) = self.options.at {
+-            attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
 +        let size = winit::dpi::LogicalSize::new(1280., 720.);
 +        let mut attributes = Window::default_attributes()
 +            .with_title("PokeXY-Victor")
 +            .with_window_icon(victor_icon())
 +            .with_inner_size(size)
 +            .with_decorations(false);
-         if let Some((x, y)) = self.options.at {
-             attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
++        let centered_pos = if let Some((x, y)) = self.options.at {
++            Some(winit::dpi::PhysicalPosition::new(x, y))
++        } else {
++            event_loop
++                .primary_monitor()
++                .or_else(|| event_loop.available_monitors().next())
++                .map(|monitor| {
++                    let mon_pos = monitor.position();
++                    let mon_size = monitor.size();
++                    let win_size = size.to_physical::<i32>(monitor.scale_factor());
++                    let x = mon_pos.x + ((mon_size.width as i32 - win_size.width) / 2).max(0);
++                    let y = mon_pos.y + ((mon_size.height as i32 - win_size.height) / 2).max(0);
++                    winit::dpi::PhysicalPosition::new(x, y)
++                })
++        };
++        if let Some(pos) = centered_pos {
++            attributes = attributes.with_position(pos);
          }
-@@ -598,12 +631,17 @@ impl ApplicationHandler for App {
+         let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
+             Renderer::Vulkan => RendererKind::Vulkan,
+@@ -553,6 +601,16 @@ impl ApplicationHandler for App {
+                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
+                 backend.set_stereo(self.active.stereo());
+                 self.gui = Some(Gui::new(&window));
++                if self.options.at.is_none() && !self.options.fullscreen {
++                    if let Some(monitor) = window.current_monitor().or_else(|| event_loop.primary_monitor()) {
++                        let mon_pos = monitor.position();
++                        let mon_size = monitor.size();
++                        let outer = window.outer_size();
++                        let x = mon_pos.x + ((mon_size.width as i32 - outer.width as i32) / 2).max(0);
++                        let y = mon_pos.y + ((mon_size.height as i32 - outer.height as i32) / 2).max(0);
++                        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
++                    }
++                }
+                 self.window = Some(window);
+                 self.backend = Some(backend);
+                 if self.options.fullscreen {
+@@ -598,12 +656,17 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
@@ -513,7 +549,7 @@ index 301e984..986974c 100644
                      let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.tilting_from = pressed.then_some(self.cursor);
                      self.tilt();
-@@ -634,7 +672,7 @@ impl App {
+@@ -634,7 +697,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -522,7 +558,23 @@ index 301e984..986974c 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -741,7 +779,10 @@ impl App {
+@@ -706,6 +769,15 @@ impl App {
+             self.active = self.settings.clone();
+         }
+         self.apply_layout();
++        if started.is_ok() {
++            if let Some(window) = &self.window {
++                if window.fullscreen().is_none() && !window.is_maximized() {
++                    let _ = window.request_inner_size(self.window_size());
++                } else if window.fullscreen().is_some() {
++                    self.resize_after_full_screen = true;
++                }
++            }
++        }
+         started
+     }
+ 
+@@ -741,7 +813,10 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -534,7 +586,19 @@ index 301e984..986974c 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -850,16 +891,31 @@ impl App {
+@@ -811,6 +886,11 @@ impl App {
+         // what the game had of its own goes w/ it
+         self.active = self.settings.clone();
+         self.apply_layout();
++        if let Some(window) = &self.window {
++            if window.fullscreen().is_none() && !window.is_maximized() {
++                let _ = window.request_inner_size(winit::dpi::LogicalSize::new(1280., 720.));
++            }
++        }
+     }
+ 
+     /// arranges the screens another way, for the running game alone when it has an arrangement of its own
+@@ -850,16 +930,31 @@ impl App {
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
@@ -571,7 +635,7 @@ index 301e984..986974c 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -946,15 +1002,27 @@ impl App {
+@@ -946,15 +1041,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -597,14 +661,14 @@ index 301e984..986974c 100644
 -            // a window maximized b4 comes back maximized, resizing it would take it out of that
 -            if full && self.resize_after_full_screen && !self.maximized_before_full_screen {
 +            window.set_fullscreen(want.then_some(Fullscreen::Borderless(None)));
-+            if !want && self.resize_after_full_screen && !self.maximized_before_full_screen {
++            if !want && self.game.is_some() && self.resize_after_full_screen && !self.maximized_before_full_screen {
                  let _ = window.request_inner_size(self.window_size());
 +            } else if !want && self.game.is_none() {
 +                let _ = window.request_inner_size(winit::dpi::LogicalSize::new(1280., 720.));
              }
          }
      }
-@@ -968,6 +1036,7 @@ impl App {
+@@ -968,6 +1075,7 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -612,7 +676,29 @@ index 301e984..986974c 100644
          self.active = self.settings.for_game(self.program_id());
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
-@@ -1084,6 +1153,12 @@ impl App {
+@@ -1053,13 +1161,15 @@ impl App {
+                 backend.set_layout(self.layout.screens());
+                 backend.set_orientation(self.orientation.screen_orientation());
+             }
+-            // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
+-            match &self.window {
+-                Some(window) if window.fullscreen().is_some() => self.resize_after_full_screen = true,
+-                Some(window) if !window.is_maximized() => {
+-                    let _ = window.request_inner_size(self.window_size());
++            // Only resize the window while a game is running; keep the launcher window at 1280x720.
++            if self.game.is_some() {
++                match &self.window {
++                    Some(window) if window.fullscreen().is_some() => self.resize_after_full_screen = true,
++                    Some(window) if !window.is_maximized() => {
++                        let _ = window.request_inner_size(self.window_size());
++                    }
++                    _ => {}
+                 }
+-                _ => {}
+             }
+         }
+     }
+@@ -1084,6 +1194,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -625,7 +711,7 @@ index 301e984..986974c 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1256,101 @@ impl App {
+@@ -1181,6 +1297,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -727,7 +813,7 @@ index 301e984..986974c 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1358,38 @@ impl App {
+@@ -1188,13 +1399,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -773,7 +859,7 @@ index 301e984..986974c 100644
                      }
                  }
              }
-@@ -1206,7 +1401,7 @@ impl App {
+@@ -1206,7 +1442,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -782,7 +868,7 @@ index 301e984..986974c 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1467,46 @@ impl App {
+@@ -1272,6 +1508,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -829,7 +915,7 @@ index 301e984..986974c 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1397,7 +1632,9 @@ impl App {
+@@ -1397,7 +1673,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
@@ -840,7 +926,7 @@ index 301e984..986974c 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1407,25 +1644,33 @@ impl App {
+@@ -1407,25 +1685,33 @@ impl App {
              // the next one a frame later, or right away after falling behind, at the console's rate on average
              self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
@@ -880,7 +966,7 @@ index 301e984..986974c 100644
                  };
                  window.set_title(&title);
              }
-@@ -1604,7 +1849,7 @@ impl App {
+@@ -1604,7 +1890,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -889,7 +975,7 @@ index 301e984..986974c 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1685,7 +1930,7 @@ impl App {
+@@ -1685,7 +1971,7 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -898,7 +984,7 @@ index 301e984..986974c 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +1942,12 @@ impl App {
+@@ -1697,10 +1983,12 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -912,7 +998,7 @@ index 301e984..986974c 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +1958,10 @@ impl App {
+@@ -1711,10 +1999,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -925,7 +1011,7 @@ index 301e984..986974c 100644
              actions.extend(menus.game_settings(ui.ctx(), settings));
              if menus.multiplayer_open {
                  actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2006,8 @@ impl App {
+@@ -1759,7 +2047,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -982,7 +1068,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..a6fb61d 100644
+index d3478f8..fd86f4e 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,32 +4,42 @@ use std::collections::HashMap;
@@ -1393,8 +1479,8 @@ index d3478f8..a6fb61d 100644
 +        let theme = Theme::of(id == Y_ID);
 +        let sr = ctx.content_rect();
 +        let scale = (sr.width() / 1280.).min(sr.height() / 720.).clamp(0.55, 1.4);
-+        let w = (sr.width() - 48. * scale).min(1160. * scale).max(320.);
-+        let h = (sr.height() - 48. * scale).min(600. * scale).max(240.);
++        let w = (sr.width() - 32.).min(1200. * scale).max(320.);
++        let h = (sr.height() - 32.).min(640. * scale).max(240.);
 +        let panel_rect = egui::Rect::from_center_size(sr.center(), egui::vec2(w, h));
          let mut open = self.settings_open;
 -        // taller than a screen has room for, so it scrolls, and it can be dragged to any size that fits

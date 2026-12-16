@@ -268,7 +268,7 @@ impl Menus {
                 bar_dot = LILAC;
                 bar_text = "Saves live in the save folder next to PokeXY-Victor".into();
             } else if self.tab == 2 {
-                let s_rect = Rect::from_min_size(start + vec2(40., 80.) * scale, vec2(1200., 576.) * scale);
+                let s_rect = Rect::from_min_size(start + vec2(40., 76.) * scale, vec2(1200., 584.) * scale);
                 self.draw_settings_panel(
                     ui,
                     s_rect,

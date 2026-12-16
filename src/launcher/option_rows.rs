@@ -71,8 +71,8 @@ impl<'a> OptContext<'a> {
             self.ui.add_space(10. * self.scale);
         }
         let upper = title.to_uppercase();
-        self.ui.label(RichText::new(upper).size(13.5 * self.scale).color(TEAL));
-        self.ui.add_space(2. * self.scale);
+        self.ui.label(RichText::new(upper).size(15.5 * self.scale).color(TEAL));
+        self.ui.add_space(3. * self.scale);
     }
 
     fn row(&mut self, mut spec: OptRowSpec<'_>) -> bool {
@@ -84,7 +84,7 @@ impl<'a> OptContext<'a> {
 
         let indent_px = spec.indent as f32 * 28. * self.scale;
         let avail_w = (self.ui.available_width() - indent_px).max(120. * self.scale);
-        let h = 42. * self.scale;
+        let h = 50. * self.scale;
 
         let (outer, _) = self.ui.allocate_exact_size(vec2(self.ui.available_width(), h), egui::Sense::hover());
         let rect = Rect::from_min_size(pos2(outer.min.x + indent_px, outer.min.y), vec2(avail_w, h));
@@ -138,8 +138,8 @@ impl<'a> OptContext<'a> {
         p.rect_filled(rect, rad, bg);
         p.rect_stroke(rect, rad, Stroke::new(stroke_w, border_col), StrokeKind::Inside);
 
-        let fs = 14.5 * self.scale;
-        let pad = 16. * self.scale;
+        let fs = 16.5 * self.scale;
+        let pad = 18. * self.scale;
         let label_col = if spec.disabled { Color32::from_rgb(100, 116, 128) } else { TEXT };
         let val_col = if spec.disabled {
             Color32::from_rgb(100, 116, 128)
@@ -461,6 +461,6 @@ fn two_pane_settings(
 
     let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect.shrink2(vec2(12. * scale, 6. * scale))));
     egui::ScrollArea::vertical().id_salt((id, "desc")).auto_shrink([false, false]).show(&mut right_ui, |ui| {
-        ui.add(egui::Label::new(RichText::new(last_desc.as_str()).size(20. * scale).color(TEXT)).wrap_mode(egui::TextWrapMode::Wrap));
+        ui.add(egui::Label::new(RichText::new(last_desc.as_str()).size(22. * scale).color(TEXT)).wrap_mode(egui::TextWrapMode::Wrap));
     });
 }
