@@ -597,14 +597,14 @@ index 5bdbee2..84293a5 100644
      fn draws_match_the_frame_before_in_order() {
          let mut interpolation = Interpolation::default();
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..b30bfa0 100644
+index 2b4a1e9..74787e3 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -736,6 +736,11 @@ impl Gpu {
          on
      }
  
-+    /// Use native-size resolved data rather than scaled surface aliases.
++    /// Resolve XY field cutscene material layers.
 +    pub fn resolve_layers(&mut self, enabled: bool) {
 +        self.resources.resolve_layers = enabled;
 +    }
@@ -613,26 +613,27 @@ index 2b4a1e9..b30bfa0 100644
      pub fn interpolates(&self) -> bool {
          self.interpolation.is_some()
 diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
-index 97e2f48..ca2fce0 100644
+index 97e2f48..840c085 100644
 --- a/crates/zakuro-gpu/src/raster.rs
 +++ b/crates/zakuro-gpu/src/raster.rs
 @@ -1440,6 +1440,8 @@ pub(crate) enum Pass {
  /// what draws keep from one to the next
  #[derive(Default)]
  pub struct Resources {
-+    /// Resolve render targets before sampling in multi-layer field cutscenes.
++    /// Use the field cutscene material fix.
 +    pub(crate) resolve_layers: bool,
      pub textures: TextureCache,
      pub light_tables: Tables,
      pub proctex_tables: crate::proctex::Tables,
-@@ -3029,6 +3031,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
-             // one memory holds as drawn is still the GPU's to copy, unless the unit reads smaller sizes after it, which memory has
-             let one_size = |texture: &DrawnTexture| level_count(registers, TEXTURE_UNIT_BASES[unit], texture.width, texture.height) == 1;
-             *drawn = drawn_texture(registers, memory, unit)
-+                .filter(|_| !resources.resolve_layers)
-                 .filter(|texture| hardware.holds(texture) || (one_size(texture) && hardware.holds_unchanged(memory, texture)));
-             if let Some(texture) = drawn {
-                 past[unit] = !hardware.covers(texture);
+@@ -3043,7 +3045,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
+     }
+     let textures: [Option<BoundTexture>; 3] =
+         std::array::from_fn(|unit| bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], past[unit]));
+-    let tex_env = resources.tex_env.read(registers);
++    let tex_env = resources.tex_env.read_scene(registers, resources.resolve_layers);
+     // the lighting only matters to a draw whose combiners read it
+     let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
+     let state = DrawState {
 diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
 index 617c3c5..cc53ee9 100644
 --- a/crates/zakuro-gpu/src/raster/hardware.rs
@@ -672,6 +673,49 @@ index 617c3c5..cc53ee9 100644
  }
  
  /// the pipelines kept for a game, none when there are none or they grew past MOST_PIPELINE_BYTES, which then go
+diff --git a/crates/zakuro-gpu/src/tev.rs b/crates/zakuro-gpu/src/tev.rs
+index 009eab4..70a1a9f 100644
+--- a/crates/zakuro-gpu/src/tev.rs
++++ b/crates/zakuro-gpu/src/tev.rs
+@@ -260,7 +260,17 @@ pub(crate) struct LastTexEnv {
+ impl LastTexEnv {
+     /// the texture environment the registers set up, the one kept instead of a copy, which is a KB
+     pub(crate) fn read(&mut self, registers: &[u32]) -> &TexEnv {
+-        let read = TexEnv::registers_read(registers);
++        self.read_scene(registers, false)
++    }
++
++    pub(crate) fn read_scene(&mut self, registers: &[u32], field_demo: bool) -> &TexEnv {
++        let mut read = TexEnv::registers_read(registers);
++        // XY scenery already has vertex tint. Skip its black diffuse factor
++        // without mutating guest state or changing other materials.
++        if field_demo && read[0] == 0x03330303 && read[2] == 1
++            && read[5..10] == [0x0fff0f1f, 0, 1, 0xff000000, 0] {
++            read[7] = 0;
++        }
+         if self.tex_env.is_none() || self.read != read {
+             self.tex_env = Some(TexEnv::decode(&read));
+             self.read = read;
+@@ -556,6 +566,19 @@ mod tests {
+     }
+ 
+     /// color and alpha have separate update bits
++    #[test]
++    fn victor_field_demo_restores_lighting_on_exit() {
++        let mut regs = passthrough_registers();
++        regs[0xc0] = 0x03330303;
++        regs[0xc2] = 1;
++        regs[0xc8..0xcd].copy_from_slice(&[0x0fff0f1f, 0, 1, 0xff000000, 0]);
++        let mut cache = LastTexEnv::default();
++        assert!(cache.read(&regs).reads_lighting());
++        assert!(!cache.read_scene(&regs, true).reads_lighting());
++        assert!(cache.read(&regs).reads_lighting());
++        assert_eq!(regs[0xca], 1);
++    }
++
+     #[test]
+     fn color_and_alpha_update_the_buffer_separately() {
+         let mut registers = passthrough_registers();
 diff --git a/crates/zakuro/build.rs b/crates/zakuro/build.rs
 index fbee7cd..d6fa437 100644
 --- a/crates/zakuro/build.rs
