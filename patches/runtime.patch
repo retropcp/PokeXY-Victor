@@ -579,7 +579,7 @@ index c35a919..e0083e5 100644
          let name = format!("system {i}");
          fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(font)));
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..cdbd456 100644
+index 301e984..dc1b3fa 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,6 +8,12 @@ mod gamepad;
@@ -612,10 +612,12 @@ index 301e984..cdbd456 100644
          skipped: 0,
          shown: 0,
          spent: Spent::default(),
-@@ -150,6 +159,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -149,7 +158,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+     if let Some(frames) = app.options.headless {
          app.start();
          if let Some(game) = &mut app.game {
-             run_headless(&mut game.system, frames);
+-            run_headless(&mut game.system, frames);
++            run_headless(game, frames);
 +            if !game.system.fatal_errors.is_empty() {
 +                std::process::exit(4);
 +            }
@@ -726,7 +728,26 @@ index 301e984..cdbd456 100644
      }
  }
  
-@@ -331,14 +361,14 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -319,26 +349,31 @@ fn paint_test_pattern(config: Config) -> System {
+     system
+ }
+ 
+-fn run_headless(system: &mut System, frames: u64) {
++fn run_headless(game: &mut Running, frames: u64) {
++    let system = &mut game.system;
+     let start = Instant::now();
+     let mut outcome = FrameOutcome::Completed;
+     let mut ran = 0;
+-    for _ in 0..frames {
++    for frame in 0..frames {
++        if let Some(replay) = &mut game.replay {
++            system.set_input(replay.input(frame));
++        }
+         outcome = system.run_frame();
++        let _ = system.take_audio();
+         ran += 1;
+         if outcome != FrameOutcome::Completed {
+             break;
          }
      }
      let elapsed = start.elapsed();
@@ -743,7 +764,7 @@ index 301e984..cdbd456 100644
      }
      for (thread, pc, hits) in system.hot_spots(10) {
          println!("  hot {thread:<8} 0x{pc:08X} {hits}");
-@@ -433,6 +463,8 @@ struct App {
+@@ -433,6 +468,8 @@ struct App {
      /// frames run to a schedule instead of one after another,
      /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
      next_frame: Instant,
@@ -752,7 +773,7 @@ index 301e984..cdbd456 100644
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -520,16 +552,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
+@@ -520,16 +557,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
  Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
  what went wrong. To draw in software without this message, turn off \"Draw the 3D on the GPU\" in Settings, Graphics.";
  
@@ -805,7 +826,7 @@ index 301e984..cdbd456 100644
          }
          let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
              Renderer::Vulkan => RendererKind::Vulkan,
-@@ -553,6 +617,17 @@ impl ApplicationHandler for App {
+@@ -553,6 +622,17 @@ impl ApplicationHandler for App {
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
                  backend.set_stereo(self.active.stereo());
                  self.gui = Some(Gui::new(&window));
@@ -823,7 +844,7 @@ index 301e984..cdbd456 100644
                  self.window = Some(window);
                  self.backend = Some(backend);
                  if self.options.fullscreen {
-@@ -598,12 +673,17 @@ impl ApplicationHandler for App {
+@@ -598,12 +678,17 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
@@ -842,7 +863,7 @@ index 301e984..cdbd456 100644
                      let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.tilting_from = pressed.then_some(self.cursor);
                      self.tilt();
-@@ -634,7 +714,7 @@ impl App {
+@@ -634,7 +719,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -851,7 +872,7 @@ index 301e984..cdbd456 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -706,6 +786,15 @@ impl App {
+@@ -706,6 +791,15 @@ impl App {
              self.active = self.settings.clone();
          }
          self.apply_layout();
@@ -867,7 +888,7 @@ index 301e984..cdbd456 100644
          started
      }
  
-@@ -741,7 +830,10 @@ impl App {
+@@ -741,7 +835,10 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -879,7 +900,7 @@ index 301e984..cdbd456 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -811,6 +903,11 @@ impl App {
+@@ -811,6 +908,11 @@ impl App {
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
          self.apply_layout();
@@ -891,7 +912,7 @@ index 301e984..cdbd456 100644
      }
  
      /// arranges the screens another way, for the running game alone when it has an arrangement of its own
-@@ -850,16 +947,31 @@ impl App {
+@@ -850,16 +952,31 @@ impl App {
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
@@ -928,7 +949,7 @@ index 301e984..cdbd456 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -946,15 +1058,27 @@ impl App {
+@@ -946,15 +1063,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -961,7 +982,7 @@ index 301e984..cdbd456 100644
              }
          }
      }
-@@ -968,6 +1092,7 @@ impl App {
+@@ -968,6 +1097,7 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -969,7 +990,7 @@ index 301e984..cdbd456 100644
          self.active = self.settings.for_game(self.program_id());
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
-@@ -1053,13 +1178,15 @@ impl App {
+@@ -1053,13 +1183,15 @@ impl App {
                  backend.set_layout(self.layout.screens());
                  backend.set_orientation(self.orientation.screen_orientation());
              }
@@ -991,7 +1012,7 @@ index 301e984..cdbd456 100644
              }
          }
      }
-@@ -1084,6 +1211,12 @@ impl App {
+@@ -1084,6 +1216,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -1004,7 +1025,7 @@ index 301e984..cdbd456 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1314,101 @@ impl App {
+@@ -1181,6 +1319,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -1106,7 +1127,7 @@ index 301e984..cdbd456 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1416,38 @@ impl App {
+@@ -1188,13 +1421,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -1152,7 +1173,7 @@ index 301e984..cdbd456 100644
                      }
                  }
              }
-@@ -1206,7 +1459,7 @@ impl App {
+@@ -1206,7 +1464,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -1161,7 +1182,7 @@ index 301e984..cdbd456 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1525,46 @@ impl App {
+@@ -1272,6 +1530,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -1208,7 +1229,7 @@ index 301e984..cdbd456 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1397,7 +1690,9 @@ impl App {
+@@ -1397,7 +1695,9 @@ impl App {
          // fast forward shows them at the console's frame rate, waiting on the display for no more
          let behind = Instant::now() > self.next_frame;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
@@ -1219,7 +1240,7 @@ index 301e984..cdbd456 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1407,25 +1702,33 @@ impl App {
+@@ -1407,25 +1707,33 @@ impl App {
              // the next one a frame later, or right away after falling behind, at the console's rate on average
              self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
@@ -1258,7 +1279,7 @@ index 301e984..cdbd456 100644
                  };
                  window.set_title(&title);
              }
-@@ -1604,7 +1907,7 @@ impl App {
+@@ -1604,7 +1912,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -1267,7 +1288,7 @@ index 301e984..cdbd456 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1685,7 +1988,7 @@ impl App {
+@@ -1685,7 +1993,7 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -1276,7 +1297,7 @@ index 301e984..cdbd456 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +2000,12 @@ impl App {
+@@ -1697,10 +2005,12 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -1290,7 +1311,7 @@ index 301e984..cdbd456 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +2016,10 @@ impl App {
+@@ -1711,10 +2021,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -1303,7 +1324,7 @@ index 301e984..cdbd456 100644
              actions.extend(menus.game_settings(ui.ctx(), settings));
              if menus.multiplayer_open {
                  actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2064,8 @@ impl App {
+@@ -1759,7 +2069,8 @@ impl App {
              &overlay,
          );
          match result {
