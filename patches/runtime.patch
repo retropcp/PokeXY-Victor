@@ -25,7 +25,7 @@ index 5ac7cc7..910536b 100644
              text.push_str(&format!("{address:08X}\n"));
          }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..28a1224 100644
+index 5f4504b..12e20a4 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,6 +15,7 @@ pub mod microphone;
@@ -180,7 +180,7 @@ index 5f4504b..28a1224 100644
      /// do the screens show in between pictures this refresh
      pub fn shows_between(&self) -> bool {
          self.pacing.between
-@@ -1600,6 +1615,54 @@ mod tests {
+@@ -1600,6 +1615,62 @@ mod tests {
          waiter_gets_it(&mut system, threads);
      }
  
@@ -206,7 +206,15 @@ index 5f4504b..28a1224 100644
 +        assert_ne!(fs::read(&obj).unwrap(), b"broken");
 +        fs::write(header, "#define VALUE 17\n").unwrap();
 +        build();
-+        assert_ne!(signature, fs::read(stamp).unwrap());
++        assert_ne!(signature, fs::read(&stamp).unwrap());
++        fs::write(dir.join("m045_functions.h"), "").unwrap();
++        fs::write(dir.join("test.c"), "#include \"m045_functions.h\"\nint answer(void) {return 42;}").unwrap();
++        fs::write(dir.join("entries.c"), "").unwrap();
++        build();
++        let quick = fs::read(&stamp).unwrap();
++        fs::write(dir.join("entries.c"), r#"    {"DllTitle", &m045_base, 0, 0, m045_entries},"#).unwrap();
++        build();
++        assert_ne!(quick, fs::read(&stamp).unwrap());
 +    }
 +
 +    #[test]
@@ -1676,7 +1684,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..7b81b9f 100644
+index d3478f8..957148d 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,32 +4,42 @@ use std::collections::HashMap;
@@ -2010,7 +2018,7 @@ index d3478f8..7b81b9f 100644
              egui::Area::new(egui::Id::new("fps")).fixed_pos(egui::pos2(8.0, 8.0)).interactable(false).show(&ctx, |ui| {
                  egui::Frame::popup(ui.style()).show(ui, |ui| {
 -                    ui.label(RichText::new(format!("{fps:.0} fps")).monospace());
-+                    ui.label(RichText::new(format!("{game_fps:.1} game FPS  /  {fps:.1} presents/s  /  {:.2} ms  /  {}", 1000. / fps.max(0.001), if recompiled { "AOT" } else { "CPU" })).monospace());
++                    ui.label(RichText::new(format!("{game_fps:.0} FPS · {fps:.0} Hz · {:.2} ms · {}", 1000. / fps.max(0.001), if recompiled { "AOT+JIT" } else { "CPU" })).monospace());
                  });
              });
          }

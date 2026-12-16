@@ -65,8 +65,12 @@ Run `python tools/prepare.py` in a fresh checkout to fetch the pinned upstream `
 
 ## Native compilation
 
-The fast build profile favors compile time over peak runtime performance. Generated source and reusable objects stay under `extracted/cache`. The compiler, shared headers, source and object content determine whether a cached object can be reused.
+The build uses up to four background compiler workers. It optimizes the title animation separately and compiles the remaining code with a fast profile. Generated source and reusable objects stay under `extracted/cache`. The compiler, shared headers, source and object content determine whether a cached object can be reused.
 
 Missing ARM and Thumb entry points trigger on-demand native compilation with bundled Zig. First encounters can pause gameplay. Native pages live under `extracted/jit`, keyed by loaded bytes, entry point and compiler generation. Unsupported instructions can still stop execution. Logs record build stages and translation failures under `logs`. Keep generated files private.
+
+After installation a hidden worker runs a short local replay through language selection, the title animation and the introduction. It uses disposable save data, leaves local code and Vulkan caches in place and writes `logs/startup-cache.log`. Cancellation or a five-minute timeout stops preparation. First visits to later scenes may still pause for compilation.
+
+The overlay reports top-screen changes in FPS and presentations in Hz. Presentation rate includes repeated pictures. Interpolation is disabled at 30 Hz and while the field cutscene module is loaded. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
 
 The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided an additional reference for ARM11-to-C translation. This runtime uses fearkov’s generator and ABI.

@@ -27,7 +27,7 @@
      let gcc = compiler.is_gcc();
      let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
      let jobs = if background { cores.saturating_sub(1).max(1) } else { cores };
-@@ -235,23 +238,33 @@
+@@ -235,23 +238,35 @@
                  let Some(index) = index else { break };
                  let source = &sources[index];
                  let path = dir.join(source);
@@ -49,13 +49,15 @@
 -                if !status.is_ok_and(|s| s.success()) {
 -                    failures.lock().unwrap().push(source.clone());
 +                let object = cache.object(&path);
-+                let signature = cache.signature(&path);
++                let optimize = cache.optimize(&path);
++                let signature = cache.signature(&path, optimize);
 +                if signature.as_ref().is_some_and(|sig|cache.hit(&object,sig)) {
 +                    reused.fetch_add(1,Ordering::Relaxed);
 +                } else {
 +                    let mut command = compiler.command();
 +                    if background { lower(&mut command); }
 +                    let result = command.args(FLAGS)
++                        .args(if optimize { &["-O2"][..] } else { &[] })
 +                        .args(if gcc { GCC_FLAGS } else { &[] })
 +                        .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
 +                        .arg("-I").arg(dir).arg("-c").arg(&path).arg("-o").arg(&object).output();
@@ -78,7 +80,7 @@
                  }
                  if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, sources.len()) {
                      stopped.store(true, Ordering::Relaxed);
-@@ -270,7 +283,8 @@
+@@ -270,7 +285,8 @@
      if !failures.is_empty() {
          return Err(format!("{} failed to compile, {}", failures.len(), failures.join(" ")));
      }

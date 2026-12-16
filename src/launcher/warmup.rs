@@ -12,12 +12,13 @@ pub(crate) fn run(root: &Path, rom: &Path, stop: &AtomicBool) -> io::Result<()> 
     let result = (|| {
         let replay = scratch.join("startup.txt");
         let mut lines = format!("clock {clock}\n");
-        for f in (240..3600).step_by(45) {
+        // Let the title animation run before advancing into the introduction.
+        for f in (240..331).step_by(45).chain((2100..5400).step_by(45)) {
             lines.push_str(&format!("{f} 1 0 0 -1 -1\n{} 0 0 0 -1 -1\n", f + 6));
         }
         fs::write(&replay, lines)?;
         let mut command = Command::new(std::env::current_exe()?);
-        command.arg(rom).args(["--headless", "3600", "--mute", "--data"]).arg(&scratch)
+        command.arg(rom).args(["--headless", "5400", "--mute", "--data"]).arg(&scratch)
             .env("ZAKURO_REPLAY", replay).env_remove("ZAKURO_RECORD").env("RUST_LOG","info,cranelift_jit=warn");
         #[cfg(windows)]
         {
