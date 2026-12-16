@@ -68,6 +68,12 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: runtime
+      - name: Refresh Windows resource timestamps
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $now = (Get-Date).AddSeconds(2)
+          Get-Item runtime/crates/zakuro/victor.ico, runtime/crates/zakuro/victor.rc, runtime/crates/zakuro/victor.png | ForEach-Object { $_.LastWriteTime = $now }
       - name: Build native frontend and recompiler
         working-directory: runtime
         run: cargo build --locked --release -p zakuro

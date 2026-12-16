@@ -1,43 +1,64 @@
-<img src="assets/victor.png" width="96" alt="XY emblem">
+<img src="assets/victor.png" width="96" alt="PokeXY-Victor emblem">
 
-# PokeXY-Victor
+# PokeXY-Victor (`dev-main`)
 
-A work-in-progress PC recompilation project for Pokémon X and Pokémon Y. The target is a player-supplied, decrypted Nintendo 3DS game and its matching v1.5 update.
+A work-in-progress PC recompilation project for **Pokémon X** and **Pokémon Y**, built for a player-supplied, decrypted Nintendo 3DS game and its matching v1.5 update.
 
-No game files are included. Playability has yet to be verified.
+No game files or Nintendo system fonts are included. Playability has yet to be verified — current focus on `dev-main` is the portable launcher, settings UI/UX, and Windows/Linux packaging.
 
-## Development build
+## Development Builds (`dev-main`)
 
-[Windows and Linux builds](https://github.com/retropcp/PokeXY-Victor/actions/workflows/build.yml) package a customized Zakuro runtime with the 3dsrecomp compiler. Download the artifact for your platform from a successful run and extract both archives. Launch PokeXY-Victor. Linux needs ALSA, udev, graphics drivers and, on X11, libxkbcommon-x11-0.
+[GitHub Actions workflow (`Build PokeXY-Victor`)](https://github.com/retropcp/PokeXY-Victor/actions/workflows/build.yml) builds `x86_64` packages from `dev-main` on every push (no automated GitHub releases are created on `dev-main`):
 
-## Setup
+- **Windows (`x64`)**: `PokeXY-Victor-Windows-x64.zip` (plus standalone `PokeXY-Victor.exe` artifact)
+- **Linux (`x64`)**: `PokeXY-Victor-Linux-x64.AppImage` and `PokeXY-Victor-Linux-x64.tar.gz` (requires ALSA, udev, Vulkan/OpenGL drivers, and `libxkbcommon-x11-0` on X11)
 
-1. Choose a folder with a decrypted Pokémon X or Y base image (.3ds, .cci, .cxi or .cia) and the matching decrypted v1.5 update (.cia). Extracted RomFS directories alone are insufficient. The launcher shows X in blue and Y in red. If both are present, select the edition.
-2. Check the matched update. The highest matching internal version wins. The launcher checks the [v1.5 title revisions](https://hax0kartik.github.io/3dsdb/static.html) before enabling compilation or play. X uses 5232 and Y uses 5216.
-3. Choose **Compile game**. The bundled 3dsrecomp translates ARM32 code to C locally. Both packages include Zig 0.17.0 beside the app. Keep the zig folder with the executable. Choose **Recompile game** after replacing an update or mod.
-4. Choose **Play game**. Zakuro provides system services, graphics and sound. Only ahead-of-time compiled game instructions can run. A missing library or unsupported instruction stops execution and reports the gap. Full coverage is unverified. Vulkan builds and caches pipelines as shaders appear. There is no complete offline shader set.
+Both packages bundle **Zig 0.17.0** (`zig cc`) alongside the executable for local ahead-of-time C compilation. Keep the `zig` folder with the executable when extracting `.zip` / `.tar.gz`.
 
-GitHub builds the runtime and presenter shaders using synthetic tests. Keep private files, generated C and native game libraries on your computer.
+## Portable Storage Layout
 
-## Launcher
+All runtime data is stored in the **same folder as the executable** (or next to the `.AppImage` file on Linux), rather than `%APPDATA%` / `%LOCALAPPDATA%`:
 
-Home switches between blue X and red Y when both editions are available. Mods and Saves open the selected edition’s folders. Settings contains display, audio and input controls. About opens local logs.
+- `save/` — `savedata/<TitleID>/`, `backups/<TitleID>/`, and `states/<TitleID>/`
+- `extracted/` — matched base ROM + v1.5 update copies and compiled native `cache/`
+- `settings.toml` — general and per-title settings
+- `logs/` — `xy-victor.log` and `xy-victor.previous.log`
+- `fonts/` — imported 3DS system font files (`.bin`, `.ttf`, `.bfttf`)
+- `cheats/` — Citra/Azahar cheat text files (`0004000000055D00.txt` for X, `0004000000055E00.txt` for Y)
 
-## During play
+## What's Implemented on `dev-main`
 
-- **F10** shows or hides the touch screen. Pick a corner under Settings. **F11** toggles fullscreen. **Esc** opens the pause menu.
-- The display targets 60 Hz by default. Vulkan hardware rendering can interpolate 30 fps content. The 30 Hz mode skips alternate presentations and 120 Hz repeats frames when possible. These are presentation targets at normal system speed. Performance and display refresh can limit output.
-- FSR 1 EASU is a spatial filter for upscaling. 21:9 and 32:9 change the output aspect ratio. Without a compatible projection modification, they stretch the image.
-- The HUD reports presentation rate, average milliseconds per presentation and CPU mode. **About → Logs folder** opens the current and previous session logs. Review file paths before sharing.
+### Launcher & Window Behavior
+- **Borderless `1280x720` launcher window** draggable from the top bar, centering on desktop displays and sitting flush at the top on `1366x768` screens (taskbar-aware positioning).
+- **Edition themes & animated art**: Switches between Pokémon X (blue) and Pokémon Y (red) accents when both editions are present, with animated sparkles on the Kalos tower gems and a color-neutral Victor V-crest icon in both the title bar and executable icon.
+- **Setup & Compilation**: Pick or drag-and-drop a folder containing a decrypted base image (`.3ds`, `.cci`, `.cxi`, `.cia`) and matching decrypted v1.5 update (`.cia`; X revision `5232`, Y revision `5216`). Files are copied into `extracted/` with byte progress, followed by a 3-step build checklist and live timer + estimate (`Time: xx:xx:xx ~x min`).
+- **Play prompt**: Clicking **Play game** opens a modal choosing **Full screen** or **Window**, with a **Don't ask again (`F1` > Video)** toggle.
+- **Saves tab**: Shows current save status and size, **Import save...** (or drag-and-drop a save folder containing `main`), **Export (.zip)**, **Open folder**, and timestamped **Backups** with one-click **Restore**.
+- **Settings UI (`Files`, `Controls`, `Video`, `Audio`, `Cheats`)**:
+  - Two-pane layout with left option rows, right live descriptions, keyboard navigation (`Up`/`Down`/`Left`/`Right`/`Enter`), and `◀ value ▶` arrow controls throughout (no checkboxes).
+  - **Files**: Open/delete `extracted/` game files (with size confirmation modal) and import/remove 3DS system fonts.
+  - **Controls**: **Configure inputs** sub-page for controller and keyboard bindings (`Face buttons`, `Shoulder & Triggers`, `Circle Pad & C-Stick`, `D-pad`, **Restore default controls**), background input toggle, rumble + intensity, button icon style, right-click motion tilt, and confirm button convention.
+  - **Video**: Display, rendering (`Vulkan` / `OpenGL`, internal resolution `1x`–`8x`, scaling filter including FSR 1 EASU, stereoscopic 3D, `Frame rate` in `30` / `60` / `120 fps`), and system settings. Window sizing from `Screens layout`, `Top screen shape`, `Rotation`, and `Window scale` applies in-game only, keeping the launcher fixed at `1280x720`.
+  - **Cheats**: View, toggle, reload, and open the `cheats/` folder from both the launcher and in-game overlay.
+- **About tab**: Project info, **Project page (GitHub)**, **Report a problem**, **Open the logs folder**, and **Save logs to...** (`xy-victor.log` + `settings.toml` bundle).
 
-## Developer notes
+### During Play
+- **F1**: Open/close in-game Settings (`Controls`, `Video`, `Audio`, `Cheats`, `Quit`)
+- **Esc**: Open pause menu / close open overlays
+- **F5 / F8**: Save / load state slot `1`–`9`
+- **F9**: Cycle screen layouts
+- **F10**: Toggle docked touchscreen corner
+- **F11**: Toggle fullscreen
+- **Right-click drag**: Tilt 3DS motion sensors (configurable under Controls)
 
-Run `python tools/prepare.py` in a fresh checkout to apply the patch to the pinned upstream revision. CI compiles both Vulkan presenter variants before building the Windows and Linux packages. The OpenGL presenter compiles at runtime.
+## Developer Notes
+
+Run `python tools/prepare.py` in a fresh checkout to fetch the pinned upstream `zakuro` and `3dsrecomp` revisions, apply `patches/runtime.patch`, copy the launcher sources/assets/icons, and inject the EASU shader. CI compiles Vulkan presenter shaders with `glslc` and verifies `zig cc` (`tools/build/bundle_zig.py`) before packaging Windows and Linux artifacts.
 
 ## Credits
 
-- [PokeLA-Victor](https://github.com/retropcp/PokeLA-Victor) by RetroPCP and its [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) contributors for the launcher design and Windows and Linux build workflow.
+- [PokeLA-Victor](https://github.com/retropcp/PokeLA-Victor) by RetroPCP and [PokeL-ARecomp](https://github.com/fabioschmidt01/PokeL-ARecomp) contributors for the launcher design, Settings UX, and packaging workflow.
 - [3dsrecomp](https://github.com/fearkov/3dsrecomp) and [Zakuro](https://github.com/fearkov/zakuro) by fearkov for 3DS static recompilation and runtime support.
 - [Citra](https://github.com/citra-mirror/citra) and its contributors for the 3DS architecture reference.
-- [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) for the FSR 1 EASU algorithm adapted from the SDK in PokeLA-Victor. See [license](LICENSE-FidelityFX).
-- [Baloo 2](https://github.com/EkType/Baloo2) by Ek Type, distributed under the [OFL](assets/fonts/OFL.txt). Launcher geometry, font and Zig packaging adapted from RetroPCP’s PokeLA-Victor.
+- [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) for the FSR 1 EASU algorithm ([license](LICENSE-FidelityFX)).
+- [Baloo 2](https://github.com/EkType/Baloo2) by Ek Type, distributed under the [OFL](assets/fonts/OFL.txt).
