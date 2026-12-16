@@ -129,150 +129,129 @@ impl Menus {
             let scale = (size.x / 1280.).min(size.y / 720.).max(0.68);
             let design = vec2(1280., 720.) * scale;
             let start = ui.min_rect().min + (size - design).max(Vec2::ZERO) * 0.5;
-            let c = Canvas { ui, origin: start, scale, theme };
-            let painter = ui.painter();
-
-            // Background panorama + left gradient shade + animated sparkles on tower gems
-            let image_rect = c.rect(0., 64., 1280., 608.);
-            painter.image(
-                self.scene.as_ref().unwrap().1.id(),
-                image_rect,
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
-            c.draw_tower_sparkles(ui.ctx().input(|i| i.time));
+            let time = ui.ctx().input(|i| i.time);
             ui.ctx().request_repaint();
 
-            c.draw_left_fade(image_rect);
-            if self.tab != 0 {
-                painter.rect_filled(image_rect, 0., Color32::from_rgba_unmultiplied(21, 19, 39, 214));
-            }
-
-            // Top Bar (64px)
-            let top_rect = c.rect(0., 0., 1280., 64.);
-            painter.rect_filled(top_rect, 0., TOPBAR_BG);
-            painter.line_segment(
-                [c.point(0., 64.), c.point(1280., 64.)],
-                Stroke::new(1.2 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-            );
-
-            // Allow dragging the borderless window from the top bar
-            let drag_resp = ui.interact(top_rect, ui.id().with("topbar_drag"), egui::Sense::drag());
-            if drag_resp.drag_started() {
-                actions.push(Action::DragWindow);
-            }
-
-            let brand_end_x = c.brand();
-            if games.iter().any(|g| g.program_id != id)
-                && c.button(brand_end_x + 22., 14., 124., 36., if red { "Switch to X" } else { "Switch to Y" }, Glyph::None, false)
+            let mut bar_dot;
+            let mut bar_text;
             {
-                self.selected = if red { X_ID } else { Y_ID };
-                self.launcher_cheats = None;
-            }
+                let c = Canvas { ui, origin: start, scale, theme };
+                let painter = ui.painter();
 
-            // 4 Top Tabs: Home, Saves, Settings, About (NO Mods tab)
-            let tabs = ["Home", "Saves", "Settings", "About"];
-            let mut tx = 1280. - 36.;
-            let widths: Vec<f32> = tabs.iter().map(|lbl| c.measure(15., lbl) + 32.).collect();
-            let total_tabs_w: f32 = widths.iter().sum::<f32>() + (tabs.len() as f32 - 1.) * 4.;
-            tx = (tx - total_tabs_w).max(brand_end_x + 160.);
+                // Background panorama + left gradient shade + animated sparkles on tower gems
+                let image_rect = c.rect(0., 64., 1280., 608.);
+                painter.image(
+                    self.scene.as_ref().unwrap().1.id(),
+                    image_rect,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                c.draw_tower_sparkles(time);
+                c.draw_left_fade(image_rect);
+                if self.tab != 0 {
+                    painter.rect_filled(image_rect, 0., Color32::from_rgba_unmultiplied(21, 19, 39, 214));
+                }
 
-            let prev_tab = self.tab;
-            for (i, (&label, &tw)) in tabs.iter().zip(&widths).enumerate() {
-                let r = c.rect(tx, 12., tw, 40.);
-                let en = !busy || i != 2;
-                let sense = if en { egui::Sense::click() } else { egui::Sense::hover() };
-                let mut resp = ui.interact(r, ui.id().with(("top_tab", i)), sense);
-                if en {
-                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                // Top Bar (64px)
+                let top_rect = c.rect(0., 0., 1280., 64.);
+                painter.rect_filled(top_rect, 0., TOPBAR_BG);
+                painter.line_segment(
+                    [c.point(0., 64.), c.point(1280., 64.)],
+                    Stroke::new(1.2 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+
+                // Allow dragging the borderless window from the top bar
+                let drag_resp = ui.interact(top_rect, ui.id().with("topbar_drag"), egui::Sense::drag());
+                if drag_resp.drag_started() {
+                    actions.push(Action::DragWindow);
                 }
-                if en && resp.clicked() {
-                    self.tab = i;
+
+                let brand_end_x = c.brand();
+                if games.iter().any(|g| g.program_id != id)
+                    && c.button(brand_end_x + 22., 14., 124., 36., if red { "Switch to X" } else { "Switch to Y" }, Glyph::None, false)
+                {
+                    self.selected = if red { X_ID } else { Y_ID };
+                    self.launcher_cheats = None;
                 }
-                let cur = self.tab == i;
-                if cur {
-                    painter.rect_filled(r, 7. * scale, theme.accent.gamma_multiply(0.16));
-                    painter.rect_filled(c.rect(tx + tw / 2. - 12., 50., 24., 3.), 1.5 * scale, theme.accent);
-                } else if en && resp.hovered() {
-                    painter.rect_filled(r, 10. * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+
+                // 4 Top Tabs: Home, Saves, Settings, About (NO Mods tab)
+                let tabs = ["Home", "Saves", "Settings", "About"];
+                let mut tx = 1280. - 36.;
+                let widths: Vec<f32> = tabs.iter().map(|lbl| c.measure(15., lbl) + 32.).collect();
+                let total_tabs_w: f32 = widths.iter().sum::<f32>() + (tabs.len() as f32 - 1.) * 4.;
+                tx = (tx - total_tabs_w).max(brand_end_x + 160.);
+
+                let prev_tab = self.tab;
+                for (i, (&label, &tw)) in tabs.iter().zip(&widths).enumerate() {
+                    let r = c.rect(tx, 12., tw, 40.);
+                    let en = !busy || i != 2;
+                    let sense = if en { egui::Sense::click() } else { egui::Sense::hover() };
+                    let mut resp = ui.interact(r, ui.id().with(("top_tab", i)), sense);
+                    if en {
+                        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                    if en && resp.clicked() {
+                        self.tab = i;
+                    }
+                    let cur = self.tab == i;
+                    if cur {
+                        painter.rect_filled(r, 7. * scale, theme.accent.gamma_multiply(0.16));
+                        painter.rect_filled(c.rect(tx + tw / 2. - 12., 50., 24., 3.), 1.5 * scale, theme.accent);
+                    } else if en && resp.hovered() {
+                        painter.rect_filled(r, 10. * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+                    }
+                    let col = if cur {
+                        theme.accent_hi
+                    } else if !en {
+                        Color32::from_rgba_unmultiplied(185, 174, 204, 110)
+                    } else {
+                        SOFT
+                    };
+                    painter.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(15. * scale), col);
+                    tx += tw + 4.;
                 }
-                let col = if cur {
-                    theme.accent_hi
-                } else if !en {
-                    Color32::from_rgba_unmultiplied(185, 174, 204, 110)
+
+                // Keyboard Q/E tab switching when not in Settings or popup
+                if self.play_prompt.is_none() && !self.confirm_delete_files && self.confirm_restore_backup.is_none() && self.rebinding.is_none() && self.rebinding_pad.is_none() && self.tab != 2 {
+                    let step: i32 = ui.input(|inp| {
+                        if inp.key_pressed(egui::Key::E) { 1 } else if inp.key_pressed(egui::Key::Q) { -1 } else { 0 }
+                    });
+                    if step != 0 {
+                        self.tab = (self.tab as isize + step as isize).rem_euclid(4) as usize;
+                    }
+                }
+                if self.tab != prev_tab {
+                    self.rebinding = None;
+                    self.rebinding_pad = None;
+                    self.controls_sub = false;
+                    self.opt_focus = 0;
+                    self.opt_desc.clear();
+                }
+
+                bar_dot = if ready && !busy { GREEN } else { theme.accent };
+                bar_text = if library.is_scanning() {
+                    "Checking game files…".to_owned()
+                } else if busy {
+                    "Setting up and compiling native game code…".to_owned()
+                } else if job.is_some_and(|j| matches!(j.stage(), Stage::Failed(_))) {
+                    bar_dot = ERR_RED;
+                    "Compilation failed · see Logs in About".to_owned()
+                } else if ready {
+                    "All set · game files checked · game code built".to_owned()
+                } else if game.is_some_and(verified) {
+                    "Game files checked · ready to compile".to_owned()
                 } else {
-                    SOFT
+                    "Set up the game files to play".to_owned()
                 };
-                painter.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(15. * scale), col);
-                tx += tw + 4.;
-            }
 
-            // Keyboard Q/E tab switching when not in Settings or popup
-            if self.play_prompt.is_none() && !self.confirm_delete_files && self.confirm_restore_backup.is_none() && self.rebinding.is_none() && self.rebinding_pad.is_none() && self.tab != 2 {
-                let step: i32 = ui.input(|inp| {
-                    if inp.key_pressed(egui::Key::E) { 1 } else if inp.key_pressed(egui::Key::Q) { -1 } else { 0 }
-                });
-                if step != 0 {
-                    self.tab = (self.tab as isize + step as isize).rem_euclid(4) as usize;
-                }
-            }
-            if self.tab != prev_tab {
-                self.rebinding = None;
-                self.rebinding_pad = None;
-                self.controls_sub = false;
-                self.opt_focus = 0;
-                self.opt_desc.clear();
-            }
-
-            let mut bar_dot = if ready && !busy { GREEN } else { theme.accent };
-            let mut bar_text = if library.is_scanning() {
-                "Checking game files…".to_owned()
-            } else if busy {
-                "Setting up and compiling native game code…".to_owned()
-            } else if job.is_some_and(|j| matches!(j.stage(), Stage::Failed(_))) {
-                bar_dot = ERR_RED;
-                "Compilation failed · see Logs in About".to_owned()
-            } else if ready {
-                "All set · game files checked · game code built".to_owned()
-            } else if game.is_some_and(verified) {
-                "Game files checked · ready to compile".to_owned()
-            } else {
-                "Set up the game files to play".to_owned()
-            };
-
-            match self.tab {
-                0 => {
+                if self.tab == 0 {
                     let prob = library
                         .games
                         .iter()
                         .find_map(|g| g.problem.as_deref())
                         .or_else(|| (settings.games.is_some() && game.is_none()).then_some("No supported Pokémon X or Y image in this folder."));
                     c.home(self, game, &save_status, controller, library.is_scanning(), prob, job, queued, &mut actions);
-                }
-                1 => {
-                    self.draw_saves_tab(&c, id, &save_status, save_bytes, root, &mut actions);
-                    bar_dot = LILAC;
-                    bar_text = "Saves live in the save folder next to PokeXY-Victor".into();
-                }
-                2 => {
-                    let s_rect = c.rect(40., 80., 1200., 576.);
-                    self.draw_settings_panel(
-                        ui,
-                        s_rect,
-                        scale,
-                        theme,
-                        false,
-                        settings,
-                        root,
-                        id,
-                        &[],
-                        controller,
-                        &mut actions,
-                    );
-                    bar_dot = LILAC;
-                    bar_text = "Settings are saved as you change them · in game: F1".into();
-                }
-                _ => {
+                } else if self.tab >= 3 {
                     self.draw_about_tab(&c, &mut actions);
                     if let Some(saved_msg) = &self.logs_saved {
                         bar_dot = GREEN;
@@ -284,14 +263,41 @@ impl Menus {
                 }
             }
 
+            if self.tab == 1 {
+                self.draw_saves_tab(ui, start, scale, theme, id, &save_status, save_bytes, root, &mut actions);
+                bar_dot = LILAC;
+                bar_text = "Saves live in the save folder next to PokeXY-Victor".into();
+            } else if self.tab == 2 {
+                let s_rect = Rect::from_min_size(start + vec2(40., 80.) * scale, vec2(1200., 576.) * scale);
+                self.draw_settings_panel(
+                    ui,
+                    s_rect,
+                    scale,
+                    theme,
+                    false,
+                    settings,
+                    root,
+                    id,
+                    &[],
+                    controller,
+                    &mut actions,
+                );
+                bar_dot = LILAC;
+                bar_text = "Settings are saved as you change them · in game: F1".into();
+            }
+
             // Bottom bar (48px: y = 672..720)
-            painter.rect_filled(c.rect(0., 672., 1280., 48.), 0., BOTTOMBAR_BG);
-            painter.line_segment(
-                [c.point(0., 672.), c.point(1280., 672.)],
-                Stroke::new(1.2 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-            );
-            painter.circle_filled(c.point(32., 696.), 4.5 * scale, bar_dot);
-            c.text(46., 696., 14., SOFT, &bar_text);
+            {
+                let c = Canvas { ui, origin: start, scale, theme };
+                let painter = ui.painter();
+                painter.rect_filled(c.rect(0., 672., 1280., 48.), 0., BOTTOMBAR_BG);
+                painter.line_segment(
+                    [c.point(0., 672.), c.point(1280., 672.)],
+                    Stroke::new(1.2 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+                painter.circle_filled(c.point(32., 696.), 4.5 * scale, bar_dot);
+                c.text(46., 696., 14., SOFT, &bar_text);
+            }
 
             // Modals (Play Fullscreen/Windowed, Delete Game Files, Restore Backup)
             self.draw_launcher_modals(ui, scale, theme, root, id, settings, &mut actions);
@@ -300,9 +306,13 @@ impl Menus {
         actions
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_saves_tab(
         &mut self,
-        c: &Canvas<'_>,
+        ui: &mut egui::Ui,
+        origin: Pos2,
+        scale: f32,
+        theme: Theme,
         id: u64,
         save_status: &str,
         save_bytes: u64,
@@ -315,74 +325,80 @@ impl Menus {
         let cw = (1280. - 112. - gap) / 2.;
         let y = 88.;
         let h = 672. - 24. - y;
-
-        // Left card: Saves
-        c.panel(x, y, cw, h, PANEL_BG, Color32::from_rgba_unmultiplied(255, 255, 255, 28), 9.);
-        let mut ly = y + 22.;
-        ly += c.text_top(x + 26., ly, 32., TEXT, "Saves") + 12.;
-        c.panel(
-            x + 26.,
-            ly,
-            cw - 52.,
-            96.,
-            Color32::from_rgba_unmultiplied(189, 174, 255, 26),
-            Color32::from_rgba_unmultiplied(189, 174, 255, 90),
-            14.,
-        );
-        c.text_top(x + 44., ly + 14., 12., LILAC, "CURRENT SAVE");
-        c.text_top(x + 44., ly + 32., 20., TEXT, save_status);
-        if save_bytes > 0 {
-            let sub = format!("{} · save/savedata/{id:016X}", crate::storage::fmt_size(save_bytes));
-            c.text_top(x + 44., ly + 66., 13., SOFT, &sub);
-        }
-        ly += 112.;
-
-        let mut bx = x + 26.;
-        let imp_w = 166.;
-        if c.button(bx, ly, imp_w, 46., "Import save...", Glyph::Up, true) {
-            actions.push(Action::Manage(id, Import));
-        }
-        bx += imp_w + 10.;
-        let exp_w = 152.;
-        if c.button_ex(bx, ly, exp_w, 46., "Export (.zip)", Glyph::Down, BtnKind::Secondary, save_bytes > 0) {
-            actions.push(Action::Manage(id, Export));
-        }
-        bx += exp_w + 10.;
-        if c.button(bx, ly, 146., 46., "Open folder", Glyph::Folder, false) {
-            actions.push(Action::Saves(id));
-        }
-        ly += 64.;
-
-        let info = "Where from: a Checkpoint / JKSV backup from your 3DS, a save from Citra or Azahar, or another copy of PokeXY-Victor. Choose the folder holding the file \"main\", or drop it on this window. Your current save becomes a backup first, so nothing is lost.";
-        let fh = c.text_wrapped(x + 46., ly + 16., cw - 92., 14., SOFT, info);
-        c.panel(
-            x + 26.,
-            ly,
-            cw - 52.,
-            fh + 32.,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 40),
-            14.,
-        );
-        c.text_wrapped(x + 46., ly + 16., cw - 92., 14., SOFT, info);
-        ly += fh + 48.;
-
-        if let Some((is_err, msg)) = &self.save_notice {
-            c.text_wrapped(x + 26., ly, cw - 52., 14., if *is_err { ERR_RED } else { GREEN }, msg);
-        }
-
-        // Right card: Backups
         let rx = x + cw + gap;
-        c.panel(rx, y, cw, h, PANEL_BG, Color32::from_rgba_unmultiplied(255, 255, 255, 28), 9.);
-        c.text_top(rx + 26., y + 22., 24., TEXT, "Backups");
-        let bw = c.measure(24., "Backups");
-        c.text_top(rx + 36. + bw, y + 30., 13., MUTED, "made on their own before an import or a restore");
-        if c.button(rx + cw - 156., y + 18., 130., 36., "Back up now", Glyph::None, false) {
-            actions.push(Action::Manage(id, Backup));
+        let list_rect;
+
+        {
+            let c = Canvas { ui, origin, scale, theme };
+
+            // Left card: Saves
+            c.panel(x, y, cw, h, PANEL_BG, Color32::from_rgba_unmultiplied(255, 255, 255, 28), 9.);
+            let mut ly = y + 22.;
+            ly += c.text_top(x + 26., ly, 32., TEXT, "Saves") + 12.;
+            c.panel(
+                x + 26.,
+                ly,
+                cw - 52.,
+                96.,
+                Color32::from_rgba_unmultiplied(189, 174, 255, 26),
+                Color32::from_rgba_unmultiplied(189, 174, 255, 90),
+                14.,
+            );
+            c.text_top(x + 44., ly + 14., 12., LILAC, "CURRENT SAVE");
+            c.text_top(x + 44., ly + 32., 20., TEXT, save_status);
+            if save_bytes > 0 {
+                let sub = format!("{} · save/savedata/{id:016X}", crate::storage::fmt_size(save_bytes));
+                c.text_top(x + 44., ly + 66., 13., SOFT, &sub);
+            }
+            ly += 112.;
+
+            let mut bx = x + 26.;
+            let imp_w = 166.;
+            if c.button(bx, ly, imp_w, 46., "Import save...", Glyph::Up, true) {
+                actions.push(Action::Manage(id, Import));
+            }
+            bx += imp_w + 10.;
+            let exp_w = 152.;
+            if c.button_ex(bx, ly, exp_w, 46., "Export (.zip)", Glyph::Down, BtnKind::Secondary, save_bytes > 0) {
+                actions.push(Action::Manage(id, Export));
+            }
+            bx += exp_w + 10.;
+            if c.button(bx, ly, 146., 46., "Open folder", Glyph::Folder, false) {
+                actions.push(Action::Saves(id));
+            }
+            ly += 64.;
+
+            let info = "Where from: a Checkpoint / JKSV backup from your 3DS, a save from Citra or Azahar, or another copy of PokeXY-Victor. Choose the folder holding the file \"main\", or drop it on this window. Your current save becomes a backup first, so nothing is lost.";
+            let fh = c.text_wrapped(x + 46., ly + 16., cw - 92., 14., SOFT, info);
+            c.panel(
+                x + 26.,
+                ly,
+                cw - 52.,
+                fh + 32.,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+                14.,
+            );
+            c.text_wrapped(x + 46., ly + 16., cw - 92., 14., SOFT, info);
+            ly += fh + 48.;
+
+            if let Some((is_err, msg)) = &self.save_notice {
+                c.text_wrapped(x + 26., ly, cw - 52., 14., if *is_err { ERR_RED } else { GREEN }, msg);
+            }
+
+            // Right card: Backups
+            c.panel(rx, y, cw, h, PANEL_BG, Color32::from_rgba_unmultiplied(255, 255, 255, 28), 9.);
+            c.text_top(rx + 26., y + 22., 24., TEXT, "Backups");
+            let bw = c.measure(24., "Backups");
+            c.text_top(rx + 36. + bw, y + 30., 13., MUTED, "made on their own before an import or a restore");
+            if c.button(rx + cw - 156., y + 18., 130., 36., "Back up now", Glyph::None, false) {
+                actions.push(Action::Manage(id, Backup));
+            }
+
+            list_rect = c.rect(rx + 20., y + 70., cw - 40., h - 90.);
         }
 
-        let list_rect = c.rect(rx + 20., y + 70., cw - 40., h - 90.);
-        let mut child = c.ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list_rect));
         let backups = self
             .backups_cache
             .as_ref()
@@ -391,41 +407,41 @@ impl Menus {
         let _ = root;
         egui::ScrollArea::vertical().id_salt("saves_backups").auto_shrink([false, false]).show(&mut child, |u| {
             if backups.is_empty() {
-                u.add_space(8. * c.scale);
-                u.label(RichText::new("No backups yet.").size(14. * c.scale).color(MUTED));
+                u.add_space(8. * scale);
+                u.label(RichText::new("No backups yet.").size(14. * scale).color(MUTED));
                 return;
             }
             for (i, b) in backups.iter().enumerate() {
-                let rw = list_rect.width() - 16. * c.scale;
-                let rh = 58. * c.scale;
+                let rw = list_rect.width() - 16. * scale;
+                let rh = 58. * scale;
                 let (row_r, _) = u.allocate_exact_size(vec2(rw, rh), egui::Sense::hover());
                 let rp = u.painter();
-                rp.rect_filled(row_r, 12. * c.scale, Color32::from_rgba_unmultiplied(255, 255, 255, 13));
-                let rc = Canvas { ui: u, origin: row_r.min, scale: c.scale, theme: c.theme };
+                rp.rect_filled(row_r, 12. * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 13));
+                let rc = Canvas { ui: u, origin: row_r.min, scale, theme };
                 rc.icon(Glyph::Restore, 26., 29., 20., MUTED);
                 rc.text_top(50., 9., 15., TEXT, &b.label);
                 rc.text_top(50., 32., 12., MUTED, &b.display_path);
-                let btn_r = rc.rect((rw / c.scale) - 128., 11., 116., 36.);
+                let btn_r = rc.rect((rw / scale) - 128., 11., 116., 36.);
                 let resp = u
                     .interact(btn_r, u.id().with(("restore_btn", i)), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let hot = resp.hovered();
                 u.painter().rect_filled(
                     btn_r,
-                    8. * c.scale,
+                    8. * scale,
                     if hot { Color32::from_rgba_unmultiplied(255, 255, 255, 34) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 16) },
                 );
                 u.painter().rect_stroke(
                     btn_r,
-                    8. * c.scale,
-                    Stroke::new(1.2 * c.scale, if hot { c.accent() } else { Color32::from_rgba_unmultiplied(255, 255, 255, 42) }),
+                    8. * scale,
+                    Stroke::new(1.2 * scale, if hot { theme.accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 42) }),
                     StrokeKind::Inside,
                 );
-                u.painter().text(btn_r.center(), Align2::CENTER_CENTER, "Restore", FontId::proportional(14. * c.scale), TEXT);
+                u.painter().text(btn_r.center(), Align2::CENTER_CENTER, "Restore", FontId::proportional(14. * scale), TEXT);
                 if resp.clicked() {
                     self.confirm_restore_backup = Some(b.dir.clone());
                 }
-                u.add_space(8. * c.scale);
+                u.add_space(8. * scale);
             }
         });
     }
