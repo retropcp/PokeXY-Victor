@@ -250,7 +250,7 @@ impl Menus {
 
             ctx.section("Controller");
             ctx.toggle("Smooth keyboard turns", &mut settings.smooth_turns, true,
-                "Ease direction changes on the Circle Pad keys. Stops are immediate. D-pad and analog sticks keep their original response.");
+                "Smooths character rotation transitions across cardinal and diagonal directions and eases Circle Pad keyboard turns. Stops stay immediate.");
             ctx.toggle("Rumble", &mut settings.rumble, true, "Controller vibration.");
             if settings.rumble {
                 let mut idx = (settings.rumble_strength / 25).saturating_sub(1).min(3) as usize;
@@ -512,9 +512,9 @@ impl Menus {
                 if ctx.choice(
                     "Frame rate",
                     &mut ri,
-                    &["30 Hz", "60 Hz", "120 Hz"],
+                    &["30 FPS", "60 FPS", "120 FPS"],
                     1,
-                    "Presentation target at 1× speed. 120 Hz can repeat pictures on nonblocking displays. Game FPS counts top-screen buffer changes.",
+                    "Native target frame rate at 1x speed (30, 60, or 120 FPS).",
                     true,
                 ) {
                     settings.display_hz = [30, 60, 120][ri];
