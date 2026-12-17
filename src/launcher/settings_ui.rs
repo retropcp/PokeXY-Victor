@@ -508,24 +508,19 @@ impl Menus {
                 "Shows the frame rate, frame time, and CPU mode on screen.",
             );
             {
-                let mut ri = [30u32, 60, 120].iter().position(|&r| r == settings.display_hz).unwrap_or(1);
+                const RATES: [u32; 7] = [0, 30, 60, 90, 120, 144, 240];
+                let mut ri = RATES.iter().position(|&r| r == settings.display_hz).unwrap_or(0);
                 if ctx.choice(
                     "Frame rate",
                     &mut ri,
-                    &["30 FPS", "60 FPS", "120 FPS"],
-                    1,
-                    "Target frame rate at 1x speed (30, 60, or 120 FPS).",
+                    &["Unlocked", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "240 FPS"],
+                    0,
+                    "Presentation frame-rate limit at 1x speed. Unlocked runs uncapped while keeping CPU and audio at 1x.",
                     true,
                 ) {
-                    settings.display_hz = [30, 60, 120][ri];
+                    settings.display_hz = RATES[ri];
                 }
             }
-            ctx.toggle(
-                "Frame interpolation",
-                &mut settings.frame_interpolation,
-                true,
-                "Generates an intermediate frame between 30 FPS game updates when using GPU hardware rendering and Vulkan.",
-            );
             {
                 let mut li = Screens::ALL.iter().position(|&l| l == settings.layout).unwrap_or(6);
                 let names: Vec<&str> = Screens::ALL.iter().map(|s| s.name()).collect();

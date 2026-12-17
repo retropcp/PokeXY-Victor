@@ -97,6 +97,69 @@ index 2b3837f..c9d2164 100644
      let windows = std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "windows");
      if windows {
          let stack = 8 << 20;
+diff --git a/crates/zakuro-core/examples/boot.rs b/crates/zakuro-core/examples/boot.rs
+index 2dba0a4..24fd88d 100644
+--- a/crates/zakuro-core/examples/boot.rs
++++ b/crates/zakuro-core/examples/boot.rs
+@@ -45,8 +45,6 @@ fn main() {
+         // ZAKURO_CLOCK=millis since 1900 starts the clock there so runs repeat exactly
+         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
+         // ZAKURO_PRESENT=direct draws on a device of the kind a Vulkan presenter shares, showing the screens straight from the GPU
+-        // ZAKURO_INTERPOLATE=1 draws the in between pictures (needs ZAKURO_PRESENT=direct) and saves them w/ the screens
+-        interpolate: std::env::var("ZAKURO_INTERPOLATE").is_ok_and(|v| v == "1"),
+         skip_idle_loops: std::env::var("ZAKURO_IDLE").map_or(true, |v| v != "0"),
+         // ZAKURO_3D=0.5 is the 3D slider position, the right eye's picture gets saved w/ the screens when the game draws one
+         slider_3d: std::env::var("ZAKURO_3D").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+@@ -145,8 +143,6 @@ fn main() {
+     let mut frame_times = Vec::with_capacity(frames as usize);
+     let mut outcome = FrameOutcome::Completed;
+     let mut executed = 0u64;
+-    // refreshes that showed an in between picture, for frame interpolation
+-    let mut betweens = 0u64;
+ 
+     // headless runs never press a button otherwise
+     // so a title parked on an intro or "press start" screen (most titles, most of the time) sits there the whole run
+@@ -313,7 +309,6 @@ fn main() {
+         let faults = system.memory.fault_summary().len();
+         outcome = system.run_frame();
+         executed = frame + 1;
+-        betweens += system.shows_between() as u64;
+         // which frame touched a new unmapped page
+         if system.memory.fault_summary().len() != faults {
+             println!("frame {executed}: touched an unmapped page");
+@@ -341,19 +336,13 @@ fn main() {
+             }
+             for (screen, name) in SCREENS {
+                 save_screen(&mut system, screen, &temp(&format!("zakuro-{name}-{executed}.ppm")));
+-                // and as the GPU has them, in between pictures included
+-                if system.gpu.interpolates() {
+-                    if let Some(own) = system.upright_screen(screen, false) {
++                // and as the GPU has them when presenting directly
++                if system.gpu.shows_directly() {
++                    if let Some(own) = system.upright_screen(screen) {
+                         save_picture(&own, &temp(&format!("zakuro-{name}-gpu-{executed}.ppm")));
+                     }
+-                    if let Some(between) = system.upright_screen(screen, true) {
+-                        save_picture(&between, &temp(&format!("zakuro-{name}-between-{executed}.ppm")));
+-                    }
+                 }
+             }
+-            if let Some(matches) = system.interpolation_matches() {
+-                println!("frame {executed}: {matches:?}, in between {}", system.shows_between());
+-            }
+             // ZAKURO_DUMP_MEM_AT=1 saves the ZAKURO_DUMP_MEM ranges w/ the screens too, to watch memory change frame to frame
+             if std::env::var("ZAKURO_DUMP_MEM_AT").is_ok() {
+                 for (addr, len) in std::env::var("ZAKURO_DUMP_MEM").iter().flat_map(|spec| {
+@@ -407,9 +396,6 @@ fn main() {
+             at(1.0)
+         );
+     }
+-    if system.gpu.interpolates() {
+-        println!("in between:    {betweens} of {executed} refreshes");
+-    }
+     println!("instructions:  {}", system.cpu.cycles);
+     if system.idle.skipped > 0 {
+         println!("idle skipped:  {} cycles of loops that changed nothing", system.idle.skipped);
 diff --git a/crates/zakuro-core/src/hints.rs b/crates/zakuro-core/src/hints.rs
 index 5ac7cc7..910536b 100644
 --- a/crates/zakuro-core/src/hints.rs
@@ -111,7 +174,7 @@ index 5ac7cc7..910536b 100644
              text.push_str(&format!("{address:08X}\n"));
          }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..659af8b 100644
+index 5f4504b..48f5fda 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,9 +15,11 @@ pub mod microphone;
@@ -126,36 +189,75 @@ index 5f4504b..659af8b 100644
  
  use std::collections::{BTreeMap, BTreeSet};
  
-@@ -79,6 +81,10 @@ pub struct Config {
+@@ -66,9 +68,6 @@ pub struct Config {
+     pub device: Option<std::sync::Arc<zakuro_gpu::SharedDevice>>,
+     /// console clock start in millis since 1900, host time when none, a fixed one makes runs repeat exactly
+     pub clock: Option<u64>,
+-    /// draw a picture between every two for titles drawing every other refresh (see System::pace)
+-    /// when the host GPU draws the 3D and shows the screens straight from its device
+-    pub interpolate: bool,
+     /// the owner's name, up to 10 chars, titles show it and local wireless tells others
+     pub username: String,
+     /// the number telling this console apart over local wireless, config block 0x00090000
+@@ -79,6 +78,10 @@ pub struct Config {
      pub wireless_reboot: Option<[u8; 16]>,
      /// the interpreter skips to the next event past loops that change nothing, see idle
      pub skip_idle_loops: bool,
-+    /// desired presentation / simulation rate (`30`, `60`, or `120`) for title-specific frame-rate patches
++    /// optional presentation cap in FPS (`0` = unlocked, or e.g. `30`, `60`, `90`, `120`, `144`, `240`)
 +    pub target_fps: u32,
 +    /// smooth yaw slewing for character rotation inside Pokemon X/Y
 +    pub smooth_turns: bool,
  }
  
  impl Default for Config {
-@@ -107,6 +113,8 @@ impl Default for Config {
+@@ -101,12 +104,13 @@ impl Default for Config {
+             resolution: 1,
+             device: None,
+             clock: None,
+-            interpolate: false,
+             username: "Zakuro".into(),
+             console_id: 0x5A4B_0000_0000_0001,
              dlp_child: None,
              wireless_reboot: None,
              skip_idle_loops: true,
-+            target_fps: 30,
++            target_fps: 0,
 +            smooth_turns: true,
          }
      }
  }
-@@ -129,6 +137,8 @@ pub type Screen = (std::sync::Arc<Vec<u8>>, u32, u32);
+@@ -125,19 +129,11 @@ pub enum FrameOutcome {
+ /// a screen's picture as RGBA plus width and height
+ pub type Screen = (std::sync::Arc<Vec<u8>>, u32, u32);
+ 
+-/// frame interpolation's refresh count, see System::pace
++/// top screen swap counter for FPS reporting
  #[derive(Default)]
  struct Pacing {
-     refreshes: u64,
+-    refreshes: u64,
+-    /// refresh the top screen last got a new picture at, and that picture
+-    new_at: u64,
+-    last: Option<zakuro_gpu::ScreenRef>,
+-    /// how the draws of the frame b4 matched the one b4 that
+-    matches: Option<zakuro_gpu::Matches>,
+-    /// the screens show the in between pictures this refresh, the title's own next refresh
+-    between: bool,
+-    /// refreshes that showed in between pictures so far
+-    shown: u64,
 +    swaps: u64,
 +    last_address: u32,
-     /// refresh the top screen last got a new picture at, and that picture
-     new_at: u64,
-     last: Option<zakuro_gpu::ScreenRef>,
-@@ -207,6 +217,8 @@ pub struct System {
+ }
+ 
+ pub struct System {
+@@ -163,7 +159,7 @@ pub struct System {
+     pub lcd_force_black: bool,
+     /// the scaled picture each screen had at the last present, it goes up at the next once the GPU had a frame to draw it
+     showing: [Option<zakuro_gpu::ScreenRef>; 3],
+-    /// frame interpolation's refresh count
++    /// top screen swap count for FPS reporting
+     pacing: Pacing,
+     /// the dynamic module loader's state
+     pub cro: cro::CroManager,
+@@ -207,6 +203,8 @@ pub struct System {
      pub recompiled: Option<recompiled::Library>,
      /// where the title ran in the interpreter despite the lib
      pub hints: Option<hints::Hints>,
@@ -164,7 +266,7 @@ index 5f4504b..659af8b 100644
      /// instrs the interpreter ran for lack of recompiled code vs ones recompiled code ran, to see how much the lib covers
      pub interpreted_instructions: u64,
      pub recompiled_instructions: u64,
-@@ -245,7 +257,7 @@ impl System {
+@@ -245,7 +243,7 @@ impl System {
          let app_bytes = 64 * 1024 * 1024;
          let mut services = ServiceState::default();
          if let Some(dir) = &config.data_dir {
@@ -173,7 +275,15 @@ index 5f4504b..659af8b 100644
          }
          System {
              cpu: Cpu::new(),
-@@ -286,6 +298,7 @@ impl System {
+@@ -278,6 +276,7 @@ impl System {
+             frames: 0,
+             boot_clock,
+             next_frame_boundary: CYCLES_PER_FRAME,
++            frame_dt_sec: CYCLES_PER_FRAME as f32 / kernel::thread::CPU_CLOCK_HZ as f32,
+             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
+             next_preempt: PREEMPT_INTERVAL,
+             profile: None,
+@@ -286,6 +285,7 @@ impl System {
              spin,
              recompiled: None,
              hints: None,
@@ -181,13 +291,34 @@ index 5f4504b..659af8b 100644
              interpreted_instructions: 0,
              recompiled_instructions: 0,
          }
-@@ -322,6 +335,16 @@ impl System {
+@@ -322,6 +322,37 @@ impl System {
  
      // the run loop
  
-+    /// Cycles between LCD VBlank / frame boundaries.
++    /// Updates the live clamped frame delta-time (in seconds) used for CPU/VBlank pacing
++    /// and mirrored into guest memory for Pokemon X/Y delta-time overrides.
++    pub fn set_frame_dt(&mut self, dt_sec: f32) {
++        let fallback = CYCLES_PER_FRAME as f32 / kernel::thread::CPU_CLOCK_HZ as f32;
++        let clamped = if dt_sec.is_finite() && dt_sec > 0.0 {
++            dt_sec.clamp(xy_patch::DT_MIN_SEC, xy_patch::DT_MAX_SEC)
++        } else {
++            fallback
++        };
++        self.frame_dt_sec = clamped;
++        xy_patch::sync_dt(self);
++    }
++
++    /// Current clamped host frame delta-time in seconds.
++    pub fn frame_dt(&self) -> f32 {
++        self.frame_dt_sec
++    }
++
++    /// Cycles between LCD VBlank / frame boundaries for the current frame `dt`,
++    /// preserving a 1.0x `CPU_CLOCK_HZ` CPU and audio DSP clock over wall time.
 +    pub fn frame_cycles(&self) -> u64 {
-+        CYCLES_PER_FRAME
++        ((kernel::thread::CPU_CLOCK_HZ as f64) * (self.frame_dt_sec as f64))
++            .round()
++            .max(1.0) as u64
 +    }
 +
 +    /// Updates `target_fps` and `smooth_turns` live while the game is running.
@@ -198,7 +329,21 @@ index 5f4504b..659af8b 100644
      /// runs one frame of emulation
      pub fn run_frame(&mut self) -> FrameOutcome {
          // HID samples its inputs on its own, pressed or not
-@@ -339,7 +362,7 @@ impl System {
+@@ -329,9 +360,10 @@ impl System {
+         self.idle_interrupted(false);
+         services::hid::update(self, input);
+         cheats::run(self);
+-        // run up to the boundary step() would end the frame at and end it here once,
+-        // not again when the next frame's first step sees it passed
+-        let deadline = self.next_frame_boundary;
++        // Advance one frame's dt worth of CPU cycles (keeping 1.0x CPU_CLOCK_HZ & audio DSP timing),
++        // then fire a single VBlank/GSP end_frame boundary.
++        let deadline = self.cpu.cycles + self.frame_cycles();
++        self.next_frame_boundary = deadline;
+         while self.cpu.cycles < deadline {
+             match self.step(Some(deadline)) {
+                 StepOutcome::Ran => {}
+@@ -339,7 +371,7 @@ impl System {
                  StepOutcome::Faulted => return FrameOutcome::Faulted,
              }
          }
@@ -207,7 +352,7 @@ index 5f4504b..659af8b 100644
          self.end_frame();
          FrameOutcome::Completed
      }
-@@ -355,7 +378,7 @@ impl System {
+@@ -355,7 +387,7 @@ impl System {
  
          // fire the end of frame work on time even when a tool is stepping, else a title waiting on vblank never wakes
          if self.cpu.cycles >= self.next_frame_boundary {
@@ -216,7 +361,7 @@ index 5f4504b..659af8b 100644
              self.end_frame();
          }
          if self.cpu.cycles >= self.next_audio_frame {
-@@ -369,7 +392,7 @@ impl System {
+@@ -369,7 +401,7 @@ impl System {
  
          if self.kernel.current_thread.is_none() {
              // everything's blocked
@@ -225,7 +370,7 @@ index 5f4504b..659af8b 100644
              // an audio thread waits on the DSP's interrupt, which only fires at an audio frame boundary, skipping one would lose it
              if self.services.dsp.running {
                  limit = limit.min(self.next_audio_frame);
-@@ -437,24 +460,10 @@ impl System {
+@@ -437,24 +469,10 @@ impl System {
                  exit
              }
              None => {
@@ -254,7 +399,7 @@ index 5f4504b..659af8b 100644
              }
          };
          if exit.is_some() {
-@@ -501,9 +510,16 @@ impl System {
+@@ -501,9 +519,16 @@ impl System {
      /// runs recompiled code from the pc to the next thing the scheduler must look at, when the lib has code there
      /// its return stands in for what one interpreted step would give
      fn run_recompiled(&mut self, deadline: Option<u64>) -> Option<Option<Exit>> {
@@ -274,7 +419,7 @@ index 5f4504b..659af8b 100644
          }
          let Some((budget, event, limit)) = self.recompiled_budget(deadline) else {
              return Some(None);
-@@ -519,11 +535,17 @@ impl System {
+@@ -519,11 +544,17 @@ impl System {
              self.kernel.reschedule_pending = true;
          }
          if (ran == 0 && matches!(stop, recompiled::Stop::Left)) || matches!(stop, recompiled::Stop::Declined) {
@@ -296,62 +441,110 @@ index 5f4504b..659af8b 100644
          }
          Some(match stop {
              recompiled::Stop::Svc(number) => Some(Exit::Supervisor(number)),
-@@ -954,8 +976,16 @@ impl System {
+@@ -954,8 +985,12 @@ impl System {
  
          // grab any buffer swap the game queued straight in GSP shared memory b4 the LCDs latch whatever's configured
          services::gsp::refresh(self);
+-        if self.gpu.interpolates() {
+-            self.pace();
 +        let scene = self.cro.modules.iter().any(|m| m.name == "DllFieldDemo");
 +        self.gpu.resolve_layers(scene);
-         if self.gpu.interpolates() {
--            self.pace();
-+            self.pace(scene);
-+        } else {
-+            let address = self.gpu.framebuffers[0].address_left();
-+            if !self.lcd_force_black && address != 0 && address != self.pacing.last_address {
-+                self.pacing.swaps += 1;
-+                self.pacing.last_address = address;
-+            }
++        let address = self.gpu.framebuffers[0].address_left();
++        if !self.lcd_force_black && address != 0 && address != self.pacing.last_address {
++            self.pacing.swaps += 1;
++            self.pacing.last_address = address;
          }
  
          // both LCDs finish scanning out, in that order
-@@ -969,7 +999,7 @@ impl System {
-     /// from the previous frame's draws and this one's (see zakuro_gpu's interpolation)
-     /// it goes up at the refresh the title set its picture, the title's own at the next (a refresh late) so each gets one refresh
-     /// a title at full rate or slower shows its own right away and nothing gets drawn in between
+@@ -964,52 +999,7 @@ impl System {
+ 
+     }
+ 
+-    /// frame interpolation at a refresh
+-    /// while a title sets a new picture every other refresh, the GPU draws the in between one with each
+-    /// from the previous frame's draws and this one's (see zakuro_gpu's interpolation)
+-    /// it goes up at the refresh the title set its picture, the title's own at the next (a refresh late) so each gets one refresh
+-    /// a title at full rate or slower shows its own right away and nothing gets drawn in between
 -    fn pace(&mut self) {
-+    fn pace(&mut self, scene: bool) {
-         let pacing = &mut self.pacing;
-         pacing.refreshes += 1;
-         pacing.between = false;
-@@ -985,13 +1015,16 @@ impl System {
-         let gap = pacing.refreshes - pacing.new_at;
-         pacing.new_at = pacing.refreshes;
-         pacing.last = top;
-+        pacing.swaps += 1;
-         let matches = self.gpu.frame_done();
-         let pacing = &mut self.pacing;
-         pacing.matches = matches;
+-        let pacing = &mut self.pacing;
+-        pacing.refreshes += 1;
+-        pacing.between = false;
+-        let top = self.screen_ref(zakuro_common::Screen::Top, false);
+-        let pacing = &mut self.pacing;
+-        if top.is_none() || top == pacing.last {
+-            if pacing.refreshes - pacing.new_at > 2 {
+-                // the title slowed down or stopped, its next frame's in between pictures would show too late
+-                self.gpu.set_twins(false);
+-            }
+-            return;
+-        }
+-        let gap = pacing.refreshes - pacing.new_at;
+-        pacing.new_at = pacing.refreshes;
+-        pacing.last = top;
+-        let matches = self.gpu.frame_done();
+-        let pacing = &mut self.pacing;
+-        pacing.matches = matches;
 -        pacing.between = gap == 2 && matches.is_some_and(|matches| matches.smooth());
-+        // Field cutscenes composite multiple layers. Only present the game's
-+        // own completed surfaces while the scene module is mapped.
-+        pacing.between = !scene && gap == 2 && matches.is_some_and(|matches| matches.smooth());
-         pacing.shown += pacing.between as u64;
-         // the next frame gets in betweens too while the title sticks to every other refresh
+-        pacing.shown += pacing.between as u64;
+-        // the next frame gets in betweens too while the title sticks to every other refresh
 -        self.gpu.set_twins(gap == 2);
-+        self.gpu.set_twins(!scene && gap == 2);
-     }
- 
-     /// draws an in between picture for every two of the title's from now on (when it draws every other refresh, see pace), or stops
-@@ -1006,6 +1039,8 @@ impl System {
-         self.pacing.matches
-     }
- 
+-    }
+-
+-    /// draws an in between picture for every two of the title's from now on (when it draws every other refresh, see pace), or stops
+-    /// says whether it does, needs the host GPU showing the screens
+-    pub fn set_interpolation(&mut self, on: bool) -> bool {
+-        self.pacing = Pacing::default();
+-        self.gpu.set_interpolation(on)
+-    }
+-
+-    /// how the last frame's draws matched the one b4, for frame interpolation
+-    pub fn interpolation_matches(&self) -> Option<zakuro_gpu::Matches> {
+-        self.pacing.matches
+-    }
+-
+-    /// do the screens show in between pictures this refresh
+-    pub fn shows_between(&self) -> bool {
+-        self.pacing.between
+-    }
 +    pub fn top_swaps(&self) -> u64 { self.pacing.swaps }
-+
-     /// do the screens show in between pictures this refresh
-     pub fn shows_between(&self) -> bool {
-         self.pacing.between
-@@ -1600,6 +1635,62 @@ mod tests {
+ 
+     /// the DSP finishing an audio frame, plays its voices one frame on and interrupts the title, whose sound lib updates once per interrupt
+     fn audio_frame(&mut self) {
+@@ -1230,20 +1220,14 @@ impl System {
+             return None;
+         }
+         let now = self.screen_ref(screen, right)?;
+-        // frame interpolation's in between picture, where the screen has one
+-        if self.pacing.between {
+-            if let Some(between) = self.gpu.between_image(now) {
+-                return Some(between);
+-            }
+-        }
+         self.gpu.screen_image(now)
+     }
+ 
+-    /// a screen's picture as the GPU showing the screens has it, or the in between of it and the previous (see pace), for saving
++    /// a screen's picture as the GPU showing the screens has it, for saving
+     /// waits for the GPU
+-    pub fn upright_screen(&mut self, screen: zakuro_common::Screen, between: bool) -> Option<Screen> {
++    pub fn upright_screen(&mut self, screen: zakuro_common::Screen) -> Option<Screen> {
+         let now = self.screen_ref(screen, false)?;
+-        let (image, scale) = self.gpu.upright_picture(now, between)?;
++        let (image, scale) = self.gpu.upright_picture(now)?;
+         Some((image, screen.width() * scale, screen.height() * scale))
+     }
+ 
+@@ -1356,9 +1340,6 @@ impl System {
+             self.gpu.fills,
+             self.gpu.busy,
+         );
+-        if self.gpu.interpolates() {
+-            line += &format!(" | in between {}", self.pacing.shown);
+-        }
+         if let Some(library) = &self.recompiled {
+             // the fallbacks ran inside recompiled code, which counted them
+             let interpreted = self.interpreted_instructions + library.fallbacks();
+@@ -1600,6 +1581,62 @@ mod tests {
          waiter_gets_it(&mut system, threads);
      }
  
@@ -415,7 +608,7 @@ index 5f4504b..659af8b 100644
      fn one_spinning_thread(system: &mut System) -> ThreadId {
          one_thread_running(system, &[0xEAFF_FFFE])
 diff --git a/crates/zakuro-core/src/loader.rs b/crates/zakuro-core/src/loader.rs
-index b06a27c..d2f63f9 100644
+index b06a27c..2b75ed9 100644
 --- a/crates/zakuro-core/src/loader.rs
 +++ b/crates/zakuro-core/src/loader.rs
 @@ -114,6 +114,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
@@ -485,7 +678,20 @@ index b06a27c..d2f63f9 100644
          }
      }
  
-@@ -229,7 +230,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -202,12 +203,6 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+             Err(error) => log::warn!("{error}, drawing in software"),
+         }
+     }
+-    if system.config.interpolate {
+-        match system.set_interpolation(true) {
+-            true => log::info!("frame interpolation on"),
+-            false => log::warn!("frame interpolation takes the 3D drawn on the GPU and shown with Vulkan, it is off"),
+-        }
+-    }
+     if let Some(data_dir) = system.config.data_dir.as_deref().filter(|_| system.config.texture_packs) {
+         let dir = crate::mods::textures(data_dir, title.program_id());
+         if !on_gpu {
+@@ -229,7 +224,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
  /// the game carries on from where it was, an error says why it can't
  pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<(), String> {
      if system.config.linked.is_some() || !system.config.find_recompiled {
@@ -494,7 +700,7 @@ index b06a27c..d2f63f9 100644
      }
      let title = system.title.as_ref().ok_or("no game is running")?;
      let text = exheader_text(title);
-@@ -249,7 +250,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
+@@ -249,7 +244,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
      log::info!("running recompiled code from {} from here on, {}", path.display(), library.describe());
      let stale = library.check(&mut system.memory);
      if stale > 0 {
@@ -503,7 +709,7 @@ index b06a27c..d2f63f9 100644
      }
      for module in &system.cro.modules {
          library.place(&module.name, module.base, &mut system.memory);
-@@ -273,7 +274,7 @@ fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
+@@ -273,7 +268,7 @@ fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
      let found = recomp_abi::installed(title.program_id());
      if found.is_none() {
          log::info!(
@@ -770,7 +976,7 @@ index d27e178..253572b 100644
              copy_out(system, address);
              buffer.reply(&mut system.memory, id, &[]);
 diff --git a/crates/zakuro-core/src/state/mod.rs b/crates/zakuro-core/src/state/mod.rs
-index 50cfbc3..5d758f6 100644
+index 50cfbc3..60d8b70 100644
 --- a/crates/zakuro-core/src/state/mod.rs
 +++ b/crates/zakuro-core/src/state/mod.rs
 @@ -200,6 +200,7 @@ impl System {
@@ -781,12 +987,21 @@ index 50cfbc3..5d758f6 100644
          if let Some(library) = &mut self.recompiled {
              for module in &self.cro.modules {
                  library.place(&module.name, module.base, &mut self.memory);
+@@ -226,7 +227,7 @@ impl System {
+         for cheat in self.cheats.iter_mut().filter(|cheat| cheat.builtin) {
+             cheat.overwrote = overwrote.remove(&cheat.name).unwrap_or_default();
+         }
+-        // what was about to be shown, and the pace of the in between pictures, start again
++        // what was about to be shown and swap tracking start again
+         self.showing = [None, None, None];
+         self.pacing = Pacing::default();
+         self.prefetch_aborts.clear();
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..105dadb
+index 0000000..c0ee324
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,551 @@
 +//! Runtime patches for Pokemon X and Y:
 +//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
 +//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
@@ -808,15 +1023,20 @@ index 0000000..105dadb
 +/// Pokemon Y title ID.
 +pub const PROGRAM_ID_Y: u64 = 0x0004_0000_0005_5E00;
 +
-+/// Mapped dummy RX page holding `HOOK_SET_ROT_VA` so `Memory::is_mapped` stays valid
-+/// on preemption or budget exhaustion; `Library::lookup` serves `native_smooth_set_rot`
++/// Mapped dummy RX page holding `HOOK_SET_ROT_VA` and `DT_STATE_VA` so `Memory::is_mapped`
++/// stays valid on preemption or budget exhaustion; `Library::lookup` serves `native_smooth_set_rot`
 +/// directly without invoking Zig JIT compilation.
 +pub const HOOK_CODE_VA: VAddr = 0x01F0_0000;
 +pub const HOOK_SET_ROT_VA: VAddr = 0x01F0_0020;
++/// Shared guest-readable frame timing block updated every host frame (`dt_sec: f32`, `dt_30: f32`,
++/// `dt_60: f32`, `target_fps: u32`).
++pub const DT_STATE_VA: VAddr = 0x01F0_0100;
++
++/// Supported clamped host frame delta-time bounds (`1/300 s` .. `1/15 s`).
++pub const DT_MIN_SEC: f32 = 1.0 / 300.0;
++pub const DT_MAX_SEC: f32 = 1.0 / 15.0;
 +
 +/// Maximum angular turn rate in rad/s (~716 deg/s: ~125ms per 90 deg, ~250ms per 180 deg).
-+/// At 30 FPS this steps ~0.417 rad/frame, staying below `zakuro-gpu`'s `JUMP = 0.5` threshold
-+/// so GPU frame interpolation smoothly interpolates character turns to 60 FPS as well.
 +const TURN_RATE_RAD_PER_SEC: f32 = 12.5;
 +const YAW_EPS: f32 = 0.05;
 +const SAME_FRAME_CYCLES: u64 = 2_000_000;
@@ -854,14 +1074,6 @@ index 0000000..105dadb
 +        .title
 +        .as_ref()
 +        .is_some_and(|title| is_pokemon_xy_id(title.program_id()))
-+}
-+
-+pub fn is_native_60_or_120(_system: &System) -> bool {
-+    false
-+}
-+
-+pub fn is_native_120(_system: &System) -> bool {
-+    false
 +}
 +
 +fn mapped_scan_len(memory: &Memory, base: VAddr, max_len: u32) -> u32 {
@@ -924,6 +1136,12 @@ index 0000000..105dadb
 +    for chunk in page.chunks_exact_mut(4) {
 +        chunk.copy_from_slice(&bx_lr);
 +    }
++    let dt = system.frame_dt_sec.clamp(DT_MIN_SEC, DT_MAX_SEC);
++    let dt_off = (DT_STATE_VA - HOOK_CODE_VA) as usize;
++    page[dt_off..dt_off + 4].copy_from_slice(&dt.to_bits().to_le_bytes());
++    page[dt_off + 4..dt_off + 8].copy_from_slice(&(dt * 30.0).to_bits().to_le_bytes());
++    page[dt_off + 8..dt_off + 12].copy_from_slice(&(dt * 60.0).to_bits().to_le_bytes());
++    page[dt_off + 12..dt_off + 16].copy_from_slice(&system.config.target_fps.to_le_bytes());
 +    system.memory.write_physical(blk.addr, &page);
 +    system.memory.map(
 +        HOOK_CODE_VA,
@@ -933,6 +1151,19 @@ index 0000000..105dadb
 +        MemoryState::Locked,
 +    );
 +    true
++}
++
++/// Writes the live clamped host frame delta-time and target FPS cap into `DT_STATE_VA`
++/// for Pokemon X/Y guest code and AOT overrides to read.
++pub fn sync_dt(system: &mut System) {
++    if !is_pokemon_xy(system) || !ensure_hook_page(system) {
++        return;
++    }
++    let dt = system.frame_dt_sec.clamp(DT_MIN_SEC, DT_MAX_SEC);
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA, dt.to_bits());
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 4, (dt * 30.0).to_bits());
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 8, (dt * 60.0).to_bits());
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 12, system.config.target_fps);
 +}
 +
 +fn scan_exe(memory: &mut Memory, base: VAddr, max_len: u32) -> Option<XyState> {
@@ -1066,7 +1297,7 @@ index 0000000..105dadb
 +            entry.cur_yaw = target_yaw;
 +            entry.last_cycles = now_cycles;
 +        } else {
-+            let dt = (elapsed as f32 / CPU_CLOCK_HZ as f32).clamp(0.004, 0.067);
++            let dt = (elapsed as f32 / CPU_CLOCK_HZ as f32).clamp(DT_MIN_SEC, DT_MAX_SEC);
 +            let max_step = TURN_RATE_RAD_PER_SEC * dt;
 +            let diff = wrap_pi(target_yaw - entry.cur_yaw);
 +            entry.cur_yaw = wrap_pi(entry.cur_yaw + diff.clamp(-max_step, max_step));
@@ -1156,6 +1387,7 @@ index 0000000..105dadb
 +    }
 +    let text = &title.exheader.text;
 +    system.xy_patch = scan_exe(&mut system.memory, text.address, text.num_pages * PAGE_SIZE);
++    let _ = ensure_hook_page(system);
 +}
 +
 +/// Installs the `DllField` `SetRot` PLT hook right before `recompiled.place` in `ldr_ro.rs`.
@@ -1218,6 +1450,7 @@ index 0000000..105dadb
 +    }
 +    sync_hook(system, &state);
 +    system.xy_patch = Some(state);
++    sync_dt(system);
 +}
 +
 +/// Live-updates `target_fps` and `smooth_turns` from UI settings while the game runs.
@@ -1227,6 +1460,7 @@ index 0000000..105dadb
 +    if !is_pokemon_xy(system) {
 +        return;
 +    }
++    sync_dt(system);
 +    let dll_field = system
 +        .cro
 +        .modules
@@ -1295,6 +1529,28 @@ index 0000000..105dadb
 +        assert!(ensure_hook_page(&mut system));
 +        assert!(system.memory.is_readable(HOOK_CODE_VA, PAGE_SIZE));
 +        assert!(ensure_hook_page(&mut system));
++        let dt_sec = f32::from_bits(read_u32(&mut system.memory, DT_STATE_VA));
++        let dt_30 = f32::from_bits(read_u32(&mut system.memory, DT_STATE_VA + 4));
++        let dt_60 = f32::from_bits(read_u32(&mut system.memory, DT_STATE_VA + 8));
++        assert!((dt_sec - (crate::CYCLES_PER_FRAME as f32 / CPU_CLOCK_HZ as f32)).abs() < 1e-6);
++        assert!((dt_30 - dt_sec * 30.0).abs() < 1e-5);
++        assert!((dt_60 - dt_sec * 60.0).abs() < 1e-5);
++    }
++
++    #[test]
++    fn frame_cycles_scale_with_clamped_dt() {
++        let (mut system, _) = system_with_thread();
++        system.set_frame_dt(1.0 / 120.0);
++        let cycles_120 = system.frame_cycles();
++        system.set_frame_dt(1.0 / 60.0);
++        let cycles_60 = system.frame_cycles();
++        assert!((cycles_60 as f64 / cycles_120 as f64 - 2.0).abs() < 0.01);
++
++        // Extreme values clamp inside DT_MIN_SEC..=DT_MAX_SEC
++        system.set_frame_dt(10.0);
++        assert!((system.frame_dt() - DT_MAX_SEC).abs() < 1e-6);
++        system.set_frame_dt(0.0001);
++        assert!((system.frame_dt() - DT_MIN_SEC).abs() < 1e-6);
 +    }
 +}
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
@@ -1385,74 +1641,752 @@ index b60cb43..3004d4a 100644
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro-gpu/src/interpolation.rs b/crates/zakuro-gpu/src/interpolation.rs
-index 5bdbee2..84293a5 100644
+deleted file mode 100644
+index 5bdbee2..0000000
 --- a/crates/zakuro-gpu/src/interpolation.rs
-+++ b/crates/zakuro-gpu/src/interpolation.rs
-@@ -277,11 +277,26 @@ fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>) ->
-         REG_GEOSTAGE_CONFIG,
-         REG_COLOR_BUFFER_ADDRESS,
-         REG_DEPTH_BUFFER_ADDRESS,
-+        REG_TEXTURE_CONFIG,
-         REG_TEXTURE0_ADDRESS,
-+        REG_TEXTURE0_FORMAT,
-+        REG_TEXTURE0_DIMENSIONS,
-+        REG_BLEND_FUNC,
-+        REG_ALPHA_TEST,
-+        REG_DEPTH_COLOR_MASK,
-     ];
-     for register in arrays.chain(others) {
-         hash = mix(hash, registers[register] as u64);
-     }
-+    // Additional PICA texture units use the same offsets as bind_texture.
-+    // Distinct layers of a composited scene can share the first texture.
-+    for (unit, base) in [(1, 0x091usize), (2, 0x099usize)] {
-+        if registers[REG_TEXTURE_CONFIG] & (1 << unit) != 0 {
-+            for offset in [1, 4, 5] {
-+                hash = mix(hash, registers[base + offset] as u64);
-+            }
-+        }
-+    }
-     hash
- }
- 
-@@ -304,6 +319,16 @@ mod tests {
- 
-     /// a draw that moved between two frames gets drawn in between halfway,
-     /// one that stayed or is new isn't drawn again, and draws of the same model match in the order they come
-+    #[test]
-+    fn victor_layers_with_different_secondary_textures_do_not_match() {
-+        let mut regs = registers(3);
-+        let shader = unit(1.);
-+        regs[REG_TEXTURE_CONFIG] = 3;
-+        let first = key(&regs, &shader, None);
-+        regs[0x095] = 42;
-+        assert_ne!(first, key(&regs, &shader, None));
-+    }
-+
-     #[test]
-     fn draws_match_the_frame_before_in_order() {
-         let mut interpolation = Interpolation::default();
++++ /dev/null
+@@ -1,567 +0,0 @@
+-//! frame interpolation, a picture in between each two of a title's own, for titles that draw one every other refresh
+-//! the draws of a frame get matched w/ the frame b4's by what they draw and how near their places are,
+-//! and each one that moved gets drawn a second time w/ the float uniforms of its shaders halfway between its own
+-//! and its match's
+-//! that draw goes into twins of the buffers it draws into (see the hardware renderer),
+-//! and the twin of a screen's buffer is the picture in between
+-//! a draw's matrices are mostly what changes,
+-//! and halfway between two of them is close to the transform halfway between,
+-//! for the lil a 30th of a second moves things
+-
+-use std::collections::HashMap;
+-
+-use crate::registers::*;
+-use crate::shader::{ShaderUnit, Vec4, FLOAT_UNIFORMS};
+-
+-/// the vertex shader's float uniforms at a draw
+-pub(crate) type Uniforms = [Vec4; FLOAT_UNIFORMS];
+-
+-/// how much a component's move from one frame to the next may differ from its move the frame b4,
+-/// past that the draw counts as a different one, a jump instead of a move, drawn as is
+-/// a model in the distance or the camera going on like it went moves like it did however fast,
+-/// a camera cutting elsewhere, another model taken for this one or a flag kept in a float don't
+-/// a rotation component turning faster by less than about 30 degrees moves less than half again,
+-/// a translation less than a quarter of its distance again
+-const JUMP: f32 = 0.5;
+-const JUMP_PART: f32 = 0.25;
+-
+-/// does a component a texture's coords may read step from one round value to another (64ths),
+-/// like a sprite's offset into its sheet does, instead of moving like a matrix does
+-fn steps(before: f32, now: f32) -> bool {
+-    let round = |value: f32| (value * 64.0).fract() == 0.0;
+-    round(before) && round(now)
+-}
+-
+-/// how many draws of the frame b4 drawn the same way a draw's match gets looked for among, around its own place among them
+-const NEAREST: usize = 32;
+-
+-/// for how many frames after jumping a draw that jumps again counts as one that keeps jumping instead of a camera cutting elsewhere
+-/// a sprite's animation stepping every other frame jumps every other frame
+-const RESTLESS: u8 = 4;
+-
+-/// the draws of a frame drawn the same way (see key) in the order they came,
+-/// how far each one's uniforms moved since the frame b4 (zero for one it didn't have),
+-/// how many frames on a jump still counts as one more of its jumps (see RESTLESS),
+-/// and which of them a draw of the next frame took for its own
+-#[derive(Default)]
+-struct Drawn {
+-    uniforms: Vec<Uniforms>,
+-    moves: Vec<Uniforms>,
+-    restless: Vec<u8>,
+-    taken: Vec<bool>,
+-}
+-
+-/// the draw of the frame b4, among those drawn the same way and not taken yet,
+-/// whose vertex placing uniforms are nearest a draw's, around its place among them,
+-/// the one at its place when that's as near
+-/// a title can draw a model twice in its own order each frame,
+-/// Majora's Mask 3D draws the two 3D eyes the other way round every other frame,
+-/// and in the order they came they'd swap places
+-fn nearest(drawn: &Drawn, place: usize, now: &Uniforms, placing: u128) -> Option<usize> {
+-    let distance = |before: &Uniforms| {
+-        let mut total = 0.0f32;
+-        let mut uniforms = placing;
+-        while uniforms != 0 {
+-            let uniform = uniforms.trailing_zeros() as usize;
+-            uniforms &= uniforms - 1;
+-            total += before[uniform].iter().zip(&now[uniform]).map(|(before, now)| (before - now).abs()).sum::<f32>();
+-        }
+-        // NaN as far as anything gets
+-        if total.is_nan() { f32::INFINITY } else { total }
+-    };
+-    let count = drawn.uniforms.len();
+-    let around = match count <= NEAREST {
+-        true => 0..count,
+-        false => place.saturating_sub(NEAREST / 2)..(place + NEAREST / 2).min(count),
+-    };
+-    let own = (place < count && !drawn.taken[place]).then(|| (place, distance(&drawn.uniforms[place])));
+-    if own.is_some_and(|(_, distance)| distance == 0.0) {
+-        return own.map(|(place, _)| place);
+-    }
+-    let others = around.filter(|&i| i != place && !drawn.taken[i]).map(|i| (i, distance(&drawn.uniforms[i])));
+-    own.into_iter().chain(others).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+-}
+-
+-/// what frame interpolation keeps of the draws of a frame and the one b4
+-#[derive(Default)]
+-pub(crate) struct Interpolation {
+-    /// the uniforms of the frame b4's draws, by what they drew
+-    before: HashMap<u64, Drawn>,
+-    /// this frame's so far
+-    now: HashMap<u64, Drawn>,
+-    /// uniforms in between given back, for the next ones instead of allocating
+-    spare: Option<Box<Uniforms>>,
+-    /// the uniforms each program places its vertices w/, by its fingerprint, its entry point,
+-    /// the outputs that place them and those of the textures' coords (see ShaderUnit::uniforms_feeding),
+-    /// the ones it may read for the coords too second
+-    /// only those move in between, a texture's offset into a sprite sheet or a flag stay as the frame has them
+-    placing: HashMap<(u64, u32, u16, u16), (u128, u128)>,
+-    /// this frame's counts, see Matches
+-    draws: u32,
+-    matched: u32,
+-    moved: u32,
+-    jumped: u32,
+-    jumping: u32,
+-}
+-
+-/// how the draws of a frame went (see Interpolation::frame_done)
+-/// of those the frame b4 had too, the ones that moved, the ones that jumped,
+-/// and the ones that jumped a few frames b4 too (see RESTLESS),
+-/// like a batch of sprites sorted fresh every frame or a flipping flag does
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+-pub struct Matches {
+-    pub draws: u32,
+-    pub matched: u32,
+-    pub moved: u32,
+-    pub jumped: u32,
+-    pub jumping: u32,
+-}
+-
+-impl Matches {
+-    /// does the picture in between look right
+-    /// most of the draws were there the frame b4, and few of those that hadn't jumped lately jumped now,
+-    /// like everything does when the camera cuts somewhere else
+-    pub fn smooth(&self) -> bool {
+-        self.moved > 0 && self.matched * 2 >= self.draws && self.jumped * 4 <= self.matched
+-    }
+-}
+-
+-impl Interpolation {
+-    /// the uniforms halfway between the draw's and those of the frame b4's draw that matches it, to draw it again in between
+-    /// none when they're the same, it has no match, it jumped, or nothing is drawn in between
+-    /// the draw's own are kept for the next frame's to match, a draw thru a geometry shader is left as is
+-    /// give the uniforms back once drawn w/
+-    pub(crate) fn draw(&mut self, registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>, between: bool) -> Option<Box<Uniforms>> {
+-        self.draws += 1;
+-        let key = key(registers, vertex, geometry);
+-        let drawn = self.now.entry(key).or_default();
+-        drawn.uniforms.push(*vertex.float_uniforms);
+-        drawn.moves.push([[0.0; 4]; FLOAT_UNIFORMS]);
+-        drawn.restless.push(0);
+-        let place = drawn.uniforms.len() - 1;
+-        if !between {
+-            return None;
+-        }
+-        if geometry.is_some() {
+-            self.matched += self.before.get(&key).is_some_and(|before| place < before.uniforms.len()) as u32;
+-            return None;
+-        }
+-        let (outputs, coordinates) = crate::raster::placing_outputs(registers);
+-        let (placing, shared) = *self
+-            .placing
+-            .entry((vertex.fingerprint(), vertex.entry_point, outputs, coordinates))
+-            .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
+-        let drawn = self.before.get_mut(&key)?;
+-        let now = self.now.get_mut(&key)?;
+-        let found = nearest(drawn, place, &now.uniforms[place], placing | shared)?;
+-        drawn.taken[found] = true;
+-        let (before, moved_before, restless) = (&drawn.uniforms[found], &drawn.moves[found], drawn.restless[found]);
+-        let (now, moved_now, still_restless) = (&now.uniforms[place], &mut now.moves[place], &mut now.restless[place]);
+-        *still_restless = restless.saturating_sub(1);
+-        for ((moved, now), before) in moved_now.iter_mut().zip(now).zip(before) {
+-            *moved = std::array::from_fn(|i| now[i] - before[i]);
+-        }
+-        self.matched += 1;
+-        let placed = |uniform: usize| (placing | shared) & (1 << uniform) != 0;
+-        let shared = |uniform: usize| shared & (1 << uniform) != 0;
+-        // what moves, the components that changed of the vertex placing uniforms, except steps of those the coords may read
+-        let moves = |uniform: usize, before: f32, now: f32| placed(uniform) && before != now && !(shared(uniform) && steps(before, now));
+-        let changes = |uniform: usize, before: &Vec4, now: &Vec4| (0..4).any(|i| moves(uniform, before[i], now[i]));
+-        if !before.iter().zip(now.iter()).enumerate().any(|(uniform, (before, now))| changes(uniform, before, now)) {
+-            return None;
+-        }
+-        let mut between = self.spare.take().unwrap_or_else(|| Box::new([[0.0; 4]; FLOAT_UNIFORMS]));
+-        let mut jumped = false;
+-        // a component jumps when its move differs from its move the frame b4 by more than JUMP says,
+-        // NaN and infinity compare false and jump
+-        let jumps = |before: f32, now: f32, moved_before: f32| {
+-            let change = (now - before - moved_before).abs();
+-            !(change <= JUMP || change <= JUMP_PART * before.abs().max(now.abs()))
+-        };
+-        let mut lerped = false;
+-        // a shared one that moved w/o jumping, so the block the coords may read moves along (bones, a camera)
+-        let block_moves = before.iter().zip(now.iter()).zip(moved_before.iter()).enumerate().any(|(uniform, ((before, now), moved_before))| {
+-            let moving: [bool; 4] = std::array::from_fn(|i| moves(uniform, before[i], now[i]));
+-            shared(uniform) && moving.contains(&true) && !(0..4).any(|i| moving[i] && jumps(before[i], now[i], moved_before[i]))
+-        });
+-        let mut torn = false;
+-        let uniforms = between.iter_mut().zip(before.iter()).zip(now.iter()).zip(moved_before.iter());
+-        for (uniform, (((out, before), now), moved_before)) in uniforms.enumerate() {
+-            let moving: [bool; 4] = std::array::from_fn(|i| moves(uniform, before[i], now[i]));
+-            let jumping: [bool; 4] = std::array::from_fn(|i| moving[i] && jumps(before[i], now[i], moved_before[i]));
+-            if jumping.contains(&true) {
+-                // one that only places the vertices says the draw is another than the one b4
+-                if !shared(uniform) {
+-                    jumped = true;
+-                    break;
+-                }
+-                // one the coords may read too moves w/ the rest when its block moves, it's a row of a matrix turning fast
+-                // (a bone) or slowing down (the camera), and kept as is it'd tear that matrix (Ultra Moon's limbs and outlines)
+-                // the draw counts as a jump tho, so a cut that moves only the block isn't shown in between
+-                // when nothing else there moves it's a flag or a wrap, as the frame has it
+-                if !block_moves {
+-                    *out = *now;
+-                    continue;
+-                }
+-                torn = true;
+-            }
+-            *out = std::array::from_fn(|i| if moving[i] { before[i] + (now[i] - before[i]) * 0.5 } else { now[i] });
+-            lerped |= moving.contains(&true);
+-        }
+-        if torn && !jumped {
+-            match restless {
+-                0 => self.jumped += 1,
+-                _ => self.jumping += 1,
+-            }
+-            *still_restless = RESTLESS;
+-        }
+-        if !jumped && !lerped {
+-            // what moved jumped, and is as the frame has it
+-            self.spare = Some(between);
+-            return None;
+-        }
+-        if jumped {
+-            match restless {
+-                0 => self.jumped += 1,
+-                _ => self.jumping += 1,
+-            }
+-            *still_restless = RESTLESS;
+-            self.spare = Some(between);
+-            return None;
+-        }
+-        self.moved += 1;
+-        Some(between)
+-    }
+-
+-    /// takes back the uniforms draw gave
+-    pub(crate) fn give_back(&mut self, uniforms: Box<Uniforms>) {
+-        self.spare = Some(uniforms);
+-    }
+-
+-    /// the frame's done, its draws are the ones the next frame's match, plus how they matched the frame b4's
+-    pub(crate) fn frame_done(&mut self) -> Matches {
+-        let matches = Matches { draws: self.draws, matched: self.matched, moved: self.moved, jumped: self.jumped, jumping: self.jumping };
+-        let mut older = std::mem::replace(&mut self.before, std::mem::take(&mut self.now));
+-        for drawn in self.before.values_mut() {
+-            drawn.taken.clear();
+-            drawn.taken.resize(drawn.uniforms.len(), false);
+-        }
+-        // emptied, w/ the lists of the draws that frame had, the next one mostly draws them too
+-        older.retain(|_, drawn| {
+-            let kept = !drawn.uniforms.is_empty();
+-            drawn.uniforms.clear();
+-            drawn.moves.clear();
+-            drawn.restless.clear();
+-            kept
+-        });
+-        self.now = older;
+-        (self.draws, self.matched, self.moved, self.jumped, self.jumping) = (0, 0, 0, 0, 0);
+-        matches
+-    }
+-}
+-
+-/// what a draw draws, the same from frame to frame for a model drawn the same way, its programs,
+-/// its vertex arrays, the buffers it draws into and its first texture
+-fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>) -> u64 {
+-    let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+-    // from an odd start, so words of zero still count
+-    let mut hash = mix(mix(0x9E37_79B9_7F4A_7C15, vertex.fingerprint()), vertex.entry_point as u64);
+-    if let Some(geometry) = geometry {
+-        hash = mix(mix(mix(hash, 1), geometry.fingerprint()), geometry.entry_point as u64);
+-    }
+-    let arrays = REG_ATTRIBUTE_BASE..=REG_INDEX_ARRAY;
+-    let others = [
+-        REG_VERTEX_COUNT,
+-        REG_VERTEX_OFFSET,
+-        REG_PRIMITIVE_CONFIG,
+-        REG_GEOSTAGE_CONFIG,
+-        REG_COLOR_BUFFER_ADDRESS,
+-        REG_DEPTH_BUFFER_ADDRESS,
+-        REG_TEXTURE0_ADDRESS,
+-    ];
+-    for register in arrays.chain(others) {
+-        hash = mix(hash, registers[register] as u64);
+-    }
+-    hash
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    fn registers(vertices: u32) -> Vec<u32> {
+-        let mut registers = vec![0; 0x300];
+-        registers[REG_VERTEX_COUNT] = vertices;
+-        registers
+-    }
+-
+-    fn unit(x: f32) -> ShaderUnit {
+-        let mut unit = ShaderUnit::new();
+-        unit.float_uniforms[0] = [1.0, 0.0, 0.0, x];
+-        unit.float_uniforms[1] = [0.0, 1.0, 0.0, 2.0];
+-        unit
+-    }
+-
+-    /// a draw that moved between two frames gets drawn in between halfway,
+-    /// one that stayed or is new isn't drawn again, and draws of the same model match in the order they come
+-    #[test]
+-    fn draws_match_the_frame_before_in_order() {
+-        let mut interpolation = Interpolation::default();
+-        assert!(interpolation.draw(&registers(3), &unit(0.0), None, true).is_none(), "nothing before");
+-        assert!(interpolation.draw(&registers(3), &unit(4.0), None, true).is_none());
+-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none());
+-        let first = interpolation.frame_done();
+-        assert_eq!(first, Matches { draws: 3, matched: 0, moved: 0, jumped: 0, jumping: 0 });
+-        assert!(!first.smooth());
+-
+-        let between = interpolation.draw(&registers(3), &unit(0.5), None, true).expect("moved");
+-        assert_eq!(between[0], [1.0, 0.0, 0.0, 0.25]);
+-        assert_eq!(between[1], [0.0, 1.0, 0.0, 2.0]);
+-        interpolation.give_back(between);
+-        let between = interpolation.draw(&registers(3), &unit(4.2), None, true).expect("the second matches the second");
+-        assert!((between[0][3] - 4.1).abs() < 1e-6);
+-        interpolation.give_back(between);
+-        assert!(interpolation.draw(&registers(6), &unit(1.0), None, true).is_none(), "stayed");
+-        assert!(interpolation.draw(&registers(9), &unit(1.0), None, true).is_none(), "new");
+-        let second = interpolation.frame_done();
+-        assert_eq!(second, Matches { draws: 4, matched: 3, moved: 2, jumped: 0, jumping: 0 });
+-        assert!(second.smooth());
+-    }
+-
+-    /// a uniform the coords may read too that jumps is as the frame has it,
+-    /// while what only places the vertices moves, and the draw doesn't count as a jump
+-    #[test]
+-    fn a_shared_uniform_that_jumps_stays_as_the_frame_has_it() {
+-        // o0.x = c0 . v0, o0.y = c[a0.x + 20] . v0, o2 = c[a0.x + 20]
+-        let mut program = ShaderUnit::new();
+-        program.program[0] = (0x02 << 26) | (0x20 << 12);
+-        program.program[1] = (0x02 << 26) | (1 << 19) | ((0x20 + 20) << 12) | 1;
+-        program.program[2] = (0x13 << 26) | (0x02 << 21) | (1 << 19) | ((0x20 + 20) << 12);
+-        program.program[3] = 0x22 << 26;
+-        program.descriptors[0] = 0x8 | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+-        program.descriptors[1] = 0x4 | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+-        program.prepare();
+-        let mut registers = registers(3);
+-        registers[REG_SHADER_OUTPUT_TOTAL] = 3;
+-        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+-        registers[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+-        let at = |x: f32, shared: f32| {
+-            let mut unit = program.clone();
+-            unit.float_uniforms[0] = [1.0, 0.0, 0.0, x];
+-            unit.float_uniforms[20] = [shared, 0.0, 0.0, 0.0];
+-            unit
+-        };
+-        let mut interpolation = Interpolation::default();
+-        for (x, shared) in [(0.0, 0.3), (0.1, 5.0)] {
+-            if let Some(between) = interpolation.draw(&registers, &at(x, shared), None, true) {
+-                interpolation.give_back(between);
+-            }
+-            interpolation.frame_done();
+-        }
+-        let between = interpolation.draw(&registers, &at(0.2, -5.0), None, true).expect("its place moved");
+-        assert!((between[0][3] - 0.15).abs() < 1e-6);
+-        assert_eq!(between[20][0], -5.0, "the shared one as the frame has it");
+-        interpolation.give_back(between);
+-        assert_eq!(interpolation.frame_done().jumped, 0);
+-        assert!(interpolation.draw(&registers, &at(0.2, 6.0), None, true).is_none(), "only the shared one changed, and jumped");
+-    }
+-
+-    /// a model going on like it went moves in between however fast, thru zero too, once it's moved a frame, its first move that fast jumps
+-    #[test]
+-    fn going_on_as_before_moves_however_fast() {
+-        let mut interpolation = Interpolation::default();
+-        let mut moved = Vec::new();
+-        for x in [-16.3, -5.7, 5.1, 16.2, 27.5] {
+-            let between = interpolation.draw(&registers(3), &unit(x), None, true);
+-            moved.push(between.is_some());
+-            if let Some(between) = between {
+-                interpolation.give_back(between);
+-            }
+-            interpolation.frame_done();
+-        }
+-        assert_eq!(moved, [false, false, true, true, true], "nothing before, then the first move jumps");
+-    }
+-
+-    /// a shared row that jumps while the rest of its block moves (a bone turning fast, Ultra Moon's limbs) moves w/ it,
+-    /// halfway like the other rows of its matrix instead of as the frame has it, and the draw counts as a jump
+-    #[test]
+-    fn a_shared_row_that_jumps_moves_with_its_block() {
+-        // o0 = c[a0.x + 20] . v0, o2 = c[a0.x + 20], so c20 and up are shared
+-        let mut program = ShaderUnit::new();
+-        program.program[0] = (0x02 << 26) | (1 << 19) | ((0x20 + 20) << 12);
+-        program.program[1] = (0x13 << 26) | (0x02 << 21) | (1 << 19) | ((0x20 + 20) << 12);
+-        program.program[2] = 0x22 << 26;
+-        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+-        program.prepare();
+-        let mut registers = registers(3);
+-        registers[REG_SHADER_OUTPUT_TOTAL] = 3;
+-        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+-        registers[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+-        // a bone, rows c20 and c21 turn steadily, c22 turns slow then fast (none of them round, see steps)
+-        let at = |t: f32, turn: f32| {
+-            let mut unit = program.clone();
+-            unit.float_uniforms[20] = [0.9, 0.1 * t, -0.3, 10.1 + 1.3 * t];
+-            unit.float_uniforms[21] = [0.1 * t, 0.95, 0.2, 5.0];
+-            unit.float_uniforms[22] = [0.3, -0.2, turn, 7.0];
+-            unit
+-        };
+-        let mut interpolation = Interpolation::default();
+-        for (t, turn) in [(0.0, 0.8), (1.0, 0.75)] {
+-            if let Some(between) = interpolation.draw(&registers, &at(t, turn), None, true) {
+-                interpolation.give_back(between);
+-            }
+-            interpolation.frame_done();
+-        }
+-        let between = interpolation.draw(&registers, &at(2.0, -0.6), None, true).expect("the bone moved");
+-        assert!((between[20][3] - 12.05).abs() < 1e-5, "the steady rows halfway");
+-        assert!((between[22][2] - 0.075).abs() < 1e-6, "the row that jumped halfway too, not as the frame has it");
+-        interpolation.give_back(between);
+-        assert_eq!(interpolation.frame_done().jumped, 1, "and it counts as a jump");
+-    }
+-
+-    /// a draw that jumps frame after frame (a batch of sprites sorted fresh each frame) gets drawn as is and
+-    /// counts apart, the frame's still smooth for the rest of its draws
+-    /// one that jumps after moving counts as a jump
+-    #[test]
+-    fn draws_that_keep_jumping_count_apart() {
+-        let mut interpolation = Interpolation::default();
+-        let mut frame = |batch: f32, model: f32| {
+-            let batch = interpolation.draw(&registers(3), &unit(batch), None, true);
+-            let model = interpolation.draw(&registers(4), &unit(model), None, true);
+-            for between in [batch, model].into_iter().flatten() {
+-                interpolation.give_back(between);
+-            }
+-            interpolation.frame_done()
+-        };
+-        frame(0.0, 0.0);
+-        frame(5.0, 0.1);
+-        assert_eq!(frame(-5.0, 0.2), Matches { draws: 2, matched: 2, moved: 1, jumped: 0, jumping: 1 });
+-        let matches = frame(5.0, 0.3);
+-        assert!(matches.smooth() && matches.jumping == 1);
+-        assert_eq!(frame(-5.0, 9.0).jumped, 1, "the model jumped after moving");
+-        // an animation stepping every other frame
+-        let mut interpolation = Interpolation::default();
+-        let jumps: Vec<(u32, u32)> = [0.0, 0.0, 5.0, 5.0, 10.0, 10.0, 15.0]
+-            .into_iter()
+-            .map(|x| {
+-                if let Some(between) = interpolation.draw(&registers(3), &unit(x), None, true) {
+-                    interpolation.give_back(between);
+-                }
+-                let matches = interpolation.frame_done();
+-                (matches.jumped, matches.jumping)
+-            })
+-            .collect();
+-        assert_eq!(jumps, [(0, 0), (0, 0), (1, 0), (0, 0), (0, 1), (0, 0), (0, 1)]);
+-    }
+-
+-    /// a model drawn twice (the two 3D eyes) in the other order the next frame matches the draw nearest it, not the one in its place
+-    #[test]
+-    fn draws_drawn_the_other_way_round_match_the_nearest() {
+-        let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers(3), &unit(-3.7), None, true);
+-        interpolation.draw(&registers(3), &unit(3.7), None, true);
+-        interpolation.frame_done();
+-        let right = interpolation.draw(&registers(3), &unit(3.8), None, true).expect("the right eye");
+-        assert!((right[0][3] - 3.75).abs() < 1e-6);
+-        interpolation.give_back(right);
+-        let left = interpolation.draw(&registers(3), &unit(-3.6), None, true).expect("the left eye");
+-        assert!((left[0][3] + 3.65).abs() < 1e-6);
+-        interpolation.give_back(left);
+-        assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 2, moved: 2, jumped: 0, jumping: 0 });
+-    }
+-
+-    /// a draw whose uniforms jump, like a matrix does when the camera cuts or a flag kept in a float flips,
+-    /// gets drawn as is, and a frame where most of them jump isn't smooth
+-    #[test]
+-    fn jumps_are_not_drawn_in_between() {
+-        let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers(3), &unit(100.0), None, true);
+-        interpolation.draw(&registers(4), &unit(0.0), None, true);
+-        interpolation.frame_done();
+-        let between = interpolation.draw(&registers(3), &unit(120.0), None, true).expect("a fifth of its distance");
+-        interpolation.give_back(between);
+-        assert!(interpolation.draw(&registers(4), &unit(1.0), None, true).is_none(), "a flag flipped");
+-        let matches = interpolation.frame_done();
+-        assert_eq!(matches, Matches { draws: 2, matched: 2, moved: 1, jumped: 1, jumping: 0 });
+-        assert!(!matches.smooth());
+-        interpolation.draw(&registers(3), &unit(200.0), None, true);
+-        assert_eq!(interpolation.frame_done().jumped, 1, "five sixths of its distance");
+-    }
+-
+-    /// a draw thru a geometry shader gets drawn as is and never matches one w/o it
+-    #[test]
+-    fn geometry_shaders_are_drawn_as_they_are() {
+-        let mut interpolation = Interpolation::default();
+-        let geometry = unit(0.0);
+-        interpolation.draw(&registers(3), &unit(0.0), Some(&geometry), true);
+-        interpolation.frame_done();
+-        assert!(interpolation.draw(&registers(3), &unit(0.2), None, true).is_none(), "no geometry stage");
+-        assert!(interpolation.draw(&registers(3), &unit(0.2), Some(&geometry), true).is_none());
+-        assert_eq!(interpolation.frame_done(), Matches { draws: 2, matched: 1, moved: 0, jumped: 0, jumping: 0 });
+-    }
+-
+-    /// only the uniforms that place the vertices move in between,
+-    /// a texture's offset into a sprite sheet stays as the frame has it, and its jumping doesn't count
+-    #[test]
+-    fn only_what_places_the_vertices_moves() {
+-        // o0 = c0 . v0, o2 = c1, w/ o0 the position and o2 a texture's coords
+-        let mut program = ShaderUnit::new();
+-        program.program[0] = (0x02 << 26) | (0x20 << 12);
+-        program.program[1] = (0x13 << 26) | (0x02 << 21) | (0x21 << 12);
+-        program.program[2] = 0x22 << 26;
+-        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+-        program.prepare();
+-        let mut registers = registers(3);
+-        registers[REG_SHADER_OUTPUT_TOTAL] = 3;
+-        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+-        registers[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+-        let at = |x: f32, sprite: f32| {
+-            let mut unit = program.clone();
+-            unit.float_uniforms[0] = [1.0, 0.0, 0.0, x];
+-            unit.float_uniforms[1] = [sprite, 0.0, 0.0, 0.0];
+-            unit
+-        };
+-        let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers, &at(0.0, 0.25), None, true);
+-        interpolation.frame_done();
+-        let between = interpolation.draw(&registers, &at(0.4, 0.5), None, true).expect("moved");
+-        assert_eq!(between[0], [1.0, 0.0, 0.0, 0.2]);
+-        assert_eq!(between[1], [0.5, 0.0, 0.0, 0.0], "the next sprite, not half of each");
+-        interpolation.give_back(between);
+-        interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.4, 0.75), None, true).is_none(), "only the sprite changed");
+-        interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.6, 9.0), None, true).is_some(), "the sprite's jump does not count");
+-    }
+-
+-    /// uniforms the coords may read thru an addr register too (a block holding both a sprite's place and its
+-    /// offset into its sheet) move except for steps between round values, the offsets'
+-    #[test]
+-    fn shared_uniforms_move_but_for_round_steps() {
+-        // o0 = c[a0.x + 20] . v0, o2 = c[a0.x + 20]
+-        let mut program = ShaderUnit::new();
+-        program.program[0] = (0x02 << 26) | (1 << 19) | ((0x20 + 20) << 12);
+-        program.program[1] = (0x13 << 26) | (0x02 << 21) | (1 << 19) | ((0x20 + 20) << 12);
+-        program.program[2] = 0x22 << 26;
+-        program.descriptors[0] = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+-        program.prepare();
+-        let mut registers = registers(3);
+-        registers[REG_SHADER_OUTPUT_TOTAL] = 3;
+-        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+-        registers[REG_SHADER_OUTPUT_MAP + 2] = 0x1F1F_0D0C;
+-        let at = |x: f32| {
+-            let mut unit = program.clone();
+-            unit.float_uniforms[20] = [1.0, 0.0, 0.0, x];
+-            unit
+-        };
+-        let mut interpolation = Interpolation::default();
+-        interpolation.draw(&registers, &at(0.25), None, true);
+-        interpolation.frame_done();
+-        assert!(interpolation.draw(&registers, &at(0.5), None, true).is_none(), "a step between round values");
+-        interpolation.frame_done();
+-        interpolation.draw(&registers, &at(0.3), None, true);
+-        interpolation.frame_done();
+-        let between = interpolation.draw(&registers, &at(0.4), None, true).expect("a move");
+-        assert!((between[20][3] - 0.35).abs() < 1e-6);
+-    }
+-}
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..74787e3 100644
+index 2b4a1e9..e3f4e4f 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
-@@ -736,6 +736,11 @@ impl Gpu {
-         on
+@@ -10,7 +10,6 @@ mod pattern;
+ pub mod proctex;
+ pub mod fog;
+ pub mod format;
+-mod interpolation;
+ pub mod lighting;
+ pub mod pack;
+ pub mod raster;
+@@ -22,7 +21,6 @@ pub mod tev;
+ pub mod texture;
+ 
+ use format::ColorFormat;
+-pub use interpolation::Matches;
+ use registers::*;
+ pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
+ pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
+@@ -185,8 +183,6 @@ pub struct Gpu {
+     pub busy: std::time::Duration,
+     /// decoded textures and the lighting tables, kept across draws
+     resources: raster::Resources,
+-    /// frame interpolation's record of the draws, none while it's off
+-    interpolation: Option<interpolation::Interpolation>,
+     /// the copy of the registers and shader units that walks each command list ahead of the real walk, see scout
+     scout: Option<Box<Gpu>>,
+     /// is this that copy
+@@ -227,7 +223,6 @@ impl Gpu {
+             vertices_drawn: 0,
+             busy: std::time::Duration::ZERO,
+             resources: raster::Resources::default(),
+-            interpolation: None,
+             scout: None,
+             scouting: false,
+             ahead: std::collections::VecDeque::new(),
+@@ -725,60 +720,20 @@ impl Gpu {
+         None
      }
  
+-    /// draws a picture in between each two of the title's own from now on (see interpolation) or stops, and says if it does
+-    /// the in between pictures get shown straight from the host's GPU by a presenter sharing its device
+-    pub fn set_interpolation(&mut self, on: bool) -> bool {
+-        let on = on && self.shows_directly();
+-        if !on {
+-            self.set_twins(false);
+-        }
+-        self.interpolation = on.then(Default::default);
+-        on
+-    }
+-
+-    /// whether frame interpolation is on
+-    pub fn interpolates(&self) -> bool {
+-        self.interpolation.is_some()
+-    }
+-
+-    /// draws the in between pictures from the next draw on, while the title keeps drawing a picture every other refresh, or stops
+-    pub fn set_twins(&mut self, twins: bool) {
+-        #[cfg(feature = "vulkan")]
+-        if let Some(hardware) = self.resources.hardware.as_mut() {
+-            hardware.set_twins(twins && self.interpolation.is_some());
+-        }
+-        #[cfg(not(feature = "vulkan"))]
+-        let _ = twins;
 +    /// Resolve XY field cutscene material layers.
 +    pub fn resolve_layers(&mut self, enabled: bool) {
 +        self.resources.resolve_layers = enabled;
-+    }
-+
-     /// whether frame interpolation is on
-     pub fn interpolates(&self) -> bool {
-         self.interpolation.is_some()
+     }
+ 
+-    /// the title's frame is done, its draws are the ones the next frame's match, plus how they matched the frame b4's
+-    pub fn frame_done(&mut self) -> Option<Matches> {
+-        self.interpolation.as_mut().map(interpolation::Interpolation::frame_done)
+-    }
+-
+-    /// where the picture between a screen's picture and the one b4 is, like screen_image has the screen's, none when there's none
+-    pub fn between_image(&mut self, screen: ScreenRef) -> Option<GpuScreen> {
+-        #[cfg(feature = "vulkan")]
+-        if let Some(hardware) = self.resources.hardware.as_mut() {
+-            match hardware.between_image(screen) {
+-                Ok(image) => return image,
+-                Err(error) => log::error!("the GPU could not show a picture in between, {error}"),
+-            }
+-        }
+-        #[cfg(not(feature = "vulkan"))]
+-        let _ = screen;
+-        None
+-    }
+-
+-    /// a screen's picture or the in between one, upright RGBA like the screen shows it, plus the scale it's at,
++    /// a screen's picture upright RGBA like the screen shows it, plus the scale it's at,
+     /// read back from the GPU showing the screens for saving it, it waits for the GPU
+-    pub fn upright_picture(&mut self, screen: ScreenRef, between: bool) -> Option<Picture> {
++    pub fn upright_picture(&mut self, screen: ScreenRef) -> Option<Picture> {
+         #[cfg(feature = "vulkan")]
+         if let Some(hardware) = self.resources.hardware.as_mut() {
+-            return hardware.upright_picture(screen, between);
++            return hardware.upright_picture(screen);
+         }
+         #[cfg(not(feature = "vulkan"))]
+-        let _ = (screen, between);
++        let _ = screen;
+         None
+     }
+ 
+@@ -1108,14 +1063,6 @@ impl Gpu {
+         });
+         self.prepare_shaders();
+         let handed = self.ahead.pop_front().flatten();
+-        // frame interpolation draws it again in between, where it moved
+-        let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
+-        let twins = self.resources.twins();
+-        let between = match self.interpolation.as_mut() {
+-            Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
+-            None => None,
+-        };
+-        self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });
+         let vertices = raster::draw(
+             &self.internal,
+             &self.vertex_shader,
+@@ -1126,33 +1073,9 @@ impl Gpu {
+             indexed,
+             handed,
+         );
+-        if let Some(mut between) = between {
+-            self.swap_uniforms(&mut between);
+-            self.resources.set_pass(raster::Pass::Twin);
+-            raster::draw(
+-                &self.internal,
+-                &self.vertex_shader,
+-                &self.geometry_shader,
+-                &self.fixed_attributes,
+-                memory,
+-                &mut self.resources,
+-                indexed,
+-                None,
+-            );
+-            self.swap_uniforms(&mut between);
+-            if let Some(interpolation) = &mut self.interpolation {
+-                interpolation.give_back(between);
+-            }
+-        }
+-        self.resources.set_pass(raster::Pass::Real);
+         self.vertices_drawn += vertices as u64;
+     }
+ 
+-    /// swaps the vertex shader's float uniforms for the ones given (the in between draw's) and back
+-    fn swap_uniforms(&mut self, uniforms: &mut interpolation::Uniforms) {
+-        std::mem::swap(&mut *self.vertex_shader.float_uniforms, uniforms);
+-    }
+-
+     /// draws the immediate mode vertices waiting, see flush_immediate
+     #[inline(never)]
+     fn draw_immediate<M: GpuMemory>(&mut self, memory: &mut M) {
 diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
-index 97e2f48..840c085 100644
+index 97e2f48..4cf017f 100644
 --- a/crates/zakuro-gpu/src/raster.rs
 +++ b/crates/zakuro-gpu/src/raster.rs
-@@ -1440,6 +1440,8 @@ pub(crate) enum Pass {
+@@ -1425,21 +1425,11 @@ fn texture_bytes(format: TextureFormat, width: u32, height: u32, levels: u32) ->
+         .map_or(0, |last| last.bytes + (last.width as u64 * last.height as u64 * bits).div_ceil(8) as usize)
+ }
+ 
+-/// what a draw does for frame interpolation, see crate::interpolation
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+-pub(crate) enum Pass {
+-    /// the title's draw, which also goes into the twins of the buffers it draws into or reads, where they have any
+-    #[default]
+-    Real,
+-    /// the title's draw, followed by a draw of its own in between, its buffers get twins b4 it
+-    Twinned,
+-    /// the draw in between, into the twins alone
+-    Twin,
+-}
+-
  /// what draws keep from one to the next
  #[derive(Default)]
  pub struct Resources {
@@ -1461,7 +2395,33 @@ index 97e2f48..840c085 100644
      pub textures: TextureCache,
      pub light_tables: Tables,
      pub proctex_tables: crate::proctex::Tables,
-@@ -3043,7 +3045,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
+@@ -1487,25 +1477,6 @@ impl Resources {
+             }
+         }
+     }
+-
+-    /// what the next draws do for frame interpolation
+-    pub(crate) fn set_pass(&mut self, pass: Pass) {
+-        #[cfg(feature = "vulkan")]
+-        if let Some(hardware) = self.hardware.as_mut() {
+-            hardware.pass = pass;
+-        }
+-        #[cfg(not(feature = "vulkan"))]
+-        let _ = pass;
+-    }
+-
+-    /// do draws go into twins, frame interpolation drawing the in between pictures
+-    pub(crate) fn twins(&self) -> bool {
+-        #[cfg(feature = "vulkan")]
+-        if let Some(hardware) = self.hardware.as_ref() {
+-            return hardware.twins();
+-        }
+-        false
+-    }
+ }
+ 
+ /// the buffers a draw fills, kept from one draw to the next
+@@ -3043,7 +3014,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
      }
      let textures: [Option<BoundTexture>; 3] =
          std::array::from_fn(|unit| bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], past[unit]));
@@ -1470,11 +2430,151 @@ index 97e2f48..840c085 100644
      // the lighting only matters to a draw whose combiners read it
      let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
      let state = DrawState {
+@@ -3152,10 +3123,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
+                 Err(error) => log::error!("the GPU could not draw, {error}, drawing in software"),
+             }
+         }
+-        // the draw in between goes into twins alone, the software path has none of those
+-        if hardware.pass == Pass::Twin {
+-            return Some(0);
+-        }
+         // the software path works on guest memory, which has to hold what the GPU drew
+         if let Err(error) = hardware.flush(memory) {
+             log::error!("the GPU could not write back its buffers, {error}");
+@@ -6581,74 +6548,4 @@ mod tests {
+         }
+     }
+ 
+-    /// a draw in between goes into twins of the buffers it draws into,
+-    /// which start as the buffers were after the title's own draw,
+-    /// and a transfer turns the twin's picture upright beside the screen's
+-    /// a draw that didn't move goes into both
+-    #[cfg(feature = "vulkan")]
+-    #[test]
+-    fn pictures_in_between_go_into_twins() {
+-        use crate::format::ColorFormat::Rgba8;
+-        const SIZE: u32 = 32;
+-        const OUTPUT: u32 = 0x10_0000;
+-        // a band over x from left, half the target wide
+-        let band = |left: f32, color: Vec4| -> Vec<Vertex> {
+-            [[left, -1.0], [left + 1.0, -1.0], [left, 1.0], [left + 1.0, -1.0], [left + 1.0, 1.0], [left, 1.0]]
+-                .into_iter()
+-                .map(|[x, y]| Vertex { clip: [x, y, 0.0, 1.0], color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 })
+-                .collect()
+-        };
+-        let mut registers = target_registers();
+-        registers[REG_VIEWPORT_WIDTH] = float24(SIZE as f32 / 2.0);
+-        registers[REG_VIEWPORT_HEIGHT] = float24(SIZE as f32 / 2.0);
+-        registers[REG_FRAMEBUFFER_DIMENSIONS] = SIZE | ((SIZE - 1) << 12) | 1 << 24;
+-        let transfer = hardware::Transfer {
+-            input: COLOR,
+-            output: OUTPUT,
+-            input_width: SIZE,
+-            output_width: SIZE,
+-            output_height: SIZE,
+-            copy: (SIZE, SIZE),
+-            scale: (1, 1),
+-            flip: false,
+-            input_linear: false,
+-            output_tiled: false,
+-            input_format: Rgba8,
+-            output_format: Rgba8,
+-        };
+-        // each scene drawn plainly, and with what moved in between
+-        let scene = |red: f32, between: Option<f32>| -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+-            let device = hardware::own_device().ok()?;
+-            let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+-            hardware.set_twins(between.is_some());
+-            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+-            let mut memory = ConsoleMemory::default();
+-            let pass = |resources: &mut Resources, pass| resources.hardware.as_mut().unwrap().pass = pass;
+-            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, BLUE));
+-            if let Some(between) = between {
+-                pass(&mut resources, Pass::Twinned);
+-                rasterize_shaded(&registers, &mut memory, &mut resources, &band(red, RED));
+-                pass(&mut resources, Pass::Twin);
+-                rasterize_shaded(&registers, &mut memory, &mut resources, &band(between, RED));
+-                pass(&mut resources, Pass::Real);
+-            } else {
+-                rasterize_shaded(&registers, &mut memory, &mut resources, &band(red, RED));
+-            }
+-            rasterize_shaded(&registers, &mut memory, &mut resources, &band(0.5, GREEN));
+-            let hardware = resources.hardware.as_mut().unwrap();
+-            assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+-            let screen = hardware.screen(OUTPUT, (SIZE, SIZE), SIZE, Rgba8, &[]).expect("drawn on the GPU");
+-            let (own, _) = hardware.upright_pixels(screen, false).unwrap();
+-            let twin = between.map(|_| hardware.upright_pixels(screen, true).unwrap().0);
+-            Some((own, twin))
+-        };
+-        let Some((own, Some(between))) = scene(-1.0, Some(-0.5)) else { return };
+-        let (plain, _) = scene(-1.0, None).unwrap();
+-        let (halfway, _) = scene(-0.5, None).unwrap();
+-        let colors: std::collections::HashSet<&[u8]> = own.chunks(4).collect();
+-        assert_eq!(colors.len(), 3, "the background and both bands");
+-        assert!(own == plain, "the title's own picture");
+-        assert!(between == halfway, "the picture in between");
+-        assert!(own != between);
+-    }
+ }
 diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
-index 617c3c5..cc53ee9 100644
+index 617c3c5..e454997 100644
 --- a/crates/zakuro-gpu/src/raster/hardware.rs
 +++ b/crates/zakuro-gpu/src/raster/hardware.rs
-@@ -660,24 +660,16 @@ pub(crate) fn pipeline_cache(title: u64) -> Option<std::path::PathBuf> {
+@@ -20,7 +20,7 @@ use std::thread;
+ 
+ use ash::vk;
+ 
+-use super::{BoundTexture, DepthMap, DrawnTexture, Pass, Screen, Wrap, TEXTURE_UNIT_BASES};
++use super::{BoundTexture, DepthMap, DrawnTexture, Screen, Wrap, TEXTURE_UNIT_BASES};
+ use crate::blend::LogicOp;
+ use crate::fog;
+ use crate::pack::Material;
+@@ -218,11 +218,9 @@ struct Seen {
+     at: Option<u32>,
+ }
+ 
+-/// a draw as recorded once what it reads is staged, so the same draw can go into the twins of its buffers later
++/// a draw as recorded once what it reads is staged
+ #[derive(Clone, Copy)]
+ struct Recorded {
+-    color: usize,
+-    depth: Option<usize>,
+     pipeline: vk::Pipeline,
+     viewport: vk::Viewport,
+     scissor: vk::Rect2D,
+@@ -455,14 +453,6 @@ struct Surface {
+     upright: Option<Upright>,
+     /// counts the changes to the image, for the textures copied from it
+     generation: u64,
+-    /// the buffer as frame interpolation's in between picture has it, kept made for next time once it no longer differs
+-    twin: Option<Image>,
+-    /// the twin holds the buffer in between, which differs from the image
+-    twinned: bool,
+-    /// counts the changes to the twin, as generation does the image's
+-    twin_generation: u64,
+-    /// the twin turned upright, as upright has the image
+-    twin_upright: Option<Upright>,
+ }
+ 
+ impl Surface {
+@@ -620,16 +610,6 @@ impl Surface {
+     fn captured(&self) -> Option<&Capture> {
+         self.capture.as_ref().filter(|capture| self.dirty.is_some() && capture.current)
+     }
+-
+-    /// the buffer is the same in between as it is, all of it was cleared or memory gave it
+-    fn untwin(&mut self) {
+-        self.twinned = false;
+-    }
+-
+-    /// something was drawn into the twin
+-    fn twin_changed(&mut self) {
+-        self.twin_generation += 1;
+-    }
+ }
+ 
+ /// the format, uses and aspects of the image a surface of a kind draws into, depth buffers in the depth format given
+@@ -660,24 +640,16 @@ pub(crate) fn pipeline_cache(title: u64) -> Option<std::path::PathBuf> {
      if cfg!(test) {
          return None;
      }
@@ -1509,6 +2609,786 @@ index 617c3c5..cc53ee9 100644
  }
  
  /// the pipelines kept for a game, none when there are none or they grew past MOST_PIPELINE_BYTES, which then go
+@@ -1601,17 +1573,6 @@ pub struct Hardware {
+     uploads: bool,
+     /// the color and depth surfaces being rendered into
+     rendering: Option<(usize, Option<usize>)>,
+-    /// what the draws do for frame interpolation
+-    pub(crate) pass: Pass,
+-    /// do draws go into twins at all, frame interpolation turns that on for a title drawing a picture every other refresh
+-    twins: bool,
+-    /// draws waiting to go into twins after the rendering they follow ends,
+-    /// so each run of draws into the same buffers renders into their twins once instead of once a draw
+-    twin_draws: Vec<Recorded>,
+-    /// textures copied from twins, as copies has those from surfaces
+-    twin_copies: QuickMap<DrawnTexture, Copied>,
+-    /// the batch the draw a draw in between follows staged its vertices and indices in, and where, the one in between reads them too
+-    twinned_inputs: Option<(u64, Staged, Staged, bool)>,
+     batch: u64,
+     name: String,
+     /// how many times the console's res surfaces are drawn at
+@@ -1841,11 +1802,6 @@ impl Hardware {
+                 recording: false,
+                 uploads: false,
+                 rendering: None,
+-                pass: Pass::Real,
+-                twins: false,
+-                twin_draws: Vec::new(),
+-                twin_copies: QuickMap::default(),
+-                twinned_inputs: None,
+                 batch: 0,
+                 name,
+                 scale: 1,
+@@ -2259,52 +2215,12 @@ impl Hardware {
+         }
+     }
+ 
+-    /// ends the rendering and draws what waits to go into twins, b4 anything else reads or writes them
++    /// ends the current rendering
+     fn end_rendering(&mut self) {
+         if self.rendering.take().is_some() {
+             // safe bc rendering was begun in this command buffer
+             unsafe { self.device.cmd_end_rendering(self.commands) };
+         }
+-        if !self.twin_draws.is_empty() {
+-            self.draw_twins();
+-        }
+-    }
+-
+-    /// records the draws waiting to go into twins, each run of them into the same buffers in a rendering of its own
+-    /// what they read was made b4 the rendering they follow, behind its barrier, and nothing else wrote the twins since
+-    fn draw_twins(&mut self) {
+-        let draws = std::mem::take(&mut self.twin_draws);
+-        let mut into = None;
+-        for recorded in &draws {
+-            let buffers = (recorded.color, recorded.depth);
+-            if into != Some(buffers) {
+-                if into.take().is_some() {
+-                    // safe bc it's begun below in this command buffer
+-                    unsafe { self.device.cmd_end_rendering(self.commands) };
+-                    self.unfenced = true;
+-                    self.barrier();
+-                }
+-                let twin = |index: usize| self.surfaces[index].twin.as_ref().map(|twin| twin.view);
+-                let Some(color) = twin(recorded.color) else { continue };
+-                let depth = match recorded.depth {
+-                    Some(index) => match twin(index) {
+-                        Some(view) => Some(view),
+-                        None => continue,
+-                    },
+-                    None => None,
+-                };
+-                self.begin_rendering_into(recorded.color, color, depth);
+-                into = Some(buffers);
+-            }
+-            self.record(recorded);
+-        }
+-        if into.is_some() {
+-            // safe bc it's begun above in this command buffer
+-            unsafe { self.device.cmd_end_rendering(self.commands) };
+-        }
+-        self.unfenced = true;
+-        self.twin_draws = draws;
+-        self.twin_draws.clear();
+     }
+ 
+     /// room for size bytes in the ring, where it starts
+@@ -2360,16 +2276,12 @@ impl Hardware {
+         self.mark(Work::Clear, false);
+         self.end_rendering();
+         self.barrier();
+-        self.clear_rows_of(index, self.surface_view(index, false), rows, pixel);
+-        // and in between, where it has a twin
+-        if self.surfaces[index].twinned {
+-            self.clear_rows_of(index, self.surface_view(index, true), rows, pixel);
+-        }
++        self.clear_rows_of(index, self.surfaces[index].image.view, rows, pixel);
+         self.uploads = true;
+         Ok(())
+     }
+ 
+-    /// records clearing rows of a surface's image or its twin's
++    /// records clearing rows of a surface's image
+     fn clear_rows_of(&mut self, index: usize, view: vk::ImageView, rows: (u32, u32), pixel: &[u8]) {
+         let surface = &self.surfaces[index];
+         let (width, height, kind) = (surface.width, surface.height, surface.kind);
+@@ -2478,10 +2390,6 @@ impl Hardware {
+                     screen: None,
+                     upright: None,
+                     generation: 0,
+-                    twin: None,
+-                    twinned: false,
+-                    twin_generation: 0,
+-                    twin_upright: None,
+                 });
+                 self.surfaces.len() - 1
+             }
+@@ -2550,73 +2458,6 @@ impl Hardware {
+         }
+     }
+ 
+-    /// do draws go into twins
+-    pub(crate) fn twins(&self) -> bool {
+-        self.twins
+-    }
+-
+-    /// draws in between pictures into twins of the surfaces from now on, for frame interpolation, or stops, the twins no longer different
+-    pub(crate) fn set_twins(&mut self, twins: bool) {
+-        if !twins {
+-            // what waits for them goes first, it may draw into them
+-            if self.recording {
+-                self.end_rendering();
+-            }
+-            self.twin_draws.clear();
+-            for surface in &mut self.surfaces {
+-                surface.untwin();
+-            }
+-        }
+-        self.twins = twins;
+-    }
+-
+-    /// is a texture rows of a surface w/ a twin
+-    fn reads_twin(&self, texture: &DrawnTexture) -> bool {
+-        self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].twinned)
+-    }
+-
+-    /// gives a surface a twin holding what the surface does, b4 a draw in between goes into it
+-    fn make_twin(&mut self, index: usize) -> Result<(), String> {
+-        if self.surfaces[index].twinned {
+-            return Ok(());
+-        }
+-        self.begin()?;
+-        self.end_rendering();
+-        let (width, height, kind) = {
+-            let s = &self.surfaces[index];
+-            (s.width * self.scale, s.height * self.scale, s.kind)
+-        };
+-        if self.surfaces[index].twin.is_none() {
+-            let (format, usage, aspect) = surface_image(kind, self.depth_format);
+-            let image = self.image(width, height, format, usage, aspect)?;
+-            self.surfaces[index].twin = Some(image);
+-        }
+-        self.mark(Work::Copy, false);
+-        self.barrier();
+-        let s = &self.surfaces[index];
+-        let Some(twin) = &s.twin else { unreachable!("made above") };
+-        let aspect = match kind {
+-            Kind::Color(_) => vk::ImageAspectFlags::COLOR,
+-            Kind::Depth(_) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+-        };
+-        let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+-        let region = [vk::ImageCopy::default()
+-            .src_subresource(layers)
+-            .dst_subresource(layers)
+-            .extent(vk::Extent3D { width, height, depth: 1 })];
+-        // safe bc we're recording, outside rendering,
+-        // between two images of the same size and format in the general layout made for transfers
+-        unsafe {
+-            self.unfenced = true;
+-            self.device.cmd_copy_image(self.commands, s.image.image, vk::ImageLayout::GENERAL, twin.image, vk::ImageLayout::GENERAL, &region);
+-        }
+-        self.uploads = true;
+-        let s = &mut self.surfaces[index];
+-        s.twinned = true;
+-        s.twin_changed();
+-        Ok(())
+-    }
+-
+     /// copies a guest buffer's bytes into its surface
+     fn upload(&mut self, index: usize, bytes: &[u8]) -> Result<(), String> {
+         self.end_rendering();
+@@ -2723,9 +2564,7 @@ impl Hardware {
+             self.blit(index, true);
+         }
+         self.uploads = true;
+-        // what memory holds is the same in between
+         self.surfaces[index].replaced();
+-        self.surfaces[index].untwin();
+         Ok(())
+     }
+ 
+@@ -3176,8 +3015,6 @@ impl Hardware {
+             // handles that, what the GPU drew is gone
+             if !filled.iter().enumerate().take(12).all(|(i, &b)| b == filled[i % bpp]) {
+                 let surface = &mut self.surfaces[index];
+-                // the image isn't what memory holds, even when the fill left memory as the shadow had it, which is the same in between
+-                surface.untwin();
+                 surface.shadow.clear();
+                 surface.pixel = None;
+                 surface.watch = None;
+@@ -3228,8 +3065,6 @@ impl Hardware {
+             }
+             self.uploads = true;
+             let surface = &mut self.surfaces[index];
+-            // the pixel stands in for the bytes instead of a copy of them, and is all of it in between too
+-            surface.untwin();
+             surface.keep_pixel(&pixel);
+             surface.dirty = None;
+             surface.guarded = None;
+@@ -3595,14 +3430,7 @@ impl Hardware {
+             Some(_) => 2,
+             None => 0,
+         };
+-        // the draw in between reads the vertices its own draw staged just b4, only its uniforms differ
+         let index_bytes = (count * index_size) as u64;
+-        if let Some((batch, inputs, indices, were_kept)) = self.twinned_inputs.filter(|_| self.pass == Pass::Twin) {
+-            if batch == self.batch && inputs.1 == input_bytes && indices.1 == index_bytes && were_kept == kept {
+-                let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), inputs, indices];
+-                return Ok(ShadingStaged { ranges, index_type, kept });
+-            }
+-        }
+ 
+         let inputs = match kept {
+             true => 0,
+@@ -3656,9 +3484,6 @@ impl Hardware {
+             }
+             Primitives::Raw { order: RawOrder::InARow(_), .. } => {}
+         }
+-        if self.pass == Pass::Twinned {
+-            self.twinned_inputs = Some((self.batch, (inputs, input_bytes), (indices, index_bytes), kept));
+-        }
+         let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), (inputs, input_bytes), (indices, index_bytes)];
+         Ok(ShadingStaged { ranges, index_type, kept })
+     }
+@@ -3710,13 +3535,6 @@ impl Hardware {
+     }
+ 
+     pub(super) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
+-        let pass = self.pass;
+-        if pass == Pass::Twin && !self.twins {
+-            return Ok(());
+-        }
+-        if pass != Pass::Twin {
+-            self.twinned_inputs = None;
+-        }
+         let [left, bottom, right, top] = draw.scissor;
+         let (left, bottom) = (left.max(0), bottom.max(0));
+         let (right, top) = (right.min(draw.width as i32), top.min(draw.height as i32));
+@@ -3769,35 +3587,7 @@ impl Hardware {
+         };
+         let (bottom, top) = (bottom + raise, top + raise);
+ 
+-        // frame interpolation draws it into the twins of its buffers too, the draw in between where it moved,
+-        // as is where its buffers or what it reads have twins, which hold the in between picture
+-        let twinned = self.twins
+-            && match pass {
+-                Pass::Real => {
+-                    self.surfaces[color].twinned
+-                        || depth.is_some_and(|depth| self.surfaces[depth].twinned)
+-                        || draw.textures.iter().flatten().filter_map(|bound| bound.drawn).any(|drawn| self.reads_twin(&drawn))
+-                }
+-                Pass::Twinned | Pass::Twin => true,
+-            };
+-        if twinned {
+-            // what the buffers hold b4 the draw, the title's own goes into them first
+-            let made = self.make_twin(color).and_then(|()| depth.map_or(Ok(()), |depth| self.make_twin(depth)));
+-            if let Err(error) = made {
+-                log::error!("the GPU could not draw the pictures in between, {error}");
+-                self.set_twins(false);
+-                if pass == Pass::Twin {
+-                    return Ok(());
+-                }
+-            }
+-        }
+-        let twinned = twinned && self.twins;
+-        // drawn here like the title made it, and into the twins here or in the draw in between that follows
+-        let real = pass != Pass::Twin;
+-        let twin = twinned && pass != Pass::Twinned;
+-
+         let mut views = [self.blank.view; 3];
+-        let mut twin_views = [self.blank.view; 3];
+         let mut samplers = [vk::Sampler::null(); 3];
+         let mut enabled = 0;
+         for (unit, bound) in draw.textures.iter().enumerate() {
+@@ -3805,17 +3595,12 @@ impl Hardware {
+                 Some(bound) => {
+                     let filtering = match bound.drawn {
+                         Some(drawn) => {
+-                            if real {
+-                                views[unit] = self.copy_texture(&drawn, bound, false)?;
+-                            }
+-                            if twin {
+-                                twin_views[unit] = self.copy_texture(&drawn, bound, true)?;
+-                            }
++                            views[unit] = self.copy_texture(&drawn, bound)?;
+                             Filtering::of(bound)
+                         }
+                         None => {
+                             let (view, picture) = self.texture(bound)?;
+-                            (views[unit], twin_views[unit]) = (view, view);
++                            views[unit] = view;
+                             match picture {
+                                 Some(smallest) => Filtering::picture(bound, smallest),
+                                 None => Filtering::of(bound),
+@@ -3952,35 +3737,25 @@ impl Hardware {
+             self.barrier();
+             self.uploads = false;
+         }
+-        if real {
+-            if self.rendering != Some((color, depth)) {
+-                self.end_rendering();
+-                self.barrier();
+-                self.begin_rendering(color, depth);
+-            }
+-            if color_mask != 0 {
+-                self.surfaces[color].drew(rows);
+-                self.surfaces[color].guard_writes(memory);
+-                self.overdrawn(color, rows, depth);
+-            }
+-            if let Some(depth) = depth {
+-                if depth_write || (stencil_test && writable) {
+-                    self.surfaces[depth].drew(rows);
+-                    self.overdrawn(depth, rows, Some(color));
+-                    // only depth, titles read it to tell what's in view
+-                    // Super Mario 3D Land reads small color buffers back on loading a course and stalls on what
+-                    // the GPU drew there, it goes on w/ them as memory holds them
+-                    self.surfaces[depth].guard(memory);
+-                    self.surfaces[depth].guard_writes(memory);
+-                }
+-            }
++        if self.rendering != Some((color, depth)) {
++            self.end_rendering();
++            self.barrier();
++            self.begin_rendering(color, depth);
+         }
+-        if twin {
+-            if color_mask != 0 {
+-                self.surfaces[color].twin_changed();
+-            }
+-            if let Some(depth) = depth.filter(|_| depth_write || (stencil_test && writable)) {
+-                self.surfaces[depth].twin_changed();
++        if color_mask != 0 {
++            self.surfaces[color].drew(rows);
++            self.surfaces[color].guard_writes(memory);
++            self.overdrawn(color, rows, depth);
++        }
++        if let Some(depth) = depth {
++            if depth_write || (stencil_test && writable) {
++                self.surfaces[depth].drew(rows);
++                self.overdrawn(depth, rows, Some(color));
++                // only depth, titles read it to tell what's in view
++                // Super Mario 3D Land reads small color buffers back on loading a course and stalls on what
++                // the GPU drew there, it goes on w/ them as memory holds them
++                self.surfaces[depth].guard(memory);
++                self.surfaces[depth].guard_writes(memory);
+             }
+         }
+ 
+@@ -4008,8 +3783,6 @@ impl Hardware {
+         };
+         let scale = self.scale;
+         let recorded = Recorded {
+-            color,
+-            depth,
+             pipeline,
+             viewport: vk::Viewport {
+                 x: x * scale as f32,
+@@ -4044,16 +3817,11 @@ impl Hardware {
+             count: vertex_count as u32,
+             topology,
+         };
+-        if real {
+-            self.record(&recorded);
+-        }
+-        if twin {
+-            self.twin_draws.push(Recorded { views: twin_views, ..recorded });
+-        }
++        self.record(&recorded);
+         Ok(())
+     }
+ 
+-    /// records a draw inside the rendering into its buffers or their twins
++    /// records a draw inside the rendering
+     fn record(&mut self, recorded: &Recorded) {
+         let r = recorded;
+         let image_infos: [[vk::DescriptorImageInfo; 1]; 3] = std::array::from_fn(|unit| {
+@@ -4207,7 +3975,7 @@ impl Hardware {
+         self.rendering = Some((color, depth));
+     }
+ 
+-    /// begins rendering into views the size of a color surface, its own image and its depth surface's or their twins
++    /// begins rendering into views the size of a color surface, its own image and its depth surface's
+     fn begin_rendering_into(&mut self, color: usize, color_view: vk::ImageView, depth_view: Option<vk::ImageView>) {
+         self.renderings += 1;
+         let surface = &self.surfaces[color];
+@@ -4248,7 +4016,6 @@ impl Hardware {
+         self.arrays.clear();
+         self.heap_used = HEAP_SIZE;
+         for surface in &mut self.surfaces {
+-            surface.untwin();
+             surface.shadow.clear();
+             surface.pixel = None;
+             surface.watch = None;
+@@ -4372,33 +4139,15 @@ impl Hardware {
+             input_size.1 as i32 * n,
+             footprint,
+         ];
+-        // and in between, from the input's twin into the output's, which holds what the output did b4
+-        let twinned = self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
+-        let twinned = twinned
+-            && match self.make_twin(target) {
+-                Ok(()) => true,
+-                Err(error) => {
+-                    log::error!("the GPU could not transfer the picture in between, {error}");
+-                    self.set_twins(false);
+-                    false
+-                }
+-            };
+         let views = (self.surfaces[source].image.view, self.surfaces[target].image.view);
+         let size = (t.copy.0 * self.scale, t.copy.1 * self.scale);
+         self.dispatch_transfer(views, constants, size)?;
+-        if twinned {
+-            self.dispatch_transfer((self.surface_view(source, true), self.surface_view(target, true)), constants, size)?;
+-            self.surfaces[target].twin_changed();
+-        }
+         self.surfaces[target].changed();
+         self.surfaces[target].guard_writes(memory);
+         self.overdrawn(target, (0, self.surfaces[target].height), None);
+         self.capture(target)?;
+         // turned upright for showing at any scale, at the console's own too, that beats the CPU waiting for the GPU and decoding the buffer
+         self.capture_screen(target)?;
+-        if twinned && self.direct {
+-            self.upright_image(target, true)?;
+-        }
+         self.submit()?;
+         Ok(true)
+     }
+@@ -4469,17 +4218,6 @@ impl Hardware {
+                 break (source, target);
+             }
+         };
+-        // and in between, from the input's twin into the output's, which holds what the output did b4
+-        let twinned = self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
+-        let twinned = twinned
+-            && match self.make_twin(target) {
+-                Ok(()) => true,
+-                Err(error) => {
+-                    log::error!("the GPU could not copy the picture in between, {error}");
+-                    self.set_twins(false);
+-                    false
+-                }
+-            };
+         self.end_rendering();
+         self.mark(Work::Copy, false);
+         self.barrier();
+@@ -4491,24 +4229,13 @@ impl Hardware {
+             .dst_subresource(layers)
+             .src_offset(vk::Offset3D { x: (x * n) as i32, y: ((height - y - rows) * n) as i32, z: 0 })
+             .extent(vk::Extent3D { width: copy_width * n, height: rows * n, depth: 1 })];
+-        let image = |s: &Surface, twin: bool| match &s.twin {
+-            Some(image) if twin && s.twinned => image.image,
+-            _ => s.image.image,
+-        };
+-        let mut copies = vec![(image(&self.surfaces[source], false), image(&self.surfaces[target], false))];
+-        if twinned {
+-            copies.push((image(&self.surfaces[source], true), image(&self.surfaces[target], true)));
+-        }
+-        for (from, to) in copies {
+-            // safe bc we're recording, outside rendering, between two color images in the general layout,
+-            // the regions inside them
+-            unsafe {
+-                self.unfenced = true;
+-                self.device.cmd_copy_image(self.commands, from, vk::ImageLayout::GENERAL, to, vk::ImageLayout::GENERAL, &region);
+-            }
+-        }
+-        if twinned {
+-            self.surfaces[target].twin_changed();
++        let from = self.surfaces[source].image.image;
++        let to = self.surfaces[target].image.image;
++        // safe bc we're recording, outside rendering, between two color images in the general layout,
++        // the regions inside them
++        unsafe {
++            self.unfenced = true;
++            self.device.cmd_copy_image(self.commands, from, vk::ImageLayout::GENERAL, to, vk::ImageLayout::GENERAL, &region);
+         }
+         self.uploads = true;
+         self.surfaces[target].drew((0, rows));
+@@ -4630,16 +4357,11 @@ impl Hardware {
+     }
+ 
+     /// the image of a texture copied from the surface it's part of, copied again whenever the surface changed
+-    /// a texture reaching past the surface's last row has the rows past it as memory holds them,
+-    /// a twin one gets copied from the surface's twin when it has one
+-    fn copy_texture(&mut self, texture: &DrawnTexture, bound: &BoundTexture, twin: bool) -> Result<vk::ImageView, String> {
++    /// a texture reaching past the surface's last row has the rows past it as memory holds them
++    fn copy_texture(&mut self, texture: &DrawnTexture, bound: &BoundTexture) -> Result<vk::ImageView, String> {
+         self.mark(Work::Copy, false);
+         let (source, row) = self.texture_source(texture).ok_or("the buffer a texture was drawn into is gone")?;
+-        let twin = twin && self.surfaces[source].twinned;
+-        let generation = match twin {
+-            true => self.surfaces[source].twin_generation,
+-            false => self.surfaces[source].generation,
+-        };
++        let generation = self.surfaces[source].generation;
+         let rows = (self.surfaces[source].height - row).min(texture.height);
+         let memory = if rows < texture.height {
+             if bound.texels.len() != (texture.width * texture.height) as usize {
+@@ -4650,7 +4372,7 @@ impl Hardware {
+             None
+         };
+         let batch = self.batch;
+-        if let Some(copy) = self.copies(twin).get_mut(texture) {
++        if let Some(copy) = self.copies.get_mut(texture) {
+             let same_memory = match (&copy.memory, &memory) {
+                 (Some(kept), Some(now)) => Arc::ptr_eq(kept, now),
+                 (kept, now) => kept.is_none() && now.is_none(),
+@@ -4660,13 +4382,13 @@ impl Hardware {
+                 return Ok(copy.image.view);
+             }
+         }
+-        if !self.copies(twin).contains_key(texture) {
++        if !self.copies.contains_key(texture) {
+             let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
+             self.end_rendering();
+             let image = self.image(texture.width * self.scale, texture.height * self.scale, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
+-            self.copies(twin).insert(*texture, Copied { image, surface: source, generation, memory: None, used: batch });
++            self.copies.insert(*texture, Copied { image, surface: source, generation, memory: None, used: batch });
+         }
+-        let (view, image) = (self.copies(twin)[texture].image.view, self.copies(twin)[texture].image.image);
++        let (view, image) = (self.copies[texture].image.view, self.copies[texture].image.image);
+         if memory.is_some() {
+             // the rows past the surface as memory has them, scaled up, the copy's rows run like memory's do
+             self.texture(bound)?;
+@@ -4697,7 +4419,7 @@ impl Hardware {
+             };
+         }
+         if let Kind::Depth(bytes) = self.surfaces[source].kind {
+-            self.copy_depth(source, row, bytes, view, texture, twin)?;
++            self.copy_depth(source, row, bytes, view, texture)?;
+         } else {
+             // the texture's rows run top first, the surface's bottom first, so the copy flips them,
+             // and its pixels round to the format like memory would have them
+@@ -4706,11 +4428,11 @@ impl Hardware {
+             let (width, height) = ((texture.width * n) as i32, (rows * n) as i32);
+             let (row, source_height) = ((row * n) as i32, (self.surfaces[source].height * n) as i32);
+             let constants = [width, height, height, height, 1, 1, 1, format, format, row, source_height, 0];
+-            let from = self.surface_view(source, twin);
++            let from = self.surfaces[source].image.view;
+             self.dispatch_transfer((from, view), constants, (texture.width * n, rows * n))?;
+         }
+         self.uploads = true;
+-        if let Some(copy) = self.copies(twin).get_mut(texture) {
++        if let Some(copy) = self.copies.get_mut(texture) {
+             copy.surface = source;
+             copy.generation = generation;
+             copy.memory = memory;
+@@ -4719,28 +4441,9 @@ impl Hardware {
+         Ok(view)
+     }
+ 
+-    /// the textures copied from surfaces, or from their twins
+-    fn copies(&mut self, twin: bool) -> &mut QuickMap<DrawnTexture, Copied> {
+-        match twin {
+-            true => &mut self.twin_copies,
+-            false => &mut self.copies,
+-        }
+-    }
+-
+-    /// a surface's image, or its twin's
+-    fn surface_view(&self, index: usize, twin: bool) -> vk::ImageView {
+-        let surface = &self.surfaces[index];
+-        match &surface.twin {
+-            Some(image) if twin && surface.twinned => image.view,
+-            _ => surface.image.view,
+-        }
+-    }
+-
+     /// records a texture read out of a depth surface,
+-    /// its depth and stencil copied into a buffer and then made into the colors their bytes read as,
+-    /// or out of its twin
+-    #[allow(clippy::too_many_arguments)]
+-    fn copy_depth(&mut self, source: usize, row: u32, bytes: u32, view: vk::ImageView, texture: &DrawnTexture, twin: bool) -> Result<(), String> {
++    /// its depth and stencil copied into a buffer and then made into the colors their bytes read as
++    fn copy_depth(&mut self, source: usize, row: u32, bytes: u32, view: vk::ImageView, texture: &DrawnTexture) -> Result<(), String> {
+         let n = self.scale;
+         let (width, height) = (self.surfaces[source].width * n, self.surfaces[source].height * n);
+         let pixels = (width * height) as u64;
+@@ -4781,11 +4484,7 @@ impl Hardware {
+         // from a depth image in the general layout into a buffer big enough for both aspects,
+         // then a barrier b4 the shader reads it
+         unsafe {
+-            let surface = &self.surfaces[source];
+-            let image = match &surface.twin {
+-                Some(image) if twin && surface.twinned => image.image,
+-                _ => surface.image.image,
+-            };
++            let image = self.surfaces[source].image.image;
+             self.unfenced = true;
+             self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, samples, &regions);
+             self.barrier();
+@@ -4839,7 +4538,7 @@ impl Hardware {
+     /// records a copy of a scaled surface turned upright, for showing it
+     fn capture_screen(&mut self, index: usize) -> Result<(), String> {
+         if self.direct {
+-            return self.upright_image(index, false);
++            return self.upright_image(index);
+         }
+         self.mark(Work::Capture, false);
+         // a row of the surface is a column of the screen
+@@ -4889,37 +4588,25 @@ impl Hardware {
+         Ok(())
+     }
+ 
+-    /// records a surface turned upright into the image a presenter sharing the device draws it from, or its twin into the twin's
++    /// records a surface turned upright into the image a presenter sharing the device draws it from
+     /// the batch's first barrier waits for the presents submitted b4, which may still read the image
+-    fn upright_image(&mut self, index: usize, twin: bool) -> Result<(), String> {
++    fn upright_image(&mut self, index: usize) -> Result<(), String> {
+         self.mark(Work::Capture, false);
+         // a row of the surface is a column of the screen
+         let (width, height) = (self.surfaces[index].height * self.scale, self.surfaces[index].width * self.scale);
+-        let made = match twin {
+-            true => self.surfaces[index].twin_upright.is_some(),
+-            false => self.surfaces[index].upright.is_some(),
+-        };
+-        if !made {
++        if self.surfaces[index].upright.is_none() {
+             let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+             self.end_rendering();
+             let image = self.image(width, height, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
+-            let upright = Some(Upright { image, batch: 0, current: false });
+-            match twin {
+-                true => self.surfaces[index].twin_upright = upright,
+-                false => self.surfaces[index].upright = upright,
+-            }
++            self.surfaces[index].upright = Some(Upright { image, batch: 0, current: false });
+         }
+         let (layout, pipeline) = self.upright_image_pipeline()?;
+         self.end_rendering();
+         self.barrier();
+         let batch = self.batch;
+-        let from = self.surface_view(index, twin);
++        let from = self.surfaces[index].image.view;
+         let surface = &mut self.surfaces[index];
+-        let upright = match twin {
+-            true => surface.twin_upright.as_mut(),
+-            false => surface.upright.as_mut(),
+-        };
+-        let Some(upright) = upright else { unreachable!("made above") };
++        let Some(upright) = surface.upright.as_mut() else { unreachable!("made above") };
+         upright.batch = batch;
+         upright.current = true;
+         let source = [vk::DescriptorImageInfo::default().image_view(from).image_layout(vk::ImageLayout::GENERAL)];
+@@ -4952,14 +4639,11 @@ impl Hardware {
+         self.direct
+     }
+ 
+-    /// the image a screen's picture (or the in between one) is upright in, read back, and its width, it waits for the GPU
+-    pub(crate) fn upright_pixels(&mut self, screen: ScreenRef, twin: bool) -> Result<(Vec<u8>, u32), String> {
++    /// the image a screen's picture is upright in, read back, and its width, it waits for the GPU
++    pub(crate) fn upright_pixels(&mut self, screen: ScreenRef) -> Result<(Vec<u8>, u32), String> {
+         let (row_pixels, rows) = screen.size;
+         let index = self.surfaces.iter().position(|s| s.addr == screen.addr && s.width == row_pixels && s.height == rows).ok_or("no surface")?;
+-        let upright = match twin {
+-            true => self.surfaces[index].twin_upright.as_ref().filter(|upright| upright.batch == screen.batch),
+-            false => self.surfaces[index].upright.as_ref(),
+-        };
++        let upright = self.surfaces[index].upright.as_ref();
+         let image = upright.ok_or("nothing upright")?.image.image;
+         let (width, height) = (rows * self.scale, row_pixels * self.scale);
+         let buffer = self.buffer(u64::from(width * height * 4), vk::BufferUsageFlags::TRANSFER_DST, true)?;
+@@ -4999,23 +4683,17 @@ impl Hardware {
+     /// and where the screen's pixels lie in it, none once a later picture took its image
+     /// the batch that drew it goes to the GPU first, so it runs b4 whatever the presenter submits next
+     pub(crate) fn screen_image(&mut self, screen: ScreenRef) -> Result<Option<crate::GpuScreen>, String> {
+-        self.upright_screen(screen, false)
++        self.upright_screen(screen)
+     }
+ 
+-    /// a screen's picture or the in between one, upright RGBA like the screen shows it, plus the scale it's at,
++    /// a screen's picture upright RGBA like the screen shows it, plus the scale it's at,
+     /// read back from the GPU, which it waits for
+-    pub(crate) fn upright_picture(&mut self, screen: ScreenRef, between: bool) -> Option<Picture> {
+-        let (pixels, _) = self.upright_pixels(screen, between).ok()?;
++    pub(crate) fn upright_picture(&mut self, screen: ScreenRef) -> Option<Picture> {
++        let (pixels, _) = self.upright_pixels(screen).ok()?;
+         Some((crop(Arc::new(pixels), screen, self.scale), self.scale))
+     }
+ 
+-    /// the image the picture between a screen's picture and the one b4 is upright in,
+-    /// like screen_image has the screen's own, none when the transfer that left it left none
+-    pub(crate) fn between_image(&mut self, screen: ScreenRef) -> Result<Option<crate::GpuScreen>, String> {
+-        self.upright_screen(screen, true)
+-    }
+-
+-    fn upright_screen(&mut self, screen: ScreenRef, twin: bool) -> Result<Option<crate::GpuScreen>, String> {
++    fn upright_screen(&mut self, screen: ScreenRef) -> Result<Option<crate::GpuScreen>, String> {
+         if !self.direct {
+             return Ok(None);
+         }
+@@ -5024,10 +4702,7 @@ impl Hardware {
+             s.addr == screen.addr && s.width == row_pixels && s.height == rows && s.kind == Kind::Color(screen.format) && !s.tiled
+         });
+         let Some(index) = found else { return Ok(None) };
+-        let upright = match twin {
+-            true => self.surfaces[index].twin_upright.as_ref(),
+-            false => self.surfaces[index].upright.as_ref(),
+-        };
++        let upright = self.surfaces[index].upright.as_ref();
+         let Some(upright) = upright.filter(|upright| upright.batch == screen.batch) else {
+             return Ok(None);
+         };
+@@ -5310,12 +4985,10 @@ impl Hardware {
+                 self.destroy_image(&texture.image);
+             }
+         }
+-        for twin in [false, true] {
+-            let stale: Vec<DrawnTexture> = self.copies(twin).iter().filter(|(_, c)| batch - c.used > 600).map(|(&k, _)| k).collect();
+-            for key in stale {
+-                if let Some(copy) = self.copies(twin).remove(&key) {
+-                    self.destroy_image(&copy.image);
+-                }
++        let stale: Vec<DrawnTexture> = self.copies.iter().filter(|(_, c)| batch - c.used > 600).map(|(&k, _)| k).collect();
++        for key in stale {
++            if let Some(copy) = self.copies.remove(&key) {
++                self.destroy_image(&copy.image);
+             }
+         }
+         self.replacing = (std::time::Duration::ZERO, 0);
+@@ -5695,7 +5368,7 @@ impl Drop for Hardware {
+             for texture in self.textures.values() {
+                 self.destroy_image(&texture.image);
+             }
+-            for copy in self.copies.values().chain(self.twin_copies.values()) {
++            for copy in self.copies.values() {
+                 self.destroy_image(&copy.image);
+             }
+             for replaced in self.replaced.values() {
+@@ -5706,8 +5379,8 @@ impl Drop for Hardware {
+             }
+             for surface in &self.surfaces {
+                 self.destroy_image(&surface.image);
+-                let uprights = [&surface.upright, &surface.twin_upright].into_iter().flatten().map(|upright| &upright.image);
+-                for image in [&surface.native, &surface.twin].into_iter().flatten().chain(uprights) {
++                let upright = surface.upright.as_ref().map(|upright| &upright.image);
++                for image in surface.native.iter().chain(upright) {
+                     self.destroy_image(image);
+                 }
+             }
+@@ -6101,10 +5774,6 @@ mod tests {
+                 screen: None,
+                 upright: None,
+                 generation: 0,
+-                twin: None,
+-                twinned: false,
+-                twin_generation: 0,
+-                twin_upright: None,
+             };
+             let (size, bpp, row) = (surface.size() as usize, kind.bytes() as usize, surface.row_bytes() as usize);
+             // the bytes the shadow stands for, none before the first upload
+diff --git a/crates/zakuro-gpu/src/state.rs b/crates/zakuro-gpu/src/state.rs
+index 3638ca3..247bc92 100644
+--- a/crates/zakuro-gpu/src/state.rs
++++ b/crates/zakuro-gpu/src/state.rs
+@@ -121,8 +121,5 @@ impl Gpu {
+     /// the last draws left to the next
+     pub fn forget_drawing(&mut self) {
+         self.resources.forget();
+-        if self.interpolation.is_some() {
+-            self.interpolation = Some(Default::default());
+-        }
+     }
+ }
 diff --git a/crates/zakuro-gpu/src/tev.rs b/crates/zakuro-gpu/src/tev.rs
 index 009eab4..70a1a9f 100644
 --- a/crates/zakuro-gpu/src/tev.rs
@@ -1686,7 +3566,7 @@ index 03964e1..f7742dc 100644
      fn opposite_circle_keys_cancel_out() {
          let mut keyboard = Keyboard::new(Keys::default());
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..4c091e0 100644
+index 301e984..3a63adf 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,13 +8,21 @@ mod gamepad;
@@ -1715,7 +3595,7 @@ index 301e984..4c091e0 100644
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
          next_frame: Instant::now(),
-+        alternate: false,
++        last_emulate_at: None,
 +        display_fps: 0.,
          skipped: 0,
          shown: 0,
@@ -1900,16 +3780,22 @@ index 301e984..4c091e0 100644
              self.frames = 0;
              self.counting_since = Instant::now();
          }
-@@ -433,6 +476,8 @@ struct App {
-     /// frames run to a schedule instead of one after another,
-     /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
+@@ -429,10 +472,11 @@ struct App {
+     tilting_from: Option<(f32, f32)>,
+     cursor: (f32, f32),
+     last_title_update: Instant,
+-    /// when the next frame is due
+-    /// frames run to a schedule instead of one after another,
+-    /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
++    /// when the next frame is due for capped frame rates / launcher idle UI
      next_frame: Instant,
-+    alternate: bool,
++    /// host timestamp of the previous emulated frame, used for live clamped `dt`
++    last_emulate_at: Option<Instant>,
 +    display_fps: f32,
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -505,9 +550,9 @@ impl std::fmt::Display for Times {
+@@ -505,9 +549,9 @@ impl std::fmt::Display for Times {
  const FRAME_TIME: Duration =
      Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
  /// how far behind the schedule may fall b4 it starts over instead of running fast to catch up, after a pause say
@@ -1921,7 +3807,7 @@ index 301e984..4c091e0 100644
  
  /// does a frame go unshown, the game running behind the schedule w/ a presenter that waits for the display,
  /// and fewer than MAX_SKIPPED unshown b4 it
-@@ -520,16 +565,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
+@@ -520,16 +564,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
  Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
  what went wrong. To draw in software without this message, turn off \"Draw the 3D on the GPU\" in Settings, Graphics.";
  
@@ -1974,7 +3860,7 @@ index 301e984..4c091e0 100644
          }
          let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
              Renderer::Vulkan => RendererKind::Vulkan,
-@@ -553,6 +630,17 @@ impl ApplicationHandler for App {
+@@ -553,6 +629,17 @@ impl ApplicationHandler for App {
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
                  backend.set_stereo(self.active.stereo());
                  self.gui = Some(Gui::new(&window));
@@ -1992,7 +3878,7 @@ index 301e984..4c091e0 100644
                  self.window = Some(window);
                  self.backend = Some(backend);
                  if self.options.fullscreen {
-@@ -598,12 +686,17 @@ impl ApplicationHandler for App {
+@@ -598,12 +685,17 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
@@ -2011,7 +3897,7 @@ index 301e984..4c091e0 100644
                      let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.tilting_from = pressed.then_some(self.cursor);
                      self.tilt();
-@@ -634,7 +727,7 @@ impl App {
+@@ -634,7 +726,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -2020,16 +3906,15 @@ index 301e984..4c091e0 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -644,7 +737,7 @@ impl App {
+@@ -644,7 +736,6 @@ impl App {
              find_recompiled: !interpret,
              hardware_renderer: self.options.hardware_rasterizer.unwrap_or(settings.hardware_rasterizer),
              texture_packs: settings.texture_packs,
 -            interpolate: settings.frame_interpolation,
-+            interpolate: settings.frame_interpolation && settings.display_hz > 30,
              enhancements: settings
                  .enhancements
                  .iter()
-@@ -655,6 +748,8 @@ impl App {
+@@ -655,6 +746,8 @@ impl App {
              username: self.nickname(),
              console_id: settings.console_id,
              slider_3d: settings.slider_3d(),
@@ -2038,7 +3923,7 @@ index 301e984..4c091e0 100644
              ..Config::default()
          }
      }
-@@ -706,6 +801,15 @@ impl App {
+@@ -706,6 +799,15 @@ impl App {
              self.active = self.settings.clone();
          }
          self.apply_layout();
@@ -2054,7 +3939,7 @@ index 301e984..4c091e0 100644
          started
      }
  
-@@ -741,7 +845,15 @@ impl App {
+@@ -741,7 +843,15 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -2071,7 +3956,15 @@ index 301e984..4c091e0 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -811,6 +923,11 @@ impl App {
+@@ -794,6 +904,7 @@ impl App {
+         self.keyboard.release();
+         self.paused = false;
+         self.next_frame = Instant::now();
++        self.last_emulate_at = None;
+         Ok(())
+     }
+ 
+@@ -811,6 +922,11 @@ impl App {
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
          self.apply_layout();
@@ -2083,7 +3976,7 @@ index 301e984..4c091e0 100644
      }
  
      /// arranges the screens another way, for the running game alone when it has an arrangement of its own
-@@ -850,16 +967,31 @@ impl App {
+@@ -850,16 +966,31 @@ impl App {
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
@@ -2120,7 +4013,7 @@ index 301e984..4c091e0 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -946,15 +1078,27 @@ impl App {
+@@ -946,15 +1077,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -2153,7 +4046,7 @@ index 301e984..4c091e0 100644
              }
          }
      }
-@@ -968,10 +1112,13 @@ impl App {
+@@ -968,12 +1111,10 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -2162,14 +4055,13 @@ index 301e984..4c091e0 100644
          if let Some(game) = &mut self.game {
 -            if game.system.gpu.interpolates() != self.active.frame_interpolation {
 -                let on = game.system.set_interpolation(self.active.frame_interpolation);
+-                log::info!("frame interpolation {}", if on { "on" } else { "off" });
+-            }
 +            game.system.reconfigure_xy_patches(self.active.display_hz, self.active.smooth_turns);
-+            let interpolate = self.active.frame_interpolation && self.active.display_hz > 30;
-+            if game.system.gpu.interpolates() != interpolate {
-+                let on = game.system.set_interpolation(interpolate);
-                 log::info!("frame interpolation {}", if on { "on" } else { "off" });
-             }
              // games read the 3D slider every frame
-@@ -1053,13 +1200,15 @@ impl App {
+             let slider = self.active.slider_3d();
+             if game.system.config.slider_3d != slider {
+@@ -1053,13 +1194,15 @@ impl App {
                  backend.set_layout(self.layout.screens());
                  backend.set_orientation(self.orientation.screen_orientation());
              }
@@ -2191,7 +4083,7 @@ index 301e984..4c091e0 100644
              }
          }
      }
-@@ -1084,6 +1233,12 @@ impl App {
+@@ -1084,6 +1227,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -2204,7 +4096,7 @@ index 301e984..4c091e0 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1336,101 @@ impl App {
+@@ -1181,6 +1330,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -2306,7 +4198,7 @@ index 301e984..4c091e0 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1438,38 @@ impl App {
+@@ -1188,13 +1432,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -2352,7 +4244,7 @@ index 301e984..4c091e0 100644
                      }
                  }
              }
-@@ -1206,7 +1481,7 @@ impl App {
+@@ -1206,7 +1475,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -2361,7 +4253,7 @@ index 301e984..4c091e0 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1547,46 @@ impl App {
+@@ -1272,6 +1541,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -2408,54 +4300,83 @@ index 301e984..4c091e0 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1383,11 +1698,15 @@ impl App {
-             audio.hold();
+@@ -1372,32 +1681,59 @@ impl App {
+                     audio.clear();
+                 }
+                 self.next_frame = Instant::now();
++                self.last_emulate_at = None;
+             }
+         }
++        let hz = if playing && !fast { self.active.display_hz } else { 60 };
++        let frame_time = if hz == 0 {
++            Duration::ZERO
++        } else {
++            Duration::from_secs_f64(1.0 / hz as f64)
++        };
+         if playing {
++            let tick_now = Instant::now();
++            let dt = if fast {
++                FRAME_TIME.as_secs_f32()
++            } else {
++                let measured = self
++                    .last_emulate_at
++                    .map_or(FRAME_TIME.as_secs_f32(), |prev| tick_now.saturating_duration_since(prev).as_secs_f32());
++                self.last_emulate_at = Some(tick_now);
++                measured.clamp(zakuro_core::xy_patch::DT_MIN_SEC, zakuro_core::xy_patch::DT_MAX_SEC)
++            };
+             let start = Instant::now();
+-            self.emulate();
++            self.emulate_with_dt(dt);
+             self.spent.emulating.add(start.elapsed());
+-        } else if let Some(audio) = &self.audio {
+-            // the sound stops w/ the game, which isn't falling behind
+-            audio.hold();
++        } else {
++            self.last_emulate_at = None;
++            if let Some(audio) = &self.audio {
++                // the sound stops w/ the game, which isn't falling behind
++                audio.hold();
++            }
          }
  
 -        self.next_frame += FRAME_TIME;
-+        let native_120 = playing
-+            && !fast
-+            && self.game.as_ref().is_some_and(|game| zakuro_core::xy_patch::is_native_120(&game.system));
-+        let frame_time = if native_120 { FRAME_TIME / 2 } else { FRAME_TIME };
-+        self.next_frame += frame_time;
          if fast {
              self.next_frame = match self.options.fast_forward {
                  // n frames in one frame's time, never more than a frame behind
 -                Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
-+                Some(times) => (self.next_frame - frame_time + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
++                Some(times) => (self.next_frame + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                  // nothing to wait for
                  None => Instant::now(),
              };
-@@ -1395,9 +1714,12 @@ impl App {
++        } else if hz > 0 {
++            self.next_frame += frame_time;
++        } else {
++            self.next_frame = Instant::now();
+         }
          // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
          // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
          // fast forward shows them at the console's frame rate, waiting on the display for no more
 -        let behind = Instant::now() > self.next_frame;
-+        // Do not discard a picture for a sub-frame scheduling overrun.
-+        let behind = Instant::now() > self.next_frame + frame_time / 2;
++        let behind = hz > 0 && Instant::now() > self.next_frame + frame_time / 2;
          let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
 -        let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
-+        let hz = if playing && !fast { self.active.display_hz } else { 60 };
-+        self.alternate = !self.alternate;
-+        let unshown = if hz == 30 && self.alternate { true } else if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
++        let unshown = if fast {
++            Instant::now() < self.next_shown
++        } else {
++            hz > 0 && skips_showing(playing, behind, waits, self.skipped)
++        };
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1405,27 +1727,35 @@ impl App {
+@@ -1405,27 +1741,29 @@ impl App {
              let start = Instant::now();
              self.present(event_loop);
              // the next one a frame later, or right away after falling behind, at the console's rate on average
 -            self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
-+            self.next_shown = (self.next_shown + frame_time).max(Instant::now() - FRAME_TIME);
++            let cadence = if frame_time.is_zero() { FRAME_TIME } else { frame_time };
++            self.next_shown = (self.next_shown + cadence).max(Instant::now() - FRAME_TIME);
              self.spent.showing.add(start.elapsed());
 -            self.shown += 1;
-+            // A second presentation is optional for non-patched titles. When native 120 FPS is active, each 120 Hz tick already emulates and presents a fresh frame.
-+            if !native_120 && hz == 120 && !waits && Instant::now() < self.next_frame - FRAME_TIME / 2 {
-+                std::thread::sleep((self.next_frame - FRAME_TIME / 2).saturating_duration_since(Instant::now()));
-+                if Instant::now() < self.next_frame && self.game.is_some() {
-+                    self.present(event_loop);
-+                }
-+            }
          }
  
          if self.last_title_update.elapsed() >= Duration::from_millis(500) {
@@ -2483,11 +4404,26 @@ index 301e984..4c091e0 100644
                  };
                  window.set_title(&title);
              }
-@@ -1444,11 +1774,13 @@ impl App {
-     /// runs one frame of the game
-     fn emulate(&mut self) {
+@@ -1435,25 +1773,29 @@ impl App {
+             }
+         }
+ 
+-        let now = Instant::now();
+-        if now < self.next_frame {
+-            std::thread::sleep(self.next_frame - now);
++        if hz > 0 {
++            let now = Instant::now();
++            if now < self.next_frame {
++                std::thread::sleep(self.next_frame - now);
++            }
+         }
+     }
+ 
+-    /// runs one frame of the game
+-    fn emulate(&mut self) {
++    /// runs one frame of the game with the measured/clamped host delta-time
++    fn emulate_with_dt(&mut self, dt: f32) {
          let Some(game) = &mut self.game else { return };
-+        let dt = FRAME_TIME.as_secs_f32();
 +        let keys = self.keyboard.sample(self.active.smooth_turns, dt);
          let input = match &mut game.replay {
              Some(replay) => replay.input(game.frame),
@@ -2499,7 +4435,13 @@ index 301e984..4c091e0 100644
          };
          game.frame += 1;
          if let Some(recorder) = &mut game.recorder {
-@@ -1604,7 +1936,7 @@ impl App {
+             recorder.record(input);
+         }
++        game.system.set_frame_dt(dt);
+         game.system.set_input(input);
+         let outcome = game.system.run_frame();
+         // the overlay reads the game the program was built on, not another one its library opened
+@@ -1604,7 +1946,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -2508,7 +4450,23 @@ index 301e984..4c091e0 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1685,7 +2017,16 @@ impl App {
+@@ -1629,6 +1971,7 @@ impl App {
+         }
+         // the time it took isn't the game's to make up
+         self.next_frame = Instant::now();
++        self.last_emulate_at = None;
+     }
+ 
+     /// loads the running game's state from the slot chosen
+@@ -1656,6 +1999,7 @@ impl App {
+             Err(error) => self.menus.message = Some(error),
+         }
+         self.next_frame = Instant::now();
++        self.last_emulate_at = None;
+     }
+ 
+     /// the file of the running game's cheats
+@@ -1685,7 +2029,14 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -2516,8 +4474,6 @@ index 301e984..4c091e0 100644
 +        let game = self.game.as_ref().map(|game| {
 +            let shown_fps = if game.game_fps <= 0.1 {
 +                0.0
-+            } else if game.system.gpu.interpolates() {
-+                self.display_fps.max(game.game_fps)
 +            } else {
 +                game.game_fps
 +            };
@@ -2526,7 +4482,7 @@ index 301e984..4c091e0 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +2038,12 @@ impl App {
+@@ -1697,10 +2048,12 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -2540,7 +4496,7 @@ index 301e984..4c091e0 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +2054,10 @@ impl App {
+@@ -1711,10 +2064,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -2553,7 +4509,7 @@ index 301e984..4c091e0 100644
              actions.extend(menus.game_settings(ui.ctx(), settings));
              if menus.multiplayer_open {
                  actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2102,8 @@ impl App {
+@@ -1759,7 +2112,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -2628,7 +4584,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..f80a4e2 100644
+index d3478f8..958bd75 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,32 +4,42 @@ use std::collections::HashMap;
@@ -3116,20 +5072,7 @@ index d3478f8..f80a4e2 100644
 -                    .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
 -                ui.label(
 -                    RichText::new("F9 switches them while playing, F10 between the top and the bottom screen alone.").weak(),
-+                let (rect, _) = ui.allocate_exact_size(panel_rect.size(), egui::Sense::hover());
-+                self.draw_settings_panel(
-+                    ui,
-+                    rect,
-+                    scale,
-+                    theme,
-+                    true,
-+                    settings,
-+                    root,
-+                    id,
-+                    cheats.unwrap_or(&[]),
-+                    pad_name,
-+                    &mut actions,
-                 );
+-                );
 -                ui.label(RichText::new("The presenter changes the next time Zakuro starts, the 3D with the next game.").weak());
 -
 -                ui.separator();
@@ -3190,7 +5133,20 @@ index d3478f8..f80a4e2 100644
 -                    egui::Slider::new(&mut settings.background_opacity, 0.0..=1.0)
 -                        .text("Opacity")
 -                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
--                );
++                let (rect, _) = ui.allocate_exact_size(panel_rect.size(), egui::Sense::hover());
++                self.draw_settings_panel(
++                    ui,
++                    rect,
++                    scale,
++                    theme,
++                    true,
++                    settings,
++                    root,
++                    id,
++                    cheats.unwrap_or(&[]),
++                    pad_name,
++                    &mut actions,
+                 );
 -
 -
 -                ui.separator();
@@ -3248,7 +5204,15 @@ index d3478f8..f80a4e2 100644
          }
          actions
      }
-@@ -1005,13 +759,13 @@ impl Menus {
+@@ -878,7 +632,6 @@ impl Menus {
+                 own(ui, &mut game.hardware_rasterizer, &general.hardware_rasterizer, rasterizer);
+                 own(ui, &mut game.resolution, &general.resolution, resolution);
+                 own(ui, &mut game.texture_packs, &general.texture_packs, texture_packs);
+-                own(ui, &mut game.frame_interpolation, &general.frame_interpolation, interpolation);
+                 own(ui, &mut game.scale, &general.scale, window_scale);
+                 own(ui, &mut game.layout, &general.layout, screens);
+                 own(ui, &mut game.orientation, &general.orientation, rotation);
+@@ -1005,13 +758,13 @@ impl Menus {
      }
  }
  
@@ -3266,7 +5230,7 @@ index d3478f8..f80a4e2 100644
              *own = ticked.then(|| general.clone());
          }
          let mut value = own.clone().unwrap_or_else(|| general.clone());
-@@ -1022,8 +776,21 @@ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl
+@@ -1022,8 +775,21 @@ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl
      });
  }
  
@@ -3289,23 +5253,22 @@ index d3478f8..f80a4e2 100644
  }
  
  fn resolution(ui: &mut egui::Ui, value: &mut u32) {
-@@ -1032,13 +799,11 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
+@@ -1032,13 +798,7 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
  }
  
  fn texture_packs(ui: &mut egui::Ui, value: &mut bool) {
 -    ui.checkbox(value, "Texture packs")
 -        .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
+-}
+-
+-fn interpolation(ui: &mut egui::Ui, value: &mut bool) {
+-    ui.checkbox(value, "Frame interpolation")
+-        .on_hover_text("A game at 30 frames a second gets a picture drawn in between each two of its own, with everything halfway between where it was in both, so it moves at 60. The screens show a 60th of a second late. It takes the 3D drawn on the GPU and the Vulkan presenter.");
 +    arrow_toggle(ui, "Texture packs", value);
  }
  
- fn interpolation(ui: &mut egui::Ui, value: &mut bool) {
--    ui.checkbox(value, "Frame interpolation")
--        .on_hover_text("A game at 30 frames a second gets a picture drawn in between each two of its own, with everything halfway between where it was in both, so it moves at 60. The screens show a 60th of a second late. It takes the 3D drawn on the GPU and the Vulkan presenter.");
-+    arrow_toggle(ui, "Frame interpolation", value);
- }
- 
  fn window_scale(ui: &mut egui::Ui, value: &mut u32) {
-@@ -1074,7 +839,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -1074,7 +834,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
  }
  
  fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
@@ -3314,7 +5277,7 @@ index d3478f8..f80a4e2 100644
  }
  
  fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
-@@ -1119,8 +884,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
+@@ -1119,8 +879,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
  
  /// what runs the game's code
  fn code(ui: &mut egui::Ui, recompiled: &mut bool) {
@@ -3325,7 +5288,7 @@ index d3478f8..f80a4e2 100644
  }
  
  /// a line a GameOverlay keeps over the game, in the bottom right corner
-@@ -1136,6 +901,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
+@@ -1136,6 +896,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
  }
  
  /// the games that aren't recompiling or waiting to, each once, the same game being in the folder twice as a .3ds and a .cci say
@@ -3333,7 +5296,7 @@ index d3478f8..f80a4e2 100644
  fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -> Vec<Wanted> {
      let busy = |id: u64| waiting.iter().any(|wanted| wanted.program_id == id) || jobs.iter().any(|job| job.program_id == id && !job.stage().finished());
      let mut idle: Vec<Wanted> = Vec::new();
-@@ -1155,6 +921,7 @@ fn progress(ui: &mut egui::Ui, job: &Job) {
+@@ -1155,6 +916,7 @@ fn progress(ui: &mut egui::Ui, job: &Job) {
          Stage::Generating => "finding the code".to_owned(),
          Stage::Compiling { done, total } => format!("compiling {done} of {total}"),
          Stage::Installing => "installing".to_owned(),
@@ -3341,7 +5304,7 @@ index d3478f8..f80a4e2 100644
          Stage::Done => "done".to_owned(),
          Stage::Failed(error) => format!("failed, {error}"),
      };
-@@ -1212,7 +979,7 @@ mod tests {
+@@ -1212,7 +974,7 @@ mod tests {
          for _ in 0..3 {
              let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
              ctx.run_ui(input, |ui| {
@@ -3450,7 +5413,7 @@ index becb927..b3d83c9 100644
      let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
      for line in &sink.recent {
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..fda05b9 100644
+index 5f8d429..de36526 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -20,16 +20,19 @@ pub enum Renderer {
@@ -3551,7 +5514,15 @@ index 5f8d429..fda05b9 100644
          }
      }
  }
-@@ -524,6 +539,17 @@ pub struct GameSettings {
+@@ -502,7 +517,6 @@ pub struct GameSettings {
+     pub hardware_rasterizer: Option<bool>,
+     pub resolution: Option<u32>,
+     pub texture_packs: Option<bool>,
+-    pub frame_interpolation: Option<bool>,
+     pub scale: Option<u32>,
+     #[serde(deserialize_with = "or_default")]
+     pub layout: Option<Screens>,
+@@ -524,6 +538,17 @@ pub struct GameSettings {
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
  #[serde(default)]
  pub struct Settings {
@@ -3569,18 +5540,26 @@ index 5f8d429..fda05b9 100644
      /// the folder the library lists games from
      pub games: Option<PathBuf>,
      /// the console's system language, titles pick their localized text and files by it
-@@ -602,10 +628,21 @@ impl Default for Settings {
+@@ -537,8 +562,6 @@ pub struct Settings {
+     pub resolution: u32,
+     /// draw the texture packs put in games' mods folders
+     pub texture_packs: bool,
+-    /// draw a picture in between each two of a game at 30 fps
+-    pub frame_interpolation: bool,
+     /// run a game's recompiled code when it has some, instead of interpreting everything
+     pub recompiled: bool,
+     /// window size, times the console's
+@@ -602,10 +625,20 @@ impl Default for Settings {
              hardware_rasterizer: true,
              resolution: 3,
              texture_packs: true,
 -            frame_interpolation: false,
-+            frame_interpolation: true,
              recompiled: true,
              scale: 2,
 -            layout: Screens::Stacked,
 +            layout: Screens::TopOnly,
 +            dock: Screens::LargeTop,
-+            display_hz: 60,
++            display_hz: 0,
 +            fullscreen: false,
 +            screen_mode_set: false,
 +            bg_input: false,
@@ -3593,7 +5572,7 @@ index 5f8d429..fda05b9 100644
              orientation: Orientation::North,
              filter: Filter::Smooth,
              integer_scale: false,
-@@ -615,7 +652,7 @@ impl Default for Settings {
+@@ -615,7 +648,7 @@ impl Default for Settings {
              swap_eyes: false,
              volume: 1.0,
              mute: false,
@@ -3602,7 +5581,15 @@ index 5f8d429..fda05b9 100644
              background: None,
              background_opacity: 0.35,
              keys: Keys::default(),
-@@ -703,7 +740,15 @@ impl Settings {
+@@ -651,7 +684,6 @@ impl GameSettings {
+         settings.hardware_rasterizer = self.hardware_rasterizer.unwrap_or(settings.hardware_rasterizer);
+         settings.resolution = self.resolution.unwrap_or(settings.resolution);
+         settings.texture_packs = self.texture_packs.unwrap_or(settings.texture_packs);
+-        settings.frame_interpolation = self.frame_interpolation.unwrap_or(settings.frame_interpolation);
+         settings.scale = self.scale.unwrap_or(settings.scale);
+         settings.layout = self.layout.unwrap_or(settings.layout);
+         settings.orientation = self.orientation.unwrap_or(settings.orientation);
+@@ -703,7 +735,14 @@ impl Settings {
      pub fn load() -> Settings {
          let Some(path) = path() else { return Settings::default() };
          match std::fs::read_to_string(&path) {
@@ -3612,14 +5599,13 @@ index 5f8d429..fda05b9 100644
 +                if !text.lines().any(|line| line.starts_with("display_hz =")) && s.layout == Screens::Stacked {
 +                    s.layout = Screens::TopOnly;
 +                    s.show_fps = true;
-+                    s.frame_interpolation = true;
 +                }
 +                s
 +            }).unwrap_or_else(|error| {
                  // kept aside, the next save would write over it
                  let aside = path.with_extension("toml.bad");
                  let _ = std::fs::copy(&path, &aside);
-@@ -732,17 +777,17 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
+@@ -732,17 +771,17 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
      std::fs::write(path, text)
  }
  
@@ -3647,7 +5633,7 @@ index 5f8d429..fda05b9 100644
  }
  
  #[cfg(test)]
-@@ -774,7 +819,7 @@ mod tests {
+@@ -774,7 +813,7 @@ mod tests {
          assert_eq!(settings.keys.a, KeyCode::KeyK);
          assert_eq!(settings.keys.b, Keys::default().b);
          assert_eq!(settings.scale, 2);
