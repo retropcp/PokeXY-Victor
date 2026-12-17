@@ -238,6 +238,8 @@ impl Menus {
                     "Compilation failed · see Logs in About".to_owned()
                 } else if ready {
                     "All set · game files checked · game code built".to_owned()
+                } else if game.is_some_and(|g| verified(g) && g.recompiled && g.outdated) {
+                    "The game code needs a rebuild".to_owned()
                 } else if game.is_some_and(verified) {
                     "Game files checked · ready to compile".to_owned()
                 } else {

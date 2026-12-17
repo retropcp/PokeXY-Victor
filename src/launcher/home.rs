@@ -47,14 +47,24 @@ impl Canvas<'_> {
         }
 
         if busy {
-            self.page_title(x, 104., "FIRST TIME · ONLY ONCE", "Getting the game ready");
+            let is_rebuild = !copying && game.is_some_and(|g| g.recompiled && g.outdated);
+            self.page_title(
+                x,
+                104.,
+                if is_rebuild { "AFTER AN UPDATE · ONLY CHANGED CODE" } else { "FIRST TIME · ONLY ONCE" },
+                if is_rebuild { "Rebuilding game code" } else { "Getting the game ready" },
+            );
             self.text_wrapped(
                 x,
                 194.,
                 w,
                 16.,
                 SOFT,
-                "Your game files are copied and the game's code is compiled for your processor. You can leave this window open and do something else.",
+                if is_rebuild {
+                    "Compiling only the game code that changed since the last build. Unchanged objects are reused automatically."
+                } else {
+                    "Your game files are copied and the game's code is compiled for your processor. You can leave this window open and do something else."
+                },
             );
 
             let (frac, step_idx, now_text) = if let Some(SetupPhase::Copying { done, total }) = setup_phase {
@@ -152,14 +162,29 @@ impl Canvas<'_> {
 
         if !ready || menus.changing_folder {
             let need_compile = valid && game.is_some() && !menus.changing_folder;
+            let is_rebuild = need_compile && game.is_some_and(|g| g.recompiled && g.outdated);
             self.page_title(
                 x,
                 104.,
-                if need_compile { "ALMOST READY" } else { "SET UP" },
-                if need_compile { "Compile the game code" } else { "Let's set the game up" },
+                if is_rebuild {
+                    "AFTER AN UPDATE"
+                } else if need_compile {
+                    "ALMOST READY"
+                } else {
+                    "SET UP"
+                },
+                if is_rebuild {
+                    "The game code needs a rebuild"
+                } else if need_compile {
+                    "Compile the game code"
+                } else {
+                    "Let's set the game up"
+                },
             );
 
-            let what = if need_compile {
+            let what = if is_rebuild {
+                "This version of PokeXY-Victor changed how the game code runs or builds. Your game files are already here: only the changed code is compiled again."
+            } else if need_compile {
                 "Your game files are already in the extracted folder. Compile the game's native code locally with Zig to play."
             } else {
                 "Choose the folder with your own copy of Pokémon X or Pokémon Y:\n· decrypted base game (.3ds, .cci, .cxi, or .cia);\n· matching decrypted v1.5 update (.cia).\nYou can also drop the folder on this window. Files are copied into extracted next to PokeXY-Victor."
@@ -195,7 +220,13 @@ impl Canvas<'_> {
             };
 
             let can_go = if need_compile { true } else { menus.setup_source.is_some() };
-            let setup_lbl = if need_compile { "Compile game" } else { "Set up the game" };
+            let setup_lbl = if is_rebuild {
+                "Compile now"
+            } else if need_compile {
+                "Compile game"
+            } else {
+                "Set up the game"
+            };
             let setup_w = self.measure(16.5, setup_lbl) + 64.;
             if self.button_ex(x, btn_y, setup_w, 54., setup_lbl, Glyph::Play, BtnKind::Primary, can_go) {
                 if need_compile {

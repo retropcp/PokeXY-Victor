@@ -1,7 +1,9 @@
-// Objects are local to this title. A stamp covers the compiler, build profile,
-// every generated header, the translation unit and the finished object.
+// Objects are local to this title. A stamp covers the compiler, flags, build profile,
+// the translation unit's included headers, the translation unit itself, and the finished object.
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 
 /// Keep Zig's intermediate files beside the native objects, including JIT links.
 pub fn zig_cache(command: &mut Command) {
@@ -14,7 +16,8 @@ pub fn zig_cache(command: &mut Command) {
 
 struct Cache {
     dir: PathBuf,
-    key: Option<Vec<u8>>,
+    base_key: Option<Vec<u8>>,
+    headers: BTreeMap<String, Vec<u8>>,
     title_include: Option<String>,
 }
 
@@ -28,21 +31,36 @@ fn digest(file: &Path) -> std::io::Result<Vec<u8>> {
 impl Cache {
     fn new(dir: &Path, compiler: &Compiler) -> Self {
         let quick = dir.join("quick");
-        let fingerprint = || -> std::io::Result<Vec<u8>> {
+        let setup = || -> std::io::Result<(Vec<u8>, BTreeMap<String, Vec<u8>>)> {
             fs::create_dir_all(&quick)?;
             let mut hash = Sha256::new();
-            hash.update(b"victor-quick-1");
+            hash.update(b"victor-quick-2");
             hash.update(digest(&compiler.program)?);
-            let mut headers = fs::read_dir(dir)?.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>,_>>()?;
-            headers.sort();
-            for header in headers.iter().filter(|p| p.extension().is_some_and(|s| s == "h")) {
-                hash.update(header.file_name().unwrap().as_encoded_bytes());
-                hash.update(digest(header)?);
+            for flag in FLAGS {
+                hash.update(flag.as_bytes());
+                hash.update([0]);
             }
-            Ok(hash.finalize().to_vec())
+            let mut headers = BTreeMap::new();
+            let mut entries = fs::read_dir(dir)?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<Result<Vec<_>, _>>()?;
+            entries.sort();
+            for path in entries.iter().filter(|p| p.extension().is_some_and(|s| s == "h")) {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    headers.insert(name.to_owned(), digest(path)?);
+                }
+            }
+            Ok((hash.finalize().to_vec(), headers))
         };
-        let key = if compiler.leading == ["cc"] { fingerprint().ok() } else { None };
-        Self { dir: quick, key, title_include: Self::title_header(dir) }
+        let (base_key, headers) = if compiler.leading == ["cc"] {
+            match setup() {
+                Ok((k, h)) => (Some(k), h),
+                Err(_) => (None, BTreeMap::new()),
+            }
+        } else {
+            (None, BTreeMap::new())
+        };
+        Self { dir: quick, base_key, headers, title_include: Self::title_header(dir) }
     }
 
     // Module numbering depends on the ROM and update. Identify the title
@@ -62,7 +80,6 @@ impl Cache {
     }
 
     fn optimize(&self, path: &Path) -> bool {
-        use std::io::Read;
         let Some(include) = &self.title_include else { return false };
         let mut header = [0u8; 200];
         fs::File::open(path).and_then(|mut f| f.read(&mut header))
@@ -70,17 +87,41 @@ impl Cache {
     }
 
     fn object(&self, path: &Path) -> PathBuf {
-        if self.key.is_some() && path.parent() == self.dir.parent() {
+        if self.base_key.is_some() && path.parent() == self.dir.parent() {
             self.dir.join(path.file_name().unwrap()).with_extension("o")
         } else { path.with_extension("o") }
     }
 
     fn signature(&self, path: &Path, optimize: bool) -> Option<Vec<u8>> {
         if path.parent() != self.dir.parent() { return None; }
+        let base_key = self.base_key.as_ref()?;
+        let source = fs::read(path).ok()?;
         let mut hash = Sha256::new();
-        hash.update(self.key.as_ref()?);
+        hash.update(base_key);
         if optimize { hash.update(b"title-O2-v1"); }
-        hash.update(digest(path).ok()?);
+
+        // Only fold headers actually included by this translation unit so changing
+        // one module header only recompiles units referencing it.
+        let mut included = BTreeSet::new();
+        let text = String::from_utf8_lossy(&source);
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("#include \"") {
+                if let Some((name, _)) = rest.split_once('"') {
+                    included.insert(name);
+                }
+            }
+        }
+        for name in included {
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            if let Some(hd) = self.headers.get(name) {
+                hash.update(hd);
+            } else if let Ok(hd) = digest(&self.dir.parent()?.join(name)) {
+                hash.update(hd);
+            }
+        }
+        hash.update(Sha256::digest(&source));
         Some(hash.finalize().to_vec())
     }
 
