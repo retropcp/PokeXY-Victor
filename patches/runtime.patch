@@ -25,7 +25,7 @@ index 5ac7cc7..910536b 100644
              text.push_str(&format!("{address:08X}\n"));
          }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..5e35278 100644
+index 5f4504b..659af8b 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,9 +15,11 @@ pub mod microphone;
@@ -95,17 +95,13 @@ index 5f4504b..5e35278 100644
              interpreted_instructions: 0,
              recompiled_instructions: 0,
          }
-@@ -322,6 +335,20 @@ impl System {
+@@ -322,6 +335,16 @@ impl System {
  
      // the run loop
  
-+    /// Cycles between LCD VBlank / frame boundaries (`CYCLES_PER_FRAME`, or half for native 120 FPS).
++    /// Cycles between LCD VBlank / frame boundaries.
 +    pub fn frame_cycles(&self) -> u64 {
-+        if xy_patch::is_native_120(self) {
-+            CYCLES_PER_FRAME / 2
-+        } else {
-+            CYCLES_PER_FRAME
-+        }
++        CYCLES_PER_FRAME
 +    }
 +
 +    /// Updates `target_fps` and `smooth_turns` live while the game is running.
@@ -116,7 +112,7 @@ index 5f4504b..5e35278 100644
      /// runs one frame of emulation
      pub fn run_frame(&mut self) -> FrameOutcome {
          // HID samples its inputs on its own, pressed or not
-@@ -339,7 +366,7 @@ impl System {
+@@ -339,7 +362,7 @@ impl System {
                  StepOutcome::Faulted => return FrameOutcome::Faulted,
              }
          }
@@ -125,7 +121,7 @@ index 5f4504b..5e35278 100644
          self.end_frame();
          FrameOutcome::Completed
      }
-@@ -355,7 +382,7 @@ impl System {
+@@ -355,7 +378,7 @@ impl System {
  
          // fire the end of frame work on time even when a tool is stepping, else a title waiting on vblank never wakes
          if self.cpu.cycles >= self.next_frame_boundary {
@@ -134,7 +130,7 @@ index 5f4504b..5e35278 100644
              self.end_frame();
          }
          if self.cpu.cycles >= self.next_audio_frame {
-@@ -369,7 +396,7 @@ impl System {
+@@ -369,7 +392,7 @@ impl System {
  
          if self.kernel.current_thread.is_none() {
              // everything's blocked
@@ -143,7 +139,7 @@ index 5f4504b..5e35278 100644
              // an audio thread waits on the DSP's interrupt, which only fires at an audio frame boundary, skipping one would lose it
              if self.services.dsp.running {
                  limit = limit.min(self.next_audio_frame);
-@@ -437,24 +464,10 @@ impl System {
+@@ -437,24 +460,10 @@ impl System {
                  exit
              }
              None => {
@@ -172,7 +168,7 @@ index 5f4504b..5e35278 100644
              }
          };
          if exit.is_some() {
-@@ -501,9 +514,16 @@ impl System {
+@@ -501,9 +510,16 @@ impl System {
      /// runs recompiled code from the pc to the next thing the scheduler must look at, when the lib has code there
      /// its return stands in for what one interpreted step would give
      fn run_recompiled(&mut self, deadline: Option<u64>) -> Option<Option<Exit>> {
@@ -192,7 +188,7 @@ index 5f4504b..5e35278 100644
          }
          let Some((budget, event, limit)) = self.recompiled_budget(deadline) else {
              return Some(None);
-@@ -519,11 +539,17 @@ impl System {
+@@ -519,11 +535,17 @@ impl System {
              self.kernel.reschedule_pending = true;
          }
          if (ran == 0 && matches!(stop, recompiled::Stop::Left)) || matches!(stop, recompiled::Stop::Declined) {
@@ -214,7 +210,7 @@ index 5f4504b..5e35278 100644
          }
          Some(match stop {
              recompiled::Stop::Svc(number) => Some(Exit::Supervisor(number)),
-@@ -954,8 +980,16 @@ impl System {
+@@ -954,8 +976,16 @@ impl System {
  
          // grab any buffer swap the game queued straight in GSP shared memory b4 the LCDs latch whatever's configured
          services::gsp::refresh(self);
@@ -232,7 +228,7 @@ index 5f4504b..5e35278 100644
          }
  
          // both LCDs finish scanning out, in that order
-@@ -969,7 +1003,7 @@ impl System {
+@@ -969,7 +999,7 @@ impl System {
      /// from the previous frame's draws and this one's (see zakuro_gpu's interpolation)
      /// it goes up at the refresh the title set its picture, the title's own at the next (a refresh late) so each gets one refresh
      /// a title at full rate or slower shows its own right away and nothing gets drawn in between
@@ -241,7 +237,7 @@ index 5f4504b..5e35278 100644
          let pacing = &mut self.pacing;
          pacing.refreshes += 1;
          pacing.between = false;
-@@ -985,13 +1019,16 @@ impl System {
+@@ -985,13 +1015,16 @@ impl System {
          let gap = pacing.refreshes - pacing.new_at;
          pacing.new_at = pacing.refreshes;
          pacing.last = top;
@@ -260,7 +256,7 @@ index 5f4504b..5e35278 100644
      }
  
      /// draws an in between picture for every two of the title's from now on (when it draws every other refresh, see pace), or stops
-@@ -1006,6 +1043,8 @@ impl System {
+@@ -1006,6 +1039,8 @@ impl System {
          self.pacing.matches
      }
  
@@ -269,7 +265,7 @@ index 5f4504b..5e35278 100644
      /// do the screens show in between pictures this refresh
      pub fn shows_between(&self) -> bool {
          self.pacing.between
-@@ -1600,6 +1639,62 @@ mod tests {
+@@ -1600,6 +1635,62 @@ mod tests {
          waiter_gets_it(&mut system, threads);
      }
  
@@ -333,7 +329,7 @@ index 5f4504b..5e35278 100644
      fn one_spinning_thread(system: &mut System) -> ThreadId {
          one_thread_running(system, &[0xEAFF_FFFE])
 diff --git a/crates/zakuro-core/src/loader.rs b/crates/zakuro-core/src/loader.rs
-index b06a27c..e73f74b 100644
+index b06a27c..d2f63f9 100644
 --- a/crates/zakuro-core/src/loader.rs
 +++ b/crates/zakuro-core/src/loader.rs
 @@ -114,6 +114,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
@@ -403,18 +399,7 @@ index b06a27c..e73f74b 100644
          }
      }
  
-@@ -202,7 +203,9 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
-             Err(error) => log::warn!("{error}, drawing in software"),
-         }
-     }
--    if system.config.interpolate {
-+    if system.config.interpolate
-+        && !(crate::xy_patch::is_pokemon_xy_id(title.program_id()) && system.config.target_fps > 30)
-+    {
-         match system.set_interpolation(true) {
-             true => log::info!("frame interpolation on"),
-             false => log::warn!("frame interpolation takes the 3D drawn on the GPU and shown with Vulkan, it is off"),
-@@ -229,7 +232,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -229,7 +230,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
  /// the game carries on from where it was, an error says why it can't
  pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<(), String> {
      if system.config.linked.is_some() || !system.config.find_recompiled {
@@ -423,7 +408,7 @@ index b06a27c..e73f74b 100644
      }
      let title = system.title.as_ref().ok_or("no game is running")?;
      let text = exheader_text(title);
-@@ -249,7 +252,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
+@@ -249,7 +250,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
      log::info!("running recompiled code from {} from here on, {}", path.display(), library.describe());
      let stale = library.check(&mut system.memory);
      if stale > 0 {
@@ -432,7 +417,7 @@ index b06a27c..e73f74b 100644
      }
      for module in &system.cro.modules {
          library.place(&module.name, module.base, &mut system.memory);
-@@ -273,7 +276,7 @@ fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
+@@ -273,7 +274,7 @@ fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
      let found = recomp_abi::installed(title.program_id());
      if found.is_none() {
          log::info!(
@@ -442,18 +427,39 @@ index b06a27c..e73f74b 100644
          );
      }
 diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
-index 514e86f..309d6bf 100644
+index 514e86f..8ce3f91 100644
 --- a/crates/zakuro-core/src/recompiled.rs
 +++ b/crates/zakuro-core/src/recompiled.rs
-@@ -39,6 +39,7 @@ pub struct Library {
+@@ -39,6 +39,8 @@ pub struct Library {
      release_at: Cell<u32>,
      /// code found for addrs lately, each in a slot its addr picks
      /// a jump thru a reg looks its target up, otherwise that's a search thru every func
 +    pub(crate) pages: crate::jit::Pages,
++    native_hook: Cell<Option<(u32, Code)>>,
      found: Box<[Found]>,
  }
  
-@@ -236,24 +237,18 @@ unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
+@@ -66,6 +68,19 @@ pub enum Stop {
+     Declined,
+ }
+ 
++/// Returns `(&mut System, current_cycle_count)` from a running `Library::run` callback.
++///
++/// # Safety
++///
++/// `ctx` must come from an active `Library::run` execution where `ctx.user` points to `Machine`.
++pub(crate) unsafe fn hook_context<'a>(ctx: *mut Context) -> (&'a mut System, u64) {
++    unsafe {
++        let m = machine(ctx);
++        let ran = m.budget.saturating_sub((*ctx).budget).max(0) as u64;
++        (&mut *m.system, m.cycles + ran)
++    }
++}
++
+ /// what the callbacks reach thru the context
+ struct Machine<'a> {
+     /// the system the code runs in, the lib's out of it meanwhile
+@@ -236,24 +251,18 @@ unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
      unsafe { memory(ctx).write32(address, value) }
  }
  
@@ -487,24 +493,40 @@ index 514e86f..309d6bf 100644
      }
  }
  
-@@ -450,6 +445,7 @@ impl Library {
+@@ -450,10 +459,18 @@ impl Library {
              tick_at: Cell::new(recomp_abi::NO_TICKS),
              wait_at: Cell::new(recomp_abi::NO_TICKS),
              release_at: Cell::new(recomp_abi::NO_TICKS),
 +            pages: Default::default(),
++            native_hook: Cell::new(None),
              found: Library::nothing_found(),
          }
      }
-@@ -490,7 +486,7 @@ impl Library {
+ 
++    /// Registers or clears a single native Rust hook function in `Library::lookup`.
++    pub(crate) fn set_native_hook(&mut self, hook: Option<(u32, Code)>) {
++        self.native_hook.set(hook);
++        self.found = Library::nothing_found();
++    }
++
+     /// every found slot empty, w/ an addr no code starts at in each
+     fn nothing_found() -> Box<[Found]> {
+         (0..FOUND).map(|_| Cell::new((u32::MAX, None))).collect()
+@@ -490,7 +507,12 @@ impl Library {
          match slot.get() {
              (seen, code) if seen == address => code,
              _ => {
 -                let code = self.code.lookup(address);
-+                let code = self.code.lookup(address).or_else(|| self.pages.lookup(address));
++                let code = self
++                    .native_hook
++                    .get()
++                    .and_then(|(hook_addr, hook_fn)| (hook_addr == address).then_some(hook_fn))
++                    .or_else(|| self.code.lookup(address))
++                    .or_else(|| self.pages.lookup(address));
                  slot.set((address, code));
                  code
              }
-@@ -501,9 +497,15 @@ impl Library {
+@@ -501,9 +523,15 @@ impl Library {
          self.lookup(address).is_some()
      }
  
@@ -522,7 +544,7 @@ index 514e86f..309d6bf 100644
          let stale = self.code.check(0, 0, |address, bytes| memory.read_bytes(address, bytes));
          self.found = Library::nothing_found();
          stale
-@@ -511,6 +513,8 @@ impl Library {
+@@ -511,6 +539,8 @@ impl Library {
  
      /// tells module name's code where the title loaded it (0 on unload) and checks its code once it's in memory
      pub fn place(&mut self, name: &str, base: u32, memory: &mut Memory) {
@@ -531,7 +553,7 @@ index 514e86f..309d6bf 100644
          let Some(index) = self.code.module_index(name) else { return };
          self.code.place(index, base);
          // what was found b4 may have moved or gone
-@@ -521,7 +525,7 @@ impl Library {
+@@ -521,7 +551,7 @@ impl Library {
          log::info!("recompiled code for {name} runs at 0x{base:08X}");
          let stale = self.code.check(index + 1, base, |address, bytes| memory.read_bytes(address, bytes));
          if stale > 0 {
@@ -540,7 +562,7 @@ index 514e86f..309d6bf 100644
          }
      }
  
-@@ -958,24 +962,11 @@ impl Bus for SideBus<'_> {
+@@ -958,24 +988,11 @@ impl Bus for SideBus<'_> {
      }
  }
  
@@ -570,7 +592,7 @@ index 514e86f..309d6bf 100644
  }
  
 diff --git a/crates/zakuro-core/src/services/ldr_ro.rs b/crates/zakuro-core/src/services/ldr_ro.rs
-index d27e178..a620422 100644
+index d27e178..253572b 100644
 --- a/crates/zakuro-core/src/services/ldr_ro.rs
 +++ b/crates/zakuro-core/src/services/ldr_ro.rs
 @@ -80,6 +80,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
@@ -584,6 +606,20 @@ index d27e178..a620422 100644
                      if let (Some(library), Some(module)) = (&mut system.recompiled, system.cro.modules.last()) {
                          library.place(&module.name, module.base, &mut system.memory);
                      }
+@@ -100,9 +104,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
+         UNLOAD_CRO => {
+             let address = buffer.get(&mut system.memory, 1);
+             let module = system.cro.modules.iter().find(|m| m.base == address);
++            let unloaded_name = module.map(|m| m.name.clone());
+             if let (Some(library), Some(module)) = (&mut system.recompiled, module) {
+                 library.place(&module.name, 0, &mut system.memory);
+             }
++            if let Some(name) = unloaded_name {
++                crate::xy_patch::on_cro_unload(system, &name);
++            }
+             system.cro.unload(&mut system.memory, address);
+             copy_out(system, address);
+             buffer.reply(&mut system.memory, id, &[]);
 diff --git a/crates/zakuro-core/src/state/mod.rs b/crates/zakuro-core/src/state/mod.rs
 index 50cfbc3..5d758f6 100644
 --- a/crates/zakuro-core/src/state/mod.rs
@@ -598,17 +634,23 @@ index 50cfbc3..5d758f6 100644
                  library.place(&module.name, module.base, &mut self.memory);
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..be67a0a
+index 0000000..105dadb
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,750 @@
-+//! Runtime code & data patches for Pokemon X and Y:
-+//! - True 60 FPS and 120 FPS execution at 1.0x gameplay/animation speed.
-+//! - Smooth TransformNode yaw transitions (eliminating cardinal/diagonal snap).
+@@ -0,0 +1,510 @@
++//! Runtime patches for Pokemon X and Y:
++//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
++//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
++//!   all title/intro/cutscene/audio timings remain authentic at 1.0x speed.
 +
++use std::f32::consts::{FRAC_PI_2, PI};
++
++use recomp_abi::{Context, EXIT_BUDGET, STOPPED};
 +use zakuro_common::memory_map::PAGE_SIZE;
 +use zakuro_common::VAddr;
++use zakuro_cpu::Bus;
 +
++use crate::kernel::thread::CPU_CLOCK_HZ;
 +use crate::memory::{Memory, MemoryRegion, MemoryState, Permission};
 +use crate::System;
 +
@@ -617,110 +659,41 @@ index 0000000..be67a0a
 +/// Pokemon Y title ID.
 +pub const PROGRAM_ID_Y: u64 = 0x0004_0000_0005_5E00;
 +
-+/// Virtual addresses mapped for our tiny immutable ARM code cave (`RX`)
-+/// and mutable control block + actor yaw cache (`RW`).
-+/// Chosen inside 0x01F0_0000 so ARM `bl` (+/-32 MiB) reaches directly from
-+/// both `code.bin` (0x0010_0000..) and dynamically loaded CROs (0x006A_0000..).
-+pub const CAVE_CODE_VA: VAddr = 0x01F0_0000;
-+pub const CAVE_DATA_VA: VAddr = 0x01F0_1000;
++/// Mapped dummy RX page holding `HOOK_SET_ROT_VA` so `Memory::is_mapped` stays valid
++/// on preemption or budget exhaustion; `Library::lookup` serves `native_smooth_set_rot`
++/// directly without invoking Zig JIT compilation.
++pub const HOOK_CODE_VA: VAddr = 0x01F0_0000;
++pub const HOOK_SET_ROT_VA: VAddr = 0x01F0_0020;
 +
-+const ENTRY_FRAME_TICK: u32 = 0x00;
-+const ENTRY_GFL2_ANIM_STEP: u32 = 0x04;
-+const ENTRY_TIMER_DT: u32 = 0x08;
-+const ENTRY_GATE_INC_R2: u32 = 0x0C;
-+const ENTRY_GATE_INC_R0: u32 = 0x10;
-+const ENTRY_GATE_DEC_R0: u32 = 0x14;
-+const ENTRY_SCALE_ANALOG_S1: u32 = 0x18;
-+const ENTRY_SCALE_VEL_S1: u32 = 0x1C;
-+const ENTRY_SMOOTH_SET_ROT: u32 = 0x20;
-+const ENTRY_SCALE_ANIM_S17: u32 = 0x24;
++/// Maximum angular turn rate in rad/s (~716 deg/s: ~125ms per 90 deg, ~250ms per 180 deg).
++/// At 30 FPS this steps ~0.417 rad/frame, staying below `zakuro-gpu`'s `JUMP = 0.5` threshold
++/// so GPU frame interpolation smoothly interpolates character turns to 60 FPS as well.
++const TURN_RATE_RAD_PER_SEC: f32 = 12.5;
++const YAW_EPS: f32 = 0.05;
++const SAME_FRAME_CYCLES: u64 = 2_000_000;
++const STALE_ACTOR_CYCLES: u64 = 90_000_000;
++const ROT_CACHE_CAP: usize = 32;
 +
-+/// Offsets inside `CAVE_DATA_VA`.
-+const DATA_SCALE_F32: u32 = 0x00;
-+const DATA_FRAME_MASK: u32 = 0x04;
-+const DATA_SMOOTH_TURNS: u32 = 0x08;
-+const DATA_MAX_TURN_RAD: u32 = 0x0C;
-+const DATA_FRAME_COUNTER: u32 = 0x10;
-+const DATA_SET_ROT_ADDR: u32 = 0x14;
-+const DATA_FX_STEP_FN: u32 = 0x18;
-+const DATA_ROT_TABLE: u32 = 0x40;
-+const DATA_ROT_TABLE_BYTES: u32 = 32 * 16;
-+
-+/// Canonical turning angular speed (rad/s) for smooth yaw transitions (~770 deg/s).
-+const TURN_RATE_RAD_PER_SEC: f32 = 13.5;
-+
-+/// Canonical constant pools inside `DllField` used to re-scale cleanly without drift.
-+const SPEEDS1_ORIG: [f32; 10] = [4.5, 9.0, 18.0, 3.6, 3.0, 18.0 / 7.0, 1.5, 1.125, 0.5625, 6.0];
-+const SPEEDS2_ORIG: [f32; 3] = [2.25, 9.0 / 7.0, 3.375];
-+const CAM_LERP_ORIG: [f32; 3] = [0.06, 0.07, 0.03];
-+
-+/// Assembled ARMv6 + VFPv2 code cave (`scratch/xy_cave.S`, 1004 bytes).
-+#[rustfmt::skip]
-+const CAVE_WORDS: [u32; 251] = [
-+    0xEA000008, 0xEA000010, 0xEA000015, 0xEA00001A, 0xEA000022, 0xEA00002A, 0xEA000032, 0xEA000037,
-+    0xEA000042, 0xEA00003B, 0xE59FC018, 0xE59C1010, 0xE2811001, 0xE58C1010, 0xEDDC0A00, 0xEE200A20,
-+    0xE59CC018, 0xE12FFF1C, 0x01F01000, 0xED901A09, 0xE59FC008, 0xEDDC1A00, 0xEE211A21, 0xE12FFF1E,
-+    0x01F01000, 0xE59FC00C, 0xEDDC0A00, 0xEE200A20, 0xED901A02, 0xE12FFF1E, 0x01F01000, 0xE92D1008,
-+    0xE59FC014, 0xE59C3010, 0xE59CC004, 0xE113000C, 0x02822001, 0xE8BD1008, 0xE12FFF1E, 0x01F01000,
-+    0xE92D1008, 0xE59FC014, 0xE59C3010, 0xE59CC004, 0xE113000C, 0x02800001, 0xE8BD1008, 0xE12FFF1E,
-+    0x01F01000, 0xE92D1008, 0xE59FC014, 0xE59C3010, 0xE59CC004, 0xE113000C, 0x02400001, 0xE8BD1008,
-+    0xE12FFF1E, 0x01F01000, 0xEDD00A00, 0xE59FC008, 0xEDDC1A00, 0xEE600AA1, 0xE12FFF1E, 0x01F01000,
-+    0xEDD60A00, 0xE59FC008, 0xED9C1A00, 0xEE600A81, 0xE12FFF1E, 0x01F01000, 0xE59FC00C, 0xEDDC0A00,
-+    0xEE680AA0, 0xEE300A20, 0xE12FFF1E, 0x01F01000, 0xE59FC29C, 0xE59C2008, 0xE3520000, 0x059CC014,
-+    0x012FFF1C, 0xE92D407F, 0xED2D0B0A, 0xE1A04000, 0xE1A05001, 0xE1A0600C, 0xED950A00, 0xEDD50A01,
-+    0xED951A02, 0xEE701A41, 0xEEF01AE1, 0xED9F2A9A, 0xEEF41A42, 0xEEF1FA10, 0x6A000090, 0xCA00008F,
-+    0xEEF01AC0, 0xEEF41A42, 0xEEF1FA10, 0x6A00008B, 0xDA000008, 0xEDDF2A92, 0xEE313AE2, 0xEEB03AC3,
-+    0xEEB43A42, 0xEEF1FA10, 0x6A000084, 0xCA000083, 0xEE320AE0, 0xEA000000, 0xEEB00A60, 0xEDDF2A88,
-+    0xED9F3A88, 0xEEF13A62, 0xE3A0C004, 0xEEB40A62, 0xEEF1FA10, 0x6A000079, 0xDA000003, 0xEE300A43,
-+    0xE25CC001, 0x1AFFFFF8, 0xEA000074, 0xEEB40A63, 0xEEF1FA10, 0x6A000071, 0xAA000003, 0xEE300A03,
-+    0xE25CC001, 0x1AFFFFF8, 0xEA00006C, 0xE2860040, 0xE5962010, 0xE3A01000, 0xE1A03000, 0xE3A0C000,
-+    0xE3A05020, 0xE590E000, 0xE15E0004, 0x01A01000, 0x0A000010, 0xE35E0000, 0x0A000005, 0xE590E008,
-+    0xE042E00E, 0xE15E000C, 0x21A0C00E, 0x21A03000, 0xEA000001, 0xE3E0C000, 0xE1A03000, 0xE2800010,
-+    0xE2555001, 0x1AFFFFEE, 0xE5834000, 0xED830A01, 0xE5832008, 0xEA000051, 0xE591C008, 0xE042C00C,
-+    0xE35C0008, 0x9A000002, 0xED810A01, 0xE5812008, 0xEA00004A, 0xE5812008, 0xEDD10A01, 0xEE301A60,
-+    0xE3A0C004, 0xEEB41A62, 0xEEF1FA10, 0x6A000043, 0xDA000003, 0xEE311A43, 0xE25CC001, 0x1AFFFFF8,
-+    0xEA00003E, 0xEEB41A63, 0xEEF1FA10, 0x6A00003B, 0xAA000003, 0xEE311A03, 0xE25CC001, 0x1AFFFFF8,
-+    0xEA000036, 0xEDD61A03, 0xEEB41A61, 0xEEF1FA10, 0xCEB01A61, 0xEEB12A61, 0xEEB41A42, 0xEEF1FA10,
-+    0xBEB01A42, 0xEE700A81, 0xE3A0C004, 0xEEF40A62, 0xEEF1FA10, 0x6A000029, 0xDA000003, 0xEE700AC3,
-+    0xE25CC001, 0x1AFFFFF8, 0xEA000024, 0xEEF40A63, 0xEEF1FA10, 0x6A000021, 0xAA000003, 0xEE700A83,
-+    0xE25CC001, 0x1AFFFFF8, 0xEA00001C, 0xEDC10A01, 0xEEB02AE0, 0xEDDF4A21, 0xEEB42A64, 0xEEF1FA10,
-+    0xCA000003, 0xED9F3A1B, 0xEEF03A60, 0xED9F4A19, 0xEA000009, 0xEEB03A62, 0xEEB04A62, 0xEDDF4A15,
-+    0xEEF40A64, 0xEEF1FA10, 0xBA000001, 0xEE723AE0, 0xEA000001, 0xEEF14A62, 0xEE743AE0, 0xE24DD010,
-+    0xEC8D3A03, 0xE1A00004, 0xE1A0100D, 0xE596C014, 0xE12FFF3C, 0xE28DD010, 0xECBD0B0A, 0xE8BD807F,
-+    0xECBD0B0A, 0xE8BD407F, 0xE59FC004, 0xE59CC014, 0xE12FFF1C, 0x01F01000, 0x00000000, 0x3D4CCCCD,
-+    0x3FC90FDB, 0x40490FDB, 0x40C90FDB,
-+];
-+
-+/// Original word saved before overwriting a patched instruction or data word.
 +#[derive(Debug, Clone, Copy)]
 +struct SavedWord {
 +    addr: VAddr,
 +    orig: u32,
 +}
 +
-+/// Discovered patch locations for `code.bin` and `DllField`.
++#[derive(Debug, Clone, Copy)]
++struct RotActor {
++    node: VAddr,
++    cur_yaw: f32,
++    last_cycles: u64,
++}
++
++/// Discovered `SetRot` address, `DllField` PLT slot, and per-actor yaw state.
 +#[derive(Debug, Clone, Default)]
 +pub(crate) struct XyState {
-+    exe_hooked: bool,
-+    fps_mode_branch: Option<SavedWord>,
-+    fps_mode_reset: Option<SavedWord>,
-+    wait_pool: Option<(VAddr, VAddr)>,
-+    fx_step_site: Option<(SavedWord, VAddr)>,
-+    gfl2_anim_step: Option<SavedWord>,
-+    gfl2_s17_sites: Vec<SavedWord>,
-+    timer_dt_site: Option<SavedWord>,
 +    set_rot_addr: Option<VAddr>,
-+
 +    cro_base: Option<VAddr>,
 +    set_rot_plt: Option<SavedWord>,
-+    speeds1_addr: Option<VAddr>,
-+    speeds2_addr: Option<VAddr>,
-+    cam_lerps: Vec<VAddr>,
-+    inc_9f4: Option<SavedWord>,
-+    inc_f2: Option<SavedWord>,
-+    dec_6c: Option<SavedWord>,
-+    analog_dt: Option<SavedWord>,
-+    vel_dt: Option<SavedWord>,
++    rot_actors: Vec<RotActor>,
 +}
 +
 +pub fn is_pokemon_xy_id(program_id: u64) -> bool {
@@ -734,46 +707,20 @@ index 0000000..be67a0a
 +        .is_some_and(|title| is_pokemon_xy_id(title.program_id()))
 +}
 +
-+pub fn is_native_60_or_120(system: &System) -> bool {
-+    is_pokemon_xy(system) && system.config.target_fps > 30
++pub fn is_native_60_or_120(_system: &System) -> bool {
++    false
 +}
 +
-+pub fn is_native_120(system: &System) -> bool {
-+    is_pokemon_xy(system) && system.config.target_fps == 120
++pub fn is_native_120(_system: &System) -> bool {
++    false
 +}
 +
-+fn fps_params(target_fps: u32) -> (f32, u32, u32) {
-+    match target_fps {
-+        120 => (0.25, 3, 0x0000_208D),
-+        60 => (0.5, 1, 0x0000_411A),
-+        _ => (1.0, 0, 0x0000_411A),
++fn mapped_scan_len(memory: &Memory, base: VAddr, max_len: u32) -> u32 {
++    let mut len = 0u32;
++    while len < max_len && memory.is_readable(base + len, PAGE_SIZE) {
++        len += PAGE_SIZE;
 +    }
-+}
-+
-+/// Encodes an unconditional ARM `bl target` from `from` (or `None` if out of +/-32 MiB range).
-+pub fn encode_arm_bl(from: VAddr, target: VAddr) -> Option<u32> {
-+    let diff = (target as i64) - ((from as i64) + 8);
-+    if (diff & 3) != 0 {
-+        return None;
-+    }
-+    let imm24 = diff >> 2;
-+    if !(-(1 << 23)..(1 << 23)).contains(&imm24) {
-+        return None;
-+    }
-+    Some(0xEB00_0000 | ((imm24 as u32) & 0x00FF_FFFF))
-+}
-+
-+fn decode_arm_branch_target(at: VAddr, word: u32) -> Option<VAddr> {
-+    if (word & 0x0E00_0000) != 0x0A00_0000 {
-+        return None;
-+    }
-+    let raw = word & 0x00FF_FFFF;
-+    let signed = if (raw & 0x0080_0000) != 0 {
-+        (raw | 0xFF00_0000) as i32
-+    } else {
-+        raw as i32
-+    };
-+    Some(((at as i64) + 8 + (signed as i64) * 4) as VAddr)
++    len
 +}
 +
 +fn find_word_pattern(buf: &[u8], pattern: &[u32]) -> Vec<u32> {
@@ -805,353 +752,111 @@ index 0000000..be67a0a
 +}
 +
 +fn write_u32_if_changed(memory: &mut Memory, addr: VAddr, val: u32) -> bool {
-+    let cur = read_u32(memory, addr);
-+    if cur == val {
++    if read_u32(memory, addr) == val {
 +        return false;
 +    }
 +    memory.write32_privileged(addr, val)
 +}
 +
-+fn ensure_cave(system: &mut System) -> bool {
-+    let has_code = system.memory.is_readable(CAVE_CODE_VA, PAGE_SIZE);
-+    let has_data = system.memory.is_readable(CAVE_DATA_VA, PAGE_SIZE);
-+    if has_code && has_data {
++fn ensure_hook_page(system: &mut System) -> bool {
++    if system.memory.is_readable(HOOK_CODE_VA, PAGE_SIZE) {
 +        return true;
 +    }
-+    if has_code || has_data {
-+        log::warn!("xy_patch: partial cave mapping found, skipping");
++    if system.memory.mapping_at(HOOK_CODE_VA).is_some() {
++        log::warn!("xy_patch: hook address 0x{HOOK_CODE_VA:08X} already mapped by guest, skipping");
 +        return false;
 +    }
-+    if system.memory.mapping_at(CAVE_CODE_VA).is_some()
-+        || system.memory.mapping_at(CAVE_DATA_VA).is_some()
-+    {
-+        log::warn!("xy_patch: cave address already mapped by guest, skipping");
++    let Some(blk) = system.memory.phys.allocate(MemoryRegion::System, PAGE_SIZE) else {
++        log::warn!("xy_patch: failed to allocate FCRAM for hook page");
 +        return false;
++    };
++    let bx_lr = 0xE12F_FF1Eu32.to_le_bytes();
++    let mut page = [0u8; PAGE_SIZE as usize];
++    for chunk in page.chunks_exact_mut(4) {
++        chunk.copy_from_slice(&bx_lr);
 +    }
-+
-+    let Some(code_blk) = system.memory.phys.allocate(MemoryRegion::System, PAGE_SIZE) else {
-+        log::warn!("xy_patch: failed to allocate FCRAM for cave code");
-+        return false;
-+    };
-+    let Some(data_blk) = system.memory.phys.allocate(MemoryRegion::System, PAGE_SIZE) else {
-+        system.memory.phys.free(code_blk);
-+        log::warn!("xy_patch: failed to allocate FCRAM for cave data");
-+        return false;
-+    };
-+
-+    system.memory.zero_physical(code_blk.addr, PAGE_SIZE);
-+    system.memory.zero_physical(data_blk.addr, PAGE_SIZE);
-+    let code_bytes: Vec<u8> = CAVE_WORDS.iter().flat_map(|w| w.to_le_bytes()).collect();
-+    system.memory.write_physical(code_blk.addr, &code_bytes);
-+
++    system.memory.write_physical(blk.addr, &page);
 +    system.memory.map(
-+        CAVE_CODE_VA,
-+        code_blk.addr,
++        HOOK_CODE_VA,
++        blk.addr,
 +        PAGE_SIZE,
 +        Permission::RX,
-+        MemoryState::Locked,
-+    );
-+    system.memory.map(
-+        CAVE_DATA_VA,
-+        data_blk.addr,
-+        PAGE_SIZE,
-+        Permission::RW,
 +        MemoryState::Locked,
 +    );
 +    true
 +}
 +
-+fn scan_exe(memory: &mut Memory, base: VAddr, len: u32) -> Option<XyState> {
-+    if len == 0 {
++fn scan_exe(memory: &mut Memory, base: VAddr, max_len: u32) -> Option<XyState> {
++    let scan_len = mapped_scan_len(memory, base, max_len);
++    if scan_len < 16 {
 +        return None;
 +    }
-+    let buf = read_range(memory, base, len);
++    let buf = read_range(memory, base, scan_len);
 +    let mut state = XyState::default();
 +
-+    let pat_branch = [0xE5D4_000D, 0xE350_0000, 0x0A00_0004, 0xE5D4_000E];
-+    if let [off] = find_word_pattern(&buf, &pat_branch).as_slice() {
-+        let addr = base + *off + 8;
-+        state.fps_mode_branch = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_reset = [0xE12F_FF31, 0xE350_0002, 0x35C9_000C, 0x3A00_0003];
-+    if let [off] = find_word_pattern(&buf, &pat_reset).as_slice() {
-+        let addr = base + *off + 8;
-+        state.fps_mode_reset = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_wait = [0xE351_0000, 0x059F_7054, 0x159F_7054, 0xE5D0_01EC];
-+    if let [off] = find_word_pattern(&buf, &pat_wait).as_slice() {
-+        let ldr1 = base + *off + 4;
-+        let ldr2 = base + *off + 8;
-+        let imm1 = read_u32(memory, ldr1) & 0xFFF;
-+        let imm2 = read_u32(memory, ldr2) & 0xFFF;
-+        let pool1 = ldr1 + 8 + imm1;
-+        let pool2 = ldr2 + 8 + imm2;
-+        if read_u32(memory, pool1) == 0x0000_411A
-+            && read_u32(memory, pool2) == 0x0000_8235
-+        {
-+            state.wait_pool = Some((pool1, pool2));
-+        }
-+    }
-+
-+    let pat_fx = [0xED94_0A04, 0xE1A0_0006, 0xEE28_0A00];
-+    if let [off] = find_word_pattern(&buf, &pat_fx).as_slice() {
-+        let call_site = base + *off + 12;
-+        let orig = read_u32(memory, call_site);
-+        if let Some(target) = decode_arm_branch_target(call_site, orig) {
-+            state.fx_step_site = Some((SavedWord { addr: call_site, orig }, target));
-+        }
-+    }
-+
-+    let pat_anim = [0xED90_9A09, 0xEDD0_0A06, 0xED90_1A09, 0xEEB4_9A40];
-+    if let [off] = find_word_pattern(&buf, &pat_anim).as_slice() {
-+        let addr = base + *off + 8;
-+        state.gfl2_anim_step = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_s17 = [0xED96_0A19, 0xEE30_0A28, 0xED86_0A19];
-+    for off in find_word_pattern(&buf, &pat_s17) {
-+        let addr = base + off + 4;
-+        state.gfl2_s17_sites.push(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_timer = [0xED90_1A02, 0xE351_0000, 0x0A00_000C, 0xEE31_0A00];
-+    if let [off] = find_word_pattern(&buf, &pat_timer).as_slice() {
-+        let addr = base + *off;
-+        state.timer_dt_site = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
++    // TransformNode::SetRot(node_plus_8, const float[3]* euler)
 +    let pat_setrot = [0xE1C1_20D0, 0xE591_1008, 0xE580_1104, 0xE1C0_2FFC];
 +    if let [off] = find_word_pattern(&buf, &pat_setrot).as_slice() {
 +        state.set_rot_addr = Some(base + *off);
 +    }
-+
 +    log::info!(
-+        "xy_patch: exe scan fps_br={} fps_rst={} wait={} fx={} anim={} s17={} timer={} setrot={:?}",
-+        state.fps_mode_branch.is_some(),
-+        state.fps_mode_reset.is_some(),
-+        state.wait_pool.is_some(),
-+        state.fx_step_site.is_some(),
-+        state.gfl2_anim_step.is_some(),
-+        state.gfl2_s17_sites.len(),
-+        state.timer_dt_site.is_some(),
-+        state.set_rot_addr.map(|a| format!("0x{a:08X}")),
++        "xy_patch: exe scan setrot={}",
++        state
++            .set_rot_addr
++            .map_or_else(|| "none".to_owned(), |a| format!("0x{a:08X}"))
 +    );
 +    Some(state)
 +}
 +
 +fn scan_dll_field(memory: &mut Memory, state: &mut XyState, base: VAddr, size: u32) {
-+    let scan_len = size.min(0x0014_0000);
-+    if scan_len < 16 {
-+        return;
-+    }
-+    let buf = read_range(memory, base, scan_len);
-+
 +    state.cro_base = Some(base);
 +    state.set_rot_plt = None;
-+    state.speeds1_addr = None;
-+    state.speeds2_addr = None;
-+    state.cam_lerps.clear();
-+    state.inc_9f4 = None;
-+    state.inc_f2 = None;
-+    state.dec_6c = None;
-+    state.analog_dt = None;
-+    state.vel_dt = None;
++    state.rot_actors.clear();
 +
-+    if let Some(set_rot) = state.set_rot_addr {
-+        let plt_len = scan_len.min(0x4000) as usize;
-+        for off in find_word_pattern(&buf[..plt_len], &[0xE51F_F004, set_rot]) {
-+            let addr = base + off + 4;
-+            state.set_rot_plt = Some(SavedWord { addr, orig: set_rot });
++    let Some(set_rot) = state.set_rot_addr else {
++        return;
++    };
++    let plt_len = mapped_scan_len(memory, base, size.min(0x4000));
++    if plt_len < 8 {
++        return;
++    }
++    let buf = read_range(memory, base, plt_len);
++    for target in [set_rot, HOOK_SET_ROT_VA] {
++        if let [off, ..] = find_word_pattern(&buf, &[0xE51F_F004, target]).as_slice() {
++            state.set_rot_plt = Some(SavedWord {
++                addr: base + *off + 4,
++                orig: set_rot,
++            });
 +            break;
 +        }
 +    }
-+
-+    let pat_sp1 = [0x4090_0000, 0x4110_0000, 0x4190_0000, 0x4066_6666];
-+    if let [off] = find_word_pattern(&buf, &pat_sp1).as_slice() {
-+        state.speeds1_addr = Some(base + *off);
-+    }
-+
-+    let pat_sp2 = [0x0000_0000, 0x4010_0000, 0x3FA4_9249, 0x4058_0000];
-+    if let [off] = find_word_pattern(&buf, &pat_sp2).as_slice() {
-+        state.speeds2_addr = Some(base + *off + 4);
-+    }
-+
-+    let pat_cam = [0x3F06_0A92, 0x3E86_0A92, 0x3D75_C28F, 0x3D8F_5C29];
-+    for off in find_word_pattern(&buf, &pat_cam) {
-+        state.cam_lerps.push(base + off + 8);
-+    }
-+
-+    let pat_9f4 = [0xE594_29F4, 0xE282_2001, 0xE581_2000];
-+    if let [off] = find_word_pattern(&buf, &pat_9f4).as_slice() {
-+        let addr = base + *off + 4;
-+        state.inc_9f4 = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_f2 = [0xE5D4_00F2, 0xE280_0001, 0xE150_0001, 0x35C4_00F2];
-+    if let [off] = find_word_pattern(&buf, &pat_f2).as_slice() {
-+        let addr = base + *off + 4;
-+        state.inc_f2 = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_6c = [0xE594_006C, 0xE240_0001, 0xE350_0000, 0xE584_006C];
-+    if let [off] = find_word_pattern(&buf, &pat_6c).as_slice() {
-+        let addr = base + *off + 4;
-+        state.dec_6c = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_analog = [0xED94_0A14, 0xEDD0_0A00, 0xEE31_1A03, 0xEDD4_2A22, 0xEE20_0A20];
-+    if let [off] = find_word_pattern(&buf, &pat_analog).as_slice() {
-+        let addr = base + *off + 4;
-+        state.analog_dt = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
-+    let pat_vel = [0xEDD6_0A00, 0xE284_0064, 0xE1A0_100D, 0xEE20_0A20];
-+    if let [off] = find_word_pattern(&buf, &pat_vel).as_slice() {
-+        let addr = base + *off;
-+        state.vel_dt = Some(SavedWord { addr, orig: read_u32(memory, addr) });
-+    }
-+
 +    log::info!(
-+        "xy_patch: DllField at 0x{base:08X} plt={} sp1={} sp2={} cam={} 9f4={} f2={} 6c={} analog={} vel={}",
-+        state.set_rot_plt.is_some(),
-+        state.speeds1_addr.is_some(),
-+        state.speeds2_addr.is_some(),
-+        state.cam_lerps.len(),
-+        state.inc_9f4.is_some(),
-+        state.inc_f2.is_some(),
-+        state.dec_6c.is_some(),
-+        state.analog_dt.is_some(),
-+        state.vel_dt.is_some(),
++        "xy_patch: DllField at 0x{base:08X} set_rot_plt={}",
++        state.set_rot_plt.is_some()
 +    );
 +}
 +
-+fn sync_data_page(system: &mut System, state: &XyState, clear_rot_table: bool) {
-+    let target_fps = system.config.target_fps;
-+    let smooth = system.config.smooth_turns;
-+    let (scale, mask, _) = fps_params(target_fps);
-+    let max_turn_rad = TURN_RATE_RAD_PER_SEC * (scale / 30.0);
-+
-+    let m = &mut system.memory;
-+    let _ = write_u32_if_changed(m, CAVE_DATA_VA + DATA_SCALE_F32, scale.to_bits());
-+    let _ = write_u32_if_changed(m, CAVE_DATA_VA + DATA_FRAME_MASK, mask);
-+    let _ = write_u32_if_changed(m, CAVE_DATA_VA + DATA_SMOOTH_TURNS, smooth as u32);
-+    let _ = write_u32_if_changed(m, CAVE_DATA_VA + DATA_MAX_TURN_RAD, max_turn_rad.to_bits());
-+    if let Some(set_rot) = state.set_rot_addr {
-+        let _ = write_u32_if_changed(m, CAVE_DATA_VA + DATA_SET_ROT_ADDR, set_rot);
-+    }
-+    if let Some((_, fx_fn)) = state.fx_step_site {
-+        let _ = write_u32_if_changed(m, CAVE_DATA_VA + DATA_FX_STEP_FN, fx_fn);
-+    }
-+    if clear_rot_table {
-+        for off in (0..DATA_ROT_TABLE_BYTES).step_by(4) {
-+            m.write32_privileged(CAVE_DATA_VA + DATA_ROT_TABLE + off, 0);
++fn sync_hook(system: &mut System, state: &XyState) {
++    let want = system.config.smooth_turns
++        && state.cro_base.is_some()
++        && state.set_rot_plt.is_some();
++    if want && ensure_hook_page(system) {
++        if let Some(sw) = state.set_rot_plt {
++            let _ = write_u32_if_changed(&mut system.memory, sw.addr, HOOK_SET_ROT_VA);
 +        }
-+        let _ = write_u32_if_changed(m, CAVE_DATA_VA + DATA_FRAME_COUNTER, 0);
-+    }
-+}
-+
-+/// Applies current `target_fps` and `smooth_turns` patches to `code.bin`.
-+/// Returns `(exe_text_changed, cro_text_changed)`.
-+fn sync_code_and_cro_patches(system: &mut System, state: &mut XyState) -> (bool, bool) {
-+    let target_fps = system.config.target_fps;
-+    let fps_on = target_fps > 30;
-+    let smooth = system.config.smooth_turns;
-+    let (scale, _, wait_us) = fps_params(target_fps);
-+
-+    let mut exe_changed = false;
-+    let mut cro_changed = false;
-+    let m = &mut system.memory;
-+
-+    // 1. Exe frame rate lock + animations + timers
-+    if let Some(sw) = state.fps_mode_branch {
-+        let desired = if fps_on { 0xEA00_0004 } else { sw.orig };
-+        exe_changed |= write_u32_if_changed(m, sw.addr, desired);
-+    }
-+    if let Some(sw) = state.fps_mode_reset {
-+        let desired = if fps_on { 0x35C9_800C } else { sw.orig };
-+        exe_changed |= write_u32_if_changed(m, sw.addr, desired);
-+    }
-+    if let Some((pool1, pool2)) = state.wait_pool {
-+        let (d1, d2) = if fps_on { (wait_us, wait_us) } else { (0x0000_411A, 0x0000_8235) };
-+        exe_changed |= write_u32_if_changed(m, pool1, d1);
-+        exe_changed |= write_u32_if_changed(m, pool2, d2);
-+    }
-+    if let Some((sw, _)) = state.fx_step_site {
-+        // Hook frame_tick whenever either 60/120fps OR smooth turns is active so DATA_FRAME_COUNTER advances every frame.
-+        let active = fps_on || smooth;
-+        let desired = if active {
-+            encode_arm_bl(sw.addr, CAVE_CODE_VA + ENTRY_FRAME_TICK).unwrap_or(sw.orig)
-+        } else {
-+            sw.orig
-+        };
-+        exe_changed |= write_u32_if_changed(m, sw.addr, desired);
-+    }
-+    if let Some(sw) = state.gfl2_anim_step {
-+        let desired = if fps_on {
-+            encode_arm_bl(sw.addr, CAVE_CODE_VA + ENTRY_GFL2_ANIM_STEP).unwrap_or(sw.orig)
-+        } else {
-+            sw.orig
-+        };
-+        exe_changed |= write_u32_if_changed(m, sw.addr, desired);
-+    }
-+    for &sw in &state.gfl2_s17_sites {
-+        let desired = if fps_on {
-+            encode_arm_bl(sw.addr, CAVE_CODE_VA + ENTRY_SCALE_ANIM_S17).unwrap_or(sw.orig)
-+        } else {
-+            sw.orig
-+        };
-+        exe_changed |= write_u32_if_changed(m, sw.addr, desired);
-+    }
-+    if let Some(sw) = state.timer_dt_site {
-+        let desired = if fps_on {
-+            encode_arm_bl(sw.addr, CAVE_CODE_VA + ENTRY_TIMER_DT).unwrap_or(sw.orig)
-+        } else {
-+            sw.orig
-+        };
-+        exe_changed |= write_u32_if_changed(m, sw.addr, desired);
-+    }
-+
-+    // 2. DllField patches (smooth SetRot PLT + speeds + cam lerp + discrete step gates)
-+    if let Some(sw) = state.set_rot_plt {
-+        let desired = if smooth { CAVE_CODE_VA + ENTRY_SMOOTH_SET_ROT } else { sw.orig };
-+        cro_changed |= write_u32_if_changed(m, sw.addr, desired);
-+    }
-+    if let Some(addr) = state.speeds1_addr {
-+        for (i, &orig) in SPEEDS1_ORIG.iter().enumerate() {
-+            cro_changed |= write_u32_if_changed(m, addr + (i as u32) * 4, (orig * scale).to_bits());
++        if let Some(library) = &mut system.recompiled {
++            library.set_native_hook(Some((HOOK_SET_ROT_VA, native_smooth_set_rot)));
++        }
++    } else {
++        if let Some(sw) = state.set_rot_plt {
++            if system.memory.is_readable(sw.addr, 4) {
++                let _ = write_u32_if_changed(&mut system.memory, sw.addr, sw.orig);
++            }
++        }
++        if let Some(library) = &mut system.recompiled {
++            library.set_native_hook(None);
 +        }
 +    }
-+    if let Some(addr) = state.speeds2_addr {
-+        for (i, &orig) in SPEEDS2_ORIG.iter().enumerate() {
-+            cro_changed |= write_u32_if_changed(m, addr + (i as u32) * 4, (orig * scale).to_bits());
-+        }
-+    }
-+    for &addr in &state.cam_lerps {
-+        for (i, &orig) in CAM_LERP_ORIG.iter().enumerate() {
-+            cro_changed |= write_u32_if_changed(m, addr + (i as u32) * 4, (orig * scale).to_bits());
-+        }
-+    }
-+    for (slot, entry) in [
-+        (state.inc_9f4, ENTRY_GATE_INC_R2),
-+        (state.inc_f2, ENTRY_GATE_INC_R0),
-+        (state.dec_6c, ENTRY_GATE_DEC_R0),
-+        (state.analog_dt, ENTRY_SCALE_ANALOG_S1),
-+        (state.vel_dt, ENTRY_SCALE_VEL_S1),
-+    ] {
-+        if let Some(sw) = slot {
-+            let desired = if fps_on {
-+                encode_arm_bl(sw.addr, CAVE_CODE_VA + entry).unwrap_or(sw.orig)
-+            } else {
-+                sw.orig
-+            };
-+            cro_changed |= write_u32_if_changed(m, sw.addr, desired);
-+        }
-+    }
-+
-+    state.exe_hooked = fps_on || smooth;
-+    (exe_changed, cro_changed)
 +}
 +
 +fn scan_system_exe(system: &mut System) -> Option<XyState> {
@@ -1162,25 +867,149 @@ index 0000000..be67a0a
 +    scan_exe(&mut system.memory, base, len)
 +}
 +
-+/// Applies Pokemon X/Y patches right after code segments are mapped in `loader.rs`.
++#[inline]
++fn wrap_pi(angle: f32) -> f32 {
++    if !angle.is_finite() {
++        return 0.0;
++    }
++    let two_pi = 2.0 * PI;
++    let w = (angle + PI).rem_euclid(two_pi) - PI;
++    if w < -PI {
++        w + two_pi
++    } else if w > PI {
++        w - two_pi
++    } else {
++        w
++    }
++}
++
++/// Decodes yaw-only Euler `(x, y, z)`, slews yaw smoothly toward target, and re-encodes.
++/// Returns `None` if input includes pitch/roll tilts or non-finite floats (pass through raw).
++fn smooth_yaw_step(
++    actors: &mut Vec<RotActor>,
++    node: VAddr,
++    rot: (f32, f32, f32),
++    now_cycles: u64,
++) -> Option<(f32, f32, f32)> {
++    let (tx, ty, tz) = rot;
++    if !(tx.is_finite() && ty.is_finite() && tz.is_finite()) {
++        return None;
++    }
++    if (tx - tz).abs() > YAW_EPS {
++        return None;
++    }
++    let flipped = if tx.abs() <= YAW_EPS {
++        false
++    } else if (tx.abs() - PI).abs() <= YAW_EPS {
++        true
++    } else {
++        return None;
++    };
++
++    let target_yaw = wrap_pi(if flipped { PI - ty } else { ty });
++
++    let idx = if let Some(i) = actors.iter().position(|a| a.node == node) {
++        let entry = &mut actors[i];
++        let elapsed = now_cycles.saturating_sub(entry.last_cycles);
++        if elapsed < SAME_FRAME_CYCLES {
++            // Multiple SetRot calls on the same actor within one frame reuse current yaw.
++        } else if elapsed > STALE_ACTOR_CYCLES {
++            entry.cur_yaw = target_yaw;
++            entry.last_cycles = now_cycles;
++        } else {
++            let dt = (elapsed as f32 / CPU_CLOCK_HZ as f32).clamp(0.004, 0.067);
++            let max_step = TURN_RATE_RAD_PER_SEC * dt;
++            let diff = wrap_pi(target_yaw - entry.cur_yaw);
++            entry.cur_yaw = wrap_pi(entry.cur_yaw + diff.clamp(-max_step, max_step));
++            entry.last_cycles = now_cycles;
++        }
++        i
++    } else {
++        if actors.len() >= ROT_CACHE_CAP {
++            if let Some((oldest, _)) = actors
++                .iter()
++                .enumerate()
++                .min_by_key(|(_, a)| a.last_cycles)
++            {
++                actors.swap_remove(oldest);
++            }
++        }
++        actors.push(RotActor {
++            node,
++            cur_yaw: target_yaw,
++            last_cycles: now_cycles,
++        });
++        actors.len() - 1
++    };
++
++    let yaw = actors[idx].cur_yaw;
++    if yaw.abs() <= FRAC_PI_2 {
++        Some((0.0, yaw, 0.0))
++    } else if yaw >= 0.0 {
++        Some((PI, PI - yaw, PI))
++    } else {
++        Some((PI, -PI - yaw, PI))
++    }
++}
++
++/// Zero-JIT native replacement for `DllField`'s PLT call to `TransformNode::SetRot`.
++/// Args: `r0 = TransformNode+8`, `r1 = const float[3]* (x, y, z)`.
++unsafe extern "C" fn native_smooth_set_rot(ctx: *mut Context) -> u32 {
++    let ctx_ref = unsafe { &mut *ctx };
++    if ctx_ref.budget < 8 {
++        ctx_ref.r[15] = HOOK_SET_ROT_VA;
++        ctx_ref.exit = EXIT_BUDGET;
++        return STOPPED;
++    }
++    ctx_ref.budget -= 8;
++
++    let node = ctx_ref.r[0];
++    let rot_ptr = ctx_ref.r[1];
++    let lr = ctx_ref.r[14];
++    let (system, now_cycles) = unsafe { crate::recompiled::hook_context(ctx) };
++
++    if node != 0
++        && rot_ptr != 0
++        && system.memory.is_readable(rot_ptr, 12)
++        && system.memory.is_readable(node.wrapping_add(0xEC), 28)
++    {
++        let tx = f32::from_bits(system.memory.read32(rot_ptr));
++        let ty = f32::from_bits(system.memory.read32(rot_ptr + 4));
++        let tz = f32::from_bits(system.memory.read32(rot_ptr + 8));
++
++        let (out_x, out_y, out_z) = if system.config.smooth_turns {
++            system
++                .xy_patch
++                .as_mut()
++                .and_then(|s| smooth_yaw_step(&mut s.rot_actors, node, (tx, ty, tz), now_cycles))
++                .unwrap_or((tx, ty, tz))
++        } else {
++            (tx, ty, tz)
++        };
++
++        system.memory.write32(node + 0xFC, out_x.to_bits());
++        system.memory.write32(node + 0x100, out_y.to_bits());
++        system.memory.write32(node + 0x104, out_z.to_bits());
++        let flags = system.memory.read32(node + 0xEC);
++        system.memory.write32(node + 0xEC, flags | 4);
++    }
++
++    let thumb = (lr & 1) as u8;
++    ctx_ref.thumb = thumb;
++    ctx_ref.r[15] = if thumb != 0 { lr & !1 } else { lr & !3 };
++    lr
++}
++
++/// Scans `code.bin` on boot so `SetRot` target address is known before `DllField` loads.
 +pub fn apply_on_boot(system: &mut System, title: &zakuro_fs::Title) {
 +    if !is_pokemon_xy_id(title.program_id()) {
 +        return;
 +    }
 +    let text = &title.exheader.text;
-+    let Some(mut state) = scan_exe(&mut system.memory, text.address, text.num_pages * PAGE_SIZE) else {
-+        return;
-+    };
-+    if system.config.target_fps > 30 || system.config.smooth_turns {
-+        if ensure_cave(system) {
-+            sync_data_page(system, &state, true);
-+            sync_code_and_cro_patches(system, &mut state);
-+        }
-+    }
-+    system.xy_patch = Some(state);
++    system.xy_patch = scan_exe(&mut system.memory, text.address, text.num_pages * PAGE_SIZE);
 +}
 +
-+/// Applies Pokemon X/Y `DllField` patches right before `recompiled.place` in `ldr_ro.rs`.
++/// Installs the `DllField` `SetRot` PLT hook right before `recompiled.place` in `ldr_ro.rs`.
 +pub fn apply_on_cro(system: &mut System, name: &str, base: VAddr, size: u32) {
 +    if !is_pokemon_xy(system) || name != "DllField" {
 +        return;
@@ -1193,16 +1022,26 @@ index 0000000..be67a0a
 +        },
 +    };
 +    scan_dll_field(&mut system.memory, &mut state, base, size);
-+    if system.config.target_fps > 30 || system.config.smooth_turns {
-+        if ensure_cave(system) {
-+            sync_data_page(system, &state, false);
-+            sync_code_and_cro_patches(system, &mut state);
-+        }
-+    }
++    sync_hook(system, &state);
 +    system.xy_patch = Some(state);
 +}
 +
-+/// Re-applies patches after loading a savestate (before `library.place` on loaded CROs).
++/// Clears `DllField` state and native hook when `DllField` unloads.
++pub fn on_cro_unload(system: &mut System, name: &str) {
++    if !is_pokemon_xy(system) || name != "DllField" {
++        return;
++    }
++    if let Some(state) = &mut system.xy_patch {
++        state.cro_base = None;
++        state.set_rot_plt = None;
++        state.rot_actors.clear();
++    }
++    if let Some(library) = &mut system.recompiled {
++        library.set_native_hook(None);
++    }
++}
++
++/// Restores `DllField` `SetRot` hook state after loading a savestate.
 +pub fn apply_after_state_load(system: &mut System) {
 +    if !is_pokemon_xy(system) {
 +        return;
@@ -1221,24 +1060,14 @@ index 0000000..be67a0a
 +            None => return,
 +        },
 +    };
-+
 +    if let Some((base, size)) = dll_field {
 +        scan_dll_field(&mut system.memory, &mut state, base, size);
 +    } else {
 +        state.cro_base = None;
++        state.set_rot_plt = None;
++        state.rot_actors.clear();
 +    }
-+
-+    if (system.config.target_fps > 30 || system.config.smooth_turns) && ensure_cave(system) {
-+        sync_data_page(system, &state, true);
-+        let (exe_changed, _) = sync_code_and_cro_patches(system, &mut state);
-+        if exe_changed {
-+            if let Some(library) = &mut system.recompiled {
-+                library.check(&mut system.memory);
-+            }
-+        }
-+    } else if system.memory.is_readable(CAVE_DATA_VA, PAGE_SIZE) {
-+        sync_data_page(system, &state, true);
-+    }
++    sync_hook(system, &state);
 +    system.xy_patch = Some(state);
 +}
 +
@@ -1249,7 +1078,6 @@ index 0000000..be67a0a
 +    if !is_pokemon_xy(system) {
 +        return;
 +    }
-+
 +    let dll_field = system
 +        .cro
 +        .modules
@@ -1267,39 +1095,15 @@ index 0000000..be67a0a
 +    if let Some((base, size)) = dll_field {
 +        if state.cro_base != Some(base) {
 +            scan_dll_field(&mut system.memory, &mut state, base, size);
++        } else if !smooth_turns {
++            state.rot_actors.clear();
 +        }
 +    } else {
 +        state.cro_base = None;
++        state.set_rot_plt = None;
++        state.rot_actors.clear();
 +    }
-+
-+    let want_active = target_fps > 30 || smooth_turns;
-+    if want_active && !ensure_cave(system) {
-+        system.xy_patch = Some(state);
-+        return;
-+    }
-+
-+    if system.memory.is_readable(CAVE_DATA_VA, PAGE_SIZE) {
-+        sync_data_page(system, &state, !smooth_turns);
-+    }
-+    if want_active || state.exe_hooked {
-+        let (exe_changed, cro_changed) = sync_code_and_cro_patches(system, &mut state);
-+        if exe_changed {
-+            if let Some(library) = &mut system.recompiled {
-+                library.check(&mut system.memory);
-+            }
-+        }
-+        if cro_changed {
-+            if let (Some(library), Some((base, _))) = (&mut system.recompiled, dll_field) {
-+                library.place("DllField", base, &mut system.memory);
-+            }
-+        }
-+    }
-+
-+    let cap = system.frame_cycles();
-+    if system.next_frame_boundary.saturating_sub(system.cpu.cycles) > cap {
-+        system.next_frame_boundary = system.cpu.cycles + cap;
-+    }
-+
++    sync_hook(system, &state);
 +    system.xy_patch = Some(state);
 +}
 +
@@ -1309,47 +1113,39 @@ index 0000000..be67a0a
 +    use crate::services::tests::system_with_thread;
 +
 +    #[test]
-+    fn arm_bl_encoding_handles_forward_and_backward() {
-+        let fwd = encode_arm_bl(0x003CAB40, 0x01F00008).unwrap();
-+        assert_eq!(decode_arm_branch_target(0x003CAB40, fwd), Some(0x01F00008));
-+        let back = encode_arm_bl(0x0071B000, 0x006A9000).unwrap();
-+        assert_eq!(decode_arm_branch_target(0x0071B000, back), Some(0x006A9000));
-+        assert!(encode_arm_bl(0x00100000, 0x08000000).is_none());
++    fn smooth_yaw_slews_cardinals_and_diagonals_without_snapping() {
++        let mut actors = Vec::new();
++        let node = 0x0850_0000;
++        let frame = CPU_CLOCK_HZ / 30;
++
++        // First call snaps initial orientation (+pi/2, facing East)
++        let first = smooth_yaw_step(&mut actors, node, (0.0, FRAC_PI_2, 0.0), 10 * frame).unwrap();
++        assert!((first.1 - FRAC_PI_2).abs() < 1e-4);
++
++        // Request opposite direction (-pi/2, facing West): slews incrementally
++        let mid = smooth_yaw_step(&mut actors, node, (0.0, -FRAC_PI_2, 0.0), 11 * frame).unwrap();
++        let decoded_yaw = if mid.0.abs() > YAW_EPS {
++            if mid.1 >= 0.0 { PI - mid.1 } else { -PI - mid.1 }
++        } else {
++            mid.1
++        };
++        assert!((decoded_yaw - FRAC_PI_2).abs() > 0.25);
++        assert!((decoded_yaw - (-FRAC_PI_2)).abs() > 1.0);
 +    }
 +
 +    #[test]
-+    fn cave_maps_once_and_reconfigures_cleanly() {
++    fn smooth_yaw_rejects_tilted_non_yaw_rotations() {
++        let mut actors = Vec::new();
++        assert!(smooth_yaw_step(&mut actors, 0x0850_0000, (0.4, 1.0, 0.0), 1_000_000).is_none());
++        assert!(smooth_yaw_step(&mut actors, 0x0850_0000, (f32::NAN, 0.0, 0.0), 1_000_000).is_none());
++    }
++
++    #[test]
++    fn hook_page_maps_cleanly_once() {
 +        let (mut system, _) = system_with_thread();
-+        assert!(ensure_cave(&mut system));
-+        assert!(system.memory.is_readable(CAVE_CODE_VA, PAGE_SIZE));
-+        assert!(system.memory.is_readable(CAVE_DATA_VA, PAGE_SIZE));
-+        assert_eq!(read_u32(&mut system.memory, CAVE_CODE_VA), CAVE_WORDS[0]);
-+
-+        let mut state = XyState::default();
-+        system.config.target_fps = 120;
-+        system.config.smooth_turns = true;
-+        sync_data_page(&mut system, &state, true);
-+        assert_eq!(read_u32(&mut system.memory, CAVE_DATA_VA + DATA_SCALE_F32), 0.25f32.to_bits());
-+        assert_eq!(read_u32(&mut system.memory, CAVE_DATA_VA + DATA_FRAME_MASK), 3);
-+        assert_eq!(read_u32(&mut system.memory, CAVE_DATA_VA + DATA_SMOOTH_TURNS), 1);
-+
-+        // Synthetic speeds1 table patch + revert to 30fps
-+        let sp_va = 0x0810_0000;
-+        let blk = system.memory.phys.allocate(MemoryRegion::Application, PAGE_SIZE).unwrap();
-+        system.memory.map(sp_va, blk.addr, PAGE_SIZE, Permission::READ, MemoryState::Code);
-+        for (i, &v) in SPEEDS1_ORIG.iter().enumerate() {
-+            system.memory.write32_privileged(sp_va + (i as u32) * 4, v.to_bits());
-+        }
-+        state.speeds1_addr = Some(sp_va);
-+
-+        let (_, cro_changed) = sync_code_and_cro_patches(&mut system, &mut state);
-+        assert!(cro_changed);
-+        assert_eq!(read_u32(&mut system.memory, sp_va), (4.5f32 * 0.25).to_bits());
-+
-+        system.config.target_fps = 30;
-+        let (_, cro_changed) = sync_code_and_cro_patches(&mut system, &mut state);
-+        assert!(cro_changed);
-+        assert_eq!(read_u32(&mut system.memory, sp_va), 4.5f32.to_bits());
++        assert!(ensure_hook_page(&mut system));
++        assert!(system.memory.is_readable(HOOK_CODE_VA, PAGE_SIZE));
++        assert!(ensure_hook_page(&mut system));
 +    }
 +}
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
@@ -1741,7 +1537,7 @@ index 03964e1..f7742dc 100644
      fn opposite_circle_keys_cancel_out() {
          let mut keyboard = Keyboard::new(Keys::default());
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..b479cc5 100644
+index 301e984..62b3d3f 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,13 +8,21 @@ mod gamepad;
@@ -2203,7 +1999,7 @@ index 301e984..b479cc5 100644
              }
          }
      }
-@@ -968,10 +1107,15 @@ impl App {
+@@ -968,10 +1107,13 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -2213,15 +2009,13 @@ index 301e984..b479cc5 100644
 -            if game.system.gpu.interpolates() != self.active.frame_interpolation {
 -                let on = game.system.set_interpolation(self.active.frame_interpolation);
 +            game.system.reconfigure_xy_patches(self.active.display_hz, self.active.smooth_turns);
-+            let interpolate = self.active.frame_interpolation
-+                && self.active.display_hz > 30
-+                && !zakuro_core::xy_patch::is_native_60_or_120(&game.system);
++            let interpolate = self.active.frame_interpolation && self.active.display_hz > 30;
 +            if game.system.gpu.interpolates() != interpolate {
 +                let on = game.system.set_interpolation(interpolate);
                  log::info!("frame interpolation {}", if on { "on" } else { "off" });
              }
              // games read the 3D slider every frame
-@@ -1053,13 +1197,15 @@ impl App {
+@@ -1053,13 +1195,15 @@ impl App {
                  backend.set_layout(self.layout.screens());
                  backend.set_orientation(self.orientation.screen_orientation());
              }
@@ -2243,7 +2037,7 @@ index 301e984..b479cc5 100644
              }
          }
      }
-@@ -1084,6 +1230,12 @@ impl App {
+@@ -1084,6 +1228,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -2256,7 +2050,7 @@ index 301e984..b479cc5 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1333,101 @@ impl App {
+@@ -1181,6 +1331,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -2358,7 +2152,7 @@ index 301e984..b479cc5 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1435,38 @@ impl App {
+@@ -1188,13 +1433,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -2404,7 +2198,7 @@ index 301e984..b479cc5 100644
                      }
                  }
              }
-@@ -1206,7 +1478,7 @@ impl App {
+@@ -1206,7 +1476,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -2413,7 +2207,7 @@ index 301e984..b479cc5 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1544,46 @@ impl App {
+@@ -1272,6 +1542,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -2460,7 +2254,7 @@ index 301e984..b479cc5 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1383,11 +1695,15 @@ impl App {
+@@ -1383,11 +1693,15 @@ impl App {
              audio.hold();
          }
  
@@ -2478,7 +2272,7 @@ index 301e984..b479cc5 100644
                  // nothing to wait for
                  None => Instant::now(),
              };
-@@ -1395,9 +1711,12 @@ impl App {
+@@ -1395,9 +1709,12 @@ impl App {
          // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
          // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
          // fast forward shows them at the console's frame rate, waiting on the display for no more
@@ -2493,7 +2287,7 @@ index 301e984..b479cc5 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1405,27 +1724,35 @@ impl App {
+@@ -1405,27 +1722,35 @@ impl App {
              let start = Instant::now();
              self.present(event_loop);
              // the next one a frame later, or right away after falling behind, at the console's rate on average
@@ -2535,15 +2329,11 @@ index 301e984..b479cc5 100644
                  };
                  window.set_title(&title);
              }
-@@ -1444,11 +1771,17 @@ impl App {
+@@ -1444,11 +1769,13 @@ impl App {
      /// runs one frame of the game
      fn emulate(&mut self) {
          let Some(game) = &mut self.game else { return };
-+        let dt = if zakuro_core::xy_patch::is_native_120(&game.system) {
-+            FRAME_TIME.as_secs_f32() * 0.5
-+        } else {
-+            FRAME_TIME.as_secs_f32()
-+        };
++        let dt = FRAME_TIME.as_secs_f32();
 +        let keys = self.keyboard.sample(self.active.smooth_turns, dt);
          let input = match &mut game.replay {
              Some(replay) => replay.input(game.frame),
@@ -2555,7 +2345,7 @@ index 301e984..b479cc5 100644
          };
          game.frame += 1;
          if let Some(recorder) = &mut game.recorder {
-@@ -1604,7 +1937,7 @@ impl App {
+@@ -1604,7 +1931,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -2564,16 +2354,25 @@ index 301e984..b479cc5 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1685,7 +2018,7 @@ impl App {
+@@ -1685,7 +2012,16 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
 -        let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-+        let game = self.game.as_ref().map(|game| (game.name.clone(), (self.display_fps, game.game_fps), game.system.recompiled.is_some()));
++        let game = self.game.as_ref().map(|game| {
++            let shown_fps = if game.game_fps <= 0.1 {
++                0.0
++            } else if game.system.gpu.interpolates() {
++                self.display_fps.max(game.game_fps)
++            } else {
++                game.game_fps
++            };
++            (game.name.clone(), (self.display_fps, shown_fps), game.system.recompiled.is_some())
++        });
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +2030,12 @@ impl App {
+@@ -1697,10 +2033,12 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -2587,7 +2386,7 @@ index 301e984..b479cc5 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +2046,10 @@ impl App {
+@@ -1711,10 +2049,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -2600,7 +2399,7 @@ index 301e984..b479cc5 100644
              actions.extend(menus.game_settings(ui.ctx(), settings));
              if menus.multiplayer_open {
                  actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2094,8 @@ impl App {
+@@ -1759,7 +2097,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -2657,7 +2456,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..957148d 100644
+index d3478f8..f80a4e2 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,32 +4,42 @@ use std::collections::HashMap;
@@ -2981,7 +2780,7 @@ index d3478f8..957148d 100644
          recompiled: bool,
          fast: bool,
          jobs: &[Job],
-@@ -424,11 +297,11 @@ impl Menus {
+@@ -424,11 +297,17 @@ impl Menus {
                      });
                  });
          }
@@ -2991,11 +2790,17 @@ index d3478f8..957148d 100644
              egui::Area::new(egui::Id::new("fps")).fixed_pos(egui::pos2(8.0, 8.0)).interactable(false).show(&ctx, |ui| {
                  egui::Frame::popup(ui.style()).show(ui, |ui| {
 -                    ui.label(RichText::new(format!("{fps:.0} fps")).monospace());
-+                    ui.label(RichText::new(format!("{game_fps:.0} FPS · {fps:.0} Hz · {:.2} ms · {}", 1000. / fps.max(0.001), if recompiled { "AOT+JIT" } else { "CPU" })).monospace());
++                    let mode = if recompiled { "AOT+JIT" } else { "CPU" };
++                    let text = if game_fps > 0.1 {
++                        format!("{game_fps:.0} FPS · {:.2} ms · {mode}", 1000. / game_fps.max(0.001))
++                    } else {
++                        format!("0 FPS · {:.2} ms · {mode}", 1000. / fps.max(0.001))
++                    };
++                    ui.label(RichText::new(text).monospace());
                  });
              });
          }
-@@ -515,35 +388,33 @@ impl Menus {
+@@ -515,35 +394,33 @@ impl Menus {
      pub fn cheats(&mut self, ctx: &egui::Context, cheats: &[(String, bool, String, bool)]) -> Vec<Action> {
          let mut actions = Vec::new();
          let mut open = self.cheats_open;
@@ -3051,7 +2856,7 @@ index d3478f8..957148d 100644
              ui.separator();
              ui.label("Add a cheat");
              ui.add(egui::TextEdit::singleline(&mut self.cheat_name).hint_text("Name"));
-@@ -678,179 +549,56 @@ impl Menus {
+@@ -678,179 +555,56 @@ impl Menus {
          actions
      }
  
@@ -3271,7 +3076,7 @@ index d3478f8..957148d 100644
          }
          actions
      }
-@@ -1005,13 +753,13 @@ impl Menus {
+@@ -1005,13 +759,13 @@ impl Menus {
      }
  }
  
@@ -3289,7 +3094,7 @@ index d3478f8..957148d 100644
              *own = ticked.then(|| general.clone());
          }
          let mut value = own.clone().unwrap_or_else(|| general.clone());
-@@ -1022,8 +770,21 @@ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl
+@@ -1022,8 +776,21 @@ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl
      });
  }
  
@@ -3312,7 +3117,7 @@ index d3478f8..957148d 100644
  }
  
  fn resolution(ui: &mut egui::Ui, value: &mut u32) {
-@@ -1032,13 +793,11 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
+@@ -1032,13 +799,11 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
  }
  
  fn texture_packs(ui: &mut egui::Ui, value: &mut bool) {
@@ -3328,7 +3133,7 @@ index d3478f8..957148d 100644
  }
  
  fn window_scale(ui: &mut egui::Ui, value: &mut u32) {
-@@ -1074,7 +833,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -1074,7 +839,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
  }
  
  fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
@@ -3337,7 +3142,7 @@ index d3478f8..957148d 100644
  }
  
  fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
-@@ -1119,8 +878,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
+@@ -1119,8 +884,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
  
  /// what runs the game's code
  fn code(ui: &mut egui::Ui, recompiled: &mut bool) {
@@ -3348,7 +3153,7 @@ index d3478f8..957148d 100644
  }
  
  /// a line a GameOverlay keeps over the game, in the bottom right corner
-@@ -1136,6 +895,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
+@@ -1136,6 +901,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
  }
  
  /// the games that aren't recompiling or waiting to, each once, the same game being in the folder twice as a .3ds and a .cci say
@@ -3356,7 +3161,7 @@ index d3478f8..957148d 100644
  fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -> Vec<Wanted> {
      let busy = |id: u64| waiting.iter().any(|wanted| wanted.program_id == id) || jobs.iter().any(|job| job.program_id == id && !job.stage().finished());
      let mut idle: Vec<Wanted> = Vec::new();
-@@ -1155,6 +915,7 @@ fn progress(ui: &mut egui::Ui, job: &Job) {
+@@ -1155,6 +921,7 @@ fn progress(ui: &mut egui::Ui, job: &Job) {
          Stage::Generating => "finding the code".to_owned(),
          Stage::Compiling { done, total } => format!("compiling {done} of {total}"),
          Stage::Installing => "installing".to_owned(),
@@ -3364,7 +3169,7 @@ index d3478f8..957148d 100644
          Stage::Done => "done".to_owned(),
          Stage::Failed(error) => format!("failed, {error}"),
      };
-@@ -1212,7 +973,7 @@ mod tests {
+@@ -1212,7 +979,7 @@ mod tests {
          for _ in 0..3 {
              let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
              ctx.run_ui(input, |ui| {

@@ -505,7 +505,7 @@ impl Menus {
                 "Show FPS",
                 &mut settings.show_fps,
                 true,
-                "Shows the presentation frame rate, frame time, and CPU mode on screen.",
+                "Shows the frame rate, frame time, and CPU mode on screen.",
             );
             {
                 let mut ri = [30u32, 60, 120].iter().position(|&r| r == settings.display_hz).unwrap_or(1);
@@ -514,7 +514,7 @@ impl Menus {
                     &mut ri,
                     &["30 FPS", "60 FPS", "120 FPS"],
                     1,
-                    "Native target frame rate at 1x speed (30, 60, or 120 FPS).",
+                    "Target frame rate at 1x speed (30, 60, or 120 FPS).",
                     true,
                 ) {
                     settings.display_hz = [30, 60, 120][ri];
@@ -524,7 +524,7 @@ impl Menus {
                 "Frame interpolation",
                 &mut settings.frame_interpolation,
                 true,
-                "Generates an intermediate frame between 30 fps game updates when using GPU hardware rendering and Vulkan.",
+                "Generates an intermediate frame between 30 FPS game updates when using GPU hardware rendering and Vulkan.",
             );
             {
                 let mut li = Screens::ALL.iter().position(|&l| l == settings.layout).unwrap_or(6);
