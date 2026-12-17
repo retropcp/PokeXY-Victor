@@ -598,10 +598,10 @@ index 50cfbc3..5d758f6 100644
                  library.place(&module.name, module.base, &mut self.memory);
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..44ba937
+index 0000000..be67a0a
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,750 @@
 +//! Runtime code & data patches for Pokemon X and Y:
 +//! - True 60 FPS and 120 FPS execution at 1.0x gameplay/animation speed.
 +//! - Smooth TransformNode yaw transitions (eliminating cardinal/diagonal snap).
@@ -861,38 +861,35 @@ index 0000000..44ba937
 +    true
 +}
 +
-+fn scan_exe(system: &mut System, title: &zakuro_fs::Title) -> Option<XyState> {
-+    let text = &title.exheader.text;
-+    let base = text.address;
-+    let len = text.num_pages * PAGE_SIZE;
++fn scan_exe(memory: &mut Memory, base: VAddr, len: u32) -> Option<XyState> {
 +    if len == 0 {
 +        return None;
 +    }
-+    let buf = read_range(&mut system.memory, base, len);
++    let buf = read_range(memory, base, len);
 +    let mut state = XyState::default();
 +
 +    let pat_branch = [0xE5D4_000D, 0xE350_0000, 0x0A00_0004, 0xE5D4_000E];
 +    if let [off] = find_word_pattern(&buf, &pat_branch).as_slice() {
 +        let addr = base + *off + 8;
-+        state.fps_mode_branch = Some(SavedWord { addr, orig: read_u32(&mut system.memory, addr) });
++        state.fps_mode_branch = Some(SavedWord { addr, orig: read_u32(memory, addr) });
 +    }
 +
 +    let pat_reset = [0xE12F_FF31, 0xE350_0002, 0x35C9_000C, 0x3A00_0003];
 +    if let [off] = find_word_pattern(&buf, &pat_reset).as_slice() {
 +        let addr = base + *off + 8;
-+        state.fps_mode_reset = Some(SavedWord { addr, orig: read_u32(&mut system.memory, addr) });
++        state.fps_mode_reset = Some(SavedWord { addr, orig: read_u32(memory, addr) });
 +    }
 +
 +    let pat_wait = [0xE351_0000, 0x059F_7054, 0x159F_7054, 0xE5D0_01EC];
 +    if let [off] = find_word_pattern(&buf, &pat_wait).as_slice() {
 +        let ldr1 = base + *off + 4;
 +        let ldr2 = base + *off + 8;
-+        let imm1 = read_u32(&mut system.memory, ldr1) & 0xFFF;
-+        let imm2 = read_u32(&mut system.memory, ldr2) & 0xFFF;
++        let imm1 = read_u32(memory, ldr1) & 0xFFF;
++        let imm2 = read_u32(memory, ldr2) & 0xFFF;
 +        let pool1 = ldr1 + 8 + imm1;
 +        let pool2 = ldr2 + 8 + imm2;
-+        if read_u32(&mut system.memory, pool1) == 0x0000_411A
-+            && read_u32(&mut system.memory, pool2) == 0x0000_8235
++        if read_u32(memory, pool1) == 0x0000_411A
++            && read_u32(memory, pool2) == 0x0000_8235
 +        {
 +            state.wait_pool = Some((pool1, pool2));
 +        }
@@ -901,7 +898,7 @@ index 0000000..44ba937
 +    let pat_fx = [0xED94_0A04, 0xE1A0_0006, 0xEE28_0A00];
 +    if let [off] = find_word_pattern(&buf, &pat_fx).as_slice() {
 +        let call_site = base + *off + 12;
-+        let orig = read_u32(&mut system.memory, call_site);
++        let orig = read_u32(memory, call_site);
 +        if let Some(target) = decode_arm_branch_target(call_site, orig) {
 +            state.fx_step_site = Some((SavedWord { addr: call_site, orig }, target));
 +        }
@@ -910,19 +907,19 @@ index 0000000..44ba937
 +    let pat_anim = [0xED90_9A09, 0xEDD0_0A06, 0xED90_1A09, 0xEEB4_9A40];
 +    if let [off] = find_word_pattern(&buf, &pat_anim).as_slice() {
 +        let addr = base + *off + 8;
-+        state.gfl2_anim_step = Some(SavedWord { addr, orig: read_u32(&mut system.memory, addr) });
++        state.gfl2_anim_step = Some(SavedWord { addr, orig: read_u32(memory, addr) });
 +    }
 +
 +    let pat_s17 = [0xED96_0A19, 0xEE30_0A28, 0xED86_0A19];
 +    for off in find_word_pattern(&buf, &pat_s17) {
 +        let addr = base + off + 4;
-+        state.gfl2_s17_sites.push(SavedWord { addr, orig: read_u32(&mut system.memory, addr) });
++        state.gfl2_s17_sites.push(SavedWord { addr, orig: read_u32(memory, addr) });
 +    }
 +
 +    let pat_timer = [0xED90_1A02, 0xE351_0000, 0x0A00_000C, 0xEE31_0A00];
 +    if let [off] = find_word_pattern(&buf, &pat_timer).as_slice() {
 +        let addr = base + *off;
-+        state.timer_dt_site = Some(SavedWord { addr, orig: read_u32(&mut system.memory, addr) });
++        state.timer_dt_site = Some(SavedWord { addr, orig: read_u32(memory, addr) });
 +    }
 +
 +    let pat_setrot = [0xE1C1_20D0, 0xE591_1008, 0xE580_1104, 0xE1C0_2FFC];
@@ -1157,12 +1154,21 @@ index 0000000..44ba937
 +    (exe_changed, cro_changed)
 +}
 +
++fn scan_system_exe(system: &mut System) -> Option<XyState> {
++    let (base, len) = system
++        .title
++        .as_ref()
++        .map(|title| (title.exheader.text.address, title.exheader.text.num_pages * PAGE_SIZE))?;
++    scan_exe(&mut system.memory, base, len)
++}
++
 +/// Applies Pokemon X/Y patches right after code segments are mapped in `loader.rs`.
 +pub fn apply_on_boot(system: &mut System, title: &zakuro_fs::Title) {
 +    if !is_pokemon_xy_id(title.program_id()) {
 +        return;
 +    }
-+    let Some(mut state) = scan_exe(system, title) else {
++    let text = &title.exheader.text;
++    let Some(mut state) = scan_exe(&mut system.memory, text.address, text.num_pages * PAGE_SIZE) else {
 +        return;
 +    };
 +    if system.config.target_fps > 30 || system.config.smooth_turns {
@@ -1181,13 +1187,10 @@ index 0000000..44ba937
 +    }
 +    let mut state = match system.xy_patch.take() {
 +        Some(s) => s,
-+        None => {
-+            let Some(title) = system.title.clone() else { return };
-+            match scan_exe(system, &title) {
-+                Some(s) => s,
-+                None => return,
-+            }
-+        }
++        None => match scan_system_exe(system) {
++            Some(s) => s,
++            None => return,
++        },
 +    };
 +    scan_dll_field(&mut system.memory, &mut state, base, size);
 +    if system.config.target_fps > 30 || system.config.smooth_turns {
@@ -1213,13 +1216,10 @@ index 0000000..44ba937
 +
 +    let mut state = match system.xy_patch.take() {
 +        Some(s) => s,
-+        None => {
-+            let Some(title) = system.title.clone() else { return };
-+            match scan_exe(system, &title) {
-+                Some(s) => s,
-+                None => return,
-+            }
-+        }
++        None => match scan_system_exe(system) {
++            Some(s) => s,
++            None => return,
++        },
 +    };
 +
 +    if let Some((base, size)) = dll_field {
@@ -1259,13 +1259,10 @@ index 0000000..44ba937
 +
 +    let mut state = match system.xy_patch.take() {
 +        Some(s) => s,
-+        None => {
-+            let Some(title) = system.title.clone() else { return };
-+            match scan_exe(system, &title) {
-+                Some(s) => s,
-+                None => return,
-+            }
-+        }
++        None => match scan_system_exe(system) {
++            Some(s) => s,
++            None => return,
++        },
 +    };
 +    if let Some((base, size)) = dll_field {
 +        if state.cro_base != Some(base) {
