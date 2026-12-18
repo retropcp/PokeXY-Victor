@@ -130,3 +130,54 @@ pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool,
     }"#);
     (camera, animation)
 }
+
+// Visual-only passes between logic ticks. Keep the event dispatch loops and
+// the clip-completion callback on the original schedule.
+pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
+    const HOOKS: &[(&str, &str)] = &[
+        ("/* 0010E534 E3A06001 */", "victor_begin(ctx);"),
+        ("/* 0010E704 E320F000 */", "if (!reg6_) victor_render(ctx, reg13_);"),
+        ("/* 00021754 E92D4FF0 */", "if (vfp0_ == 0x3D088889u) victor_camera(ctx, module_base + 0x21754u, reg0_, reg1_, reg2_, reg3_);"),
+        ("/* 0039780C EE300A81 */", "if (vfp2_ == 0x3F800000u && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u)) victor_track(ctx, reg0_, reg14_);"),
+        ("/* 003A78D4 E5D800C8 */", "if (victor_sampling()) goto L_003A7B64;"),
+        ("/* 003A8E34 0A000065 */", "if (victor_sampling()) goto L_003A8FD0;"),
+        ("/* 003A91B0 8A000007 */", "if (victor_sampling()) goto L_003A91D4;"),
+    ];
+    let camera = format!("m{field:03}_f_00021754");
+    let groups: &[(&str, &[usize], &[&str])] = &[
+        ("f_0010E4F4", &[0, 1], &["/* 0010E518 E3500000 */", "/* 0010E528 03A06000 */"]),
+        (&camera, &[2], &["/* 000217BC EB0196DE */", "/* 000217CC E5970014 */"]),
+        ("f_003977D8", &[3], &["/* 003977FC ED901A09 */"]),
+        ("f_003A7768", &[4], &["L_003A7B64:", "/* 003A7B68 EBFFBF1A */"]),
+        ("f_003A8E18", &[5, 6], &["L_003A8FD0:", "L_003A91D4:", "/* 003A919C 0BFFB98D */"]),
+    ];
+    let mut units = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for &(name, hooks, guards) in groups {
+        let function = format!("uint32_t {name}(Context *ctx) {{");
+        let mut found = None;
+        for (i, (file, src)) in files.iter().enumerate() {
+            if !file.starts_with("code") { continue; }
+            let Some((_, rest)) = src.split_once(&function) else { continue };
+            let Some((body, _)) = rest.split_once("\n}") else { return false };
+            if found.is_some() || !src.starts_with("#include \"recomp.h\"\n") ||
+                !guards.iter().all(|&s| body.contains(s)) ||
+                !hooks.iter().all(|&n| body.contains(HOOKS[n].0) && src.matches(HOOKS[n].0).count() == 1)
+            { return false; }
+            found = Some(i);
+        }
+        let Some(i) = found else { return false };
+        units.entry(i).or_default().extend_from_slice(hooks);
+    }
+    for (i, hooks) in units {
+        let source = &mut files[i].1;
+        for &n in &hooks {
+            let (marker, code) = HOOKS[n];
+            let pos = source.find(marker).unwrap() + marker.len();
+            source.insert_str(pos, &format!("\n    {code}"));
+        }
+        let pos = "#include \"recomp.h\"\n".len();
+        source.insert_str(pos, include_str!("visual.h"));
+        if hooks.contains(&0) { source.insert_str(pos, "#define VICTOR_VISUAL_IMPL\n"); }
+    }
+    true
+}

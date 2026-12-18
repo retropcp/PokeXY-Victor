@@ -78,6 +78,7 @@ def quiet_compiler():
 
     build_rs = compiler / "src/build.rs"
     build_code = build_rs.read_text(encoding="utf8")
+    shutil.copy(ROOT / "src/native/visual.h", compiler / "src/visual.h")
     shutil.copy(ROOT / "src/native/motion.h", compiler / "src/motion.h")
     shutil.copy(ROOT / "src/native/timing.rs", compiler / "src/xy_timing.rs")
     shutil.copy(ROOT / "src/native/entries.txt", compiler / "src/xy_entries.txt")
@@ -96,7 +97,8 @@ def quiet_compiler():
         if installed {
             let field = programs.iter().position(|(name, _)| name == "DllField");
             let (camera, animation) = xy_motion(&mut generated, field);
-            events(Event::Note(format!("XY elapsed-time hooks: field camera={camera}, animation={animation}")));
+            let visuals = camera && animation && field.is_some_and(|i| xy_visual(&mut generated, i));
+            events(Event::Note(format!("XY elapsed-time hooks: field camera={camera}, animation={animation}, visual passes={visuals}")));
         }
     }""")
     build_code += '\ninclude!("xy_timing.rs");\n'

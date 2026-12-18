@@ -1,17 +1,86 @@
 #include <assert.h>
 #include <stdint.h>
-typedef struct { uint64_t now; uint32_t epoch; } Context;
+#include <string.h>
+typedef struct Context Context;
+typedef uint32_t (*Code)(Context *);
+typedef struct { Code (*lookup)(Context *, uint32_t); } Host;
+struct Context {
+    uint64_t now;
+    uint32_t epoch, tls, r[16], *vfp, *fpscr, exit, budget, exclusive;
+    uint8_t **write_pages;
+    Host *host;
+};
+static float vfp_from_s(uint32_t word) {
+    float result;
+    memcpy(&result, &word, 4);
+    return result;
+}
+enum { camera = 0x08100000, actor = 0x08101000, target = 0x08102000 };
 static uint32_t mem_read32(Context *ctx, uint32_t address) {
     switch (address) {
         case 0x01F00118: return (uint32_t)ctx->now;
         case 0x01F0011C: return ctx->now >> 32;
         case 0x01F00120: return ctx->epoch;
-        default: assert(0); return 0;
+        case 0x01F00114: return 0x58594454;
+        case camera + 0x64: return target;
+        case actor + 0x24: return 0x3f800000;
+        default: assert(address >= camera); return 0;
     }
 }
 #include "../src/native/motion.h"
 
+#define VICTOR_VISUAL_IMPL
+#include "../src/native/visual.h"
+
+static unsigned poses, views;
+static uint32_t sample(Context *ctx) {
+    assert(victor_sampling());
+    if (ctx->r[0] == actor) {
+        assert(ctx->r[15] == 0x003A8E18);
+        ++poses;
+    } else {
+        assert(ctx->r[0] == camera && ctx->vfp[0] == 0x3D088889);
+        ++views;
+    }
+    ctx->r[0] = 1;
+    *ctx->fpscr = 42;
+    return ctx->r[14];
+}
+static Code lookup(Context *ctx, uint32_t pc) { return sample; }
+
+static void test_visual(void) {
+    static uint8_t *pages[65536];
+    uint8_t mapped;
+    for (unsigned i = 0; i < 65536; ++i) pages[i] = &mapped;
+    Host host = {lookup};
+    uint32_t status = 0;
+    Context ctx = {.epoch = 0xD7000001, .host = &host, .write_pages = pages, .fpscr = &status};
+    for (unsigned hz = 30; hz <= 120; hz *= 2) {
+        poses = views = 0;
+        for (unsigned i = 0; i < hz; ++i) {
+            ctx.now = 268111856ull * i / hz;
+            if (!(i % (hz / 30))) {
+                victor_begin(&ctx);
+                victor_camera(&ctx, 0x6ca754, camera, target, target, target);
+                victor_track(&ctx, actor, 0x003A91A0);
+                victor_track(&ctx, actor, 0x003A91A0);
+            }
+            victor_render(&ctx, 0x0ffff000);
+            victor_render(&ctx, 0x0ffff000);
+        }
+        assert(views == hz - 30 && poses == views);
+        assert(!ctx.r[0] && !status && !victor_sampling());
+        victor_begin(&ctx);
+        victor_track(&ctx, actor, 0x003A91A0);
+        ++ctx.epoch;
+        ctx.now += 4000000;
+        victor_render(&ctx, 0x0ffff000);
+        assert(poses == views);
+    }
+}
+
 int main(void) {
+    test_visual();
     const uint64_t hz = 268111856;
     Context ctx = {0, 0};
     assert(victor_motion(&ctx, 1) == 1);
