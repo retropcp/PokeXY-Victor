@@ -2,6 +2,7 @@
 // The main thread collects live bindings during a normal logic step. Never
 // retain guest memory mappings or queued work across a load/module change.
 void victor_key(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_cast(Context *, uint32_t);
 void victor_scene(Context *, uint32_t, uint32_t);
 void victor_begin(Context *);
 void victor_camera(Context *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -28,7 +29,7 @@ static _Thread_local struct {
     int sampling;
     VictorKey keys[2][64];
     unsigned bank, used[2];
-    uint32_t graph, graph_type, lens_owner, lens_type;
+    uint32_t graph, graph_type, lens_owner, lens_type, cast, first_actor;
     VictorTarget camera, tracks[64], bindings[64];
     uint32_t output, world, target, view, lens, scene;
 } visual;
@@ -50,7 +51,7 @@ void victor_begin(Context *ctx) {
     if (previous != visual.epoch || visual.tls != ctx->tls ||
         victor_now(ctx) - visual.start > 268111856ull / 20)
         visual.used[visual.bank] = 0;
-    visual.graph = 0;
+    visual.graph = visual.cast = 0;
     visual.bank ^= 1;
     visual.used[visual.bank] = 0;
     visual.tls = ctx->tls;
@@ -89,6 +90,12 @@ void victor_key(Context *ctx, uint32_t owner, uint32_t bits, uint32_t entry, uin
             break;
         }
     }
+}
+
+void victor_cast(Context *ctx, uint32_t owner) {
+    if (!victor_active(ctx) || !victor_live(ctx, owner, 8)) return;
+    visual.cast = owner;
+    visual.first_actor = mem_read32(ctx, owner + 4);
 }
 
 void victor_scene(Context *ctx, uint32_t scene, uint32_t camera) {
@@ -222,6 +229,8 @@ static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
         !victor_live(ctx, visual.lens_owner, 0xb0) ||
         mem_read32(ctx, visual.graph) != visual.graph_type ||
         mem_read32(ctx, visual.lens_owner) != visual.lens_type) return 1;
+    if (visual.cast && (!victor_live(ctx, visual.cast, 8) ||
+        mem_read32(ctx, visual.cast + 4) != visual.first_actor)) return 1;
     int changed = 0;
     uint32_t fp[32] = {0}, status = *ctx->fpscr;
     Context c = *ctx;
@@ -270,6 +279,10 @@ static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
     }
     if (!changed) return 1;
     if (victor_publish(&c, 0x0037C014u, visual.graph, 0) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+    // Field demos reapply actor transforms after walking the graph.
+    // Omitting this step makes the pose alternate with the default pose.
+    if (visual.cast && (victor_publish(&c, 0x00429F48u, visual.cast, 0) != 0x0010E704u ||
+        c.exit || c.r[13] != sp)) return 0;
     return victor_publish(&c, 0x003609A8u, visual.lens_owner, 1) == 0x0010E704u && !c.exit && c.r[13] == sp;
 }
 
@@ -280,6 +293,8 @@ void victor_render(Context *ctx, uint32_t sp) {
     uint64_t now = victor_now(ctx);
     if (now <= visual.last || now - visual.start >= 268111856ull / 30) return;
     visual.last = now;
+    for (unsigned i = 0; i < visual.count; ++i)
+        if (!victor_sample(ctx, sp, visual.tracks[i], 0)) { visual.epoch = 0; return; }
     if (visual.used[visual.bank]) {
         float phase = (float)(now - visual.start) * (30.f / 268111856.f);
         visual.sampling = 1;
@@ -287,8 +302,6 @@ void victor_render(Context *ctx, uint32_t sp) {
         visual.sampling = 0;
         if (!ok) { visual.epoch = 0; return; }
     }
-    for (unsigned i = 0; i < visual.count; ++i)
-        if (!victor_sample(ctx, sp, visual.tracks[i], 0)) { visual.epoch = 0; return; }
     if (visual.camera.owner && !victor_sample(ctx, sp, visual.camera, 1)) visual.epoch = 0;
 }
 #endif

@@ -40,12 +40,15 @@ static uint32_t mem_read32(Context *ctx, uint32_t address) {
 
 static unsigned poses, views, matrices, skeletons, seeks, scenes;
 static float sample_frame;
-static unsigned channels;
+static unsigned channels, reapplied;
 static uint32_t sample(Context *ctx) {
     assert(victor_sampling());
     if (ctx->r[15] == 0x00451704) {
         assert(ctx->r[0] == actor && ctx->r[1] == 2);
         ++channels;
+    } else if (ctx->r[15] == 0x00429F48) {
+        assert(ctx->r[0] == actor && scenes == matrices + 1 && scenes == reapplied + 1);
+        ++reapplied;
     } else if (ctx->r[15] == 0x0037C92C) {
         sample_frame = vfp_from_s(ctx->vfp[0]);
         ++seeks;
@@ -128,7 +131,7 @@ static void test_visual(void) {
         }
         assert(seeks == 2 * (hz / 30 - 1) && seeks == scenes && scenes == matrices);
         // A shot may have model channels without an explicit camera key.
-        channels = scenes = matrices = 0;
+        channels = scenes = matrices = reapplied = 0;
         for (unsigned n = 0; n < 3; ++n) {
             ctx.now = 268111856ull * (n + 6) / 30;
             victor_begin(&ctx);
@@ -137,13 +140,14 @@ static void test_visual(void) {
             memcpy(&bits, &frame, sizeof(bits));
             victor_key(&ctx, actor, bits, 0x00451704, 2);
             victor_key(&ctx, actor, bits, 0x00451704, 3); // out of range
+            victor_cast(&ctx, actor);
             if (n != 2) victor_scene(&ctx, model, target);
             for (unsigned j = 1; j < hz / 30; ++j) {
                 ctx.now = 268111856ull * ((n + 6) * (hz / 30) + j) / hz;
                 victor_render(&ctx, 0x0ffff000);
             }
         }
-        assert(channels == hz / 30 - 1 && channels == scenes && scenes == matrices);
+        assert(channels == hz / 30 - 1 && channels == scenes && scenes == matrices && matrices == reapplied);
     }
 }
 

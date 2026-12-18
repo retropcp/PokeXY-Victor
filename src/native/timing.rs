@@ -148,6 +148,7 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize, sequence: Option<
         ("/* 0000ED14 EAFFC721 */", "if (mem_read32(ctx, module_base + 0x9A4u) == 0x00397CF0u) victor_key(ctx, reg0_, vfp0_, 0x00397CF0u, 0);"),
         ("/* 00372D68 E92D4FF0 */", "if (reg2_) victor_scene(ctx, reg0_, reg1_);"),
         ("/* 00451704 E5902178 */", "victor_key(ctx, reg0_, ctx->vfp[0], 0x00451704u, reg1_);"),
+        ("/* 00429F48 E92D4070 */", "victor_cast(ctx, reg0_);"),
     ];
     let camera = format!("m{field:03}_f_00021754");
     let groups: &[(&str, &[usize], &[&str])] = &[
@@ -188,7 +189,8 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize, sequence: Option<
         let scene = locate("f_00372D68", &[11], &["/* 00372D94 E12FFF31 */"])?;
         let model = locate("f_00451704", &[12], &["/* 00451710 E5903168 */", "/* 00451724 1D820A04 */"])?;
         locate("f_0037C014", &[], &["/* 0037C01C E1D001FE */", "/* 0037C03C E12FFF32 */"])?;
-        Some([camera, actor, scene, model])
+        let cast = locate("f_00429F48", &[13], &["/* 00429F4C E5904004 */", "/* 00429FB4 EBFDF7E5 */", "/* 00429FE0 E5944008 */"])?;
+        Some([camera, actor, scene, model, cast])
     });
     if let Some(indices) = scripts {
         for (offset, i) in indices.into_iter().enumerate() {
