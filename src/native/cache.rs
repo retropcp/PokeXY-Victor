@@ -3,7 +3,6 @@
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
 
 /// Keep Zig's intermediate files beside the native objects, including JIT links.
 pub fn zig_cache(command: &mut Command) {
@@ -85,27 +84,19 @@ impl Cache {
         headers
     }
 
-    fn optimize(&self, path: &Path) -> bool {
-        let mut header = [0u8; 200];
-        fs::File::open(path).and_then(|mut f| f.read(&mut header)).is_ok_and(|n| {
-            let text = String::from_utf8_lossy(&header[..n]);
-            self.hot_headers.iter().any(|h| text.contains(h.as_str()))
-        })
-    }
-
     fn object(&self, path: &Path) -> PathBuf {
         if self.base_key.is_some() && path.parent() == self.dir.parent() {
             self.dir.join(path.file_name().unwrap()).with_extension("o")
         } else { path.with_extension("o") }
     }
 
-    fn signature(&self, path: &Path, optimize: bool) -> Option<Vec<u8>> {
+    fn signature(&self, path: &Path, optimize: &mut bool) -> Option<Vec<u8>> {
         if path.parent() != self.dir.parent() { return None; }
         let base_key = self.base_key.as_ref()?;
         let source = fs::read(path).ok()?;
         let mut hash = Sha256::new();
         hash.update(base_key);
-        if optimize { hash.update(b"title-O2-v1"); }
+
 
         // Only fold headers actually included by this translation unit so changing
         // one module header only recompiles units referencing it.
@@ -115,10 +106,12 @@ impl Cache {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("#include \"") {
                 if let Some((name, _)) = rest.split_once('"') {
+                    *optimize |= self.hot_headers.iter().any(|h| h == trimmed);
                     included.insert(name);
                 }
             }
         }
+        if *optimize { hash.update(b"title-O2-v1"); }
         for name in included {
             hash.update(name.as_bytes());
             hash.update([0]);

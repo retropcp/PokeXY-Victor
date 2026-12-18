@@ -174,7 +174,7 @@ index 5ac7cc7..910536b 100644
              text.push_str(&format!("{address:08X}\n"));
          }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..af8fe5f 100644
+index 5f4504b..c5e4161 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,9 +15,11 @@ pub mod microphone;
@@ -556,7 +556,7 @@ index 5f4504b..af8fe5f 100644
          if let Some(library) = &self.recompiled {
              // the fallbacks ran inside recompiled code, which counted them
              let interpreted = self.interpreted_instructions + library.fallbacks();
-@@ -1600,6 +1584,62 @@ mod tests {
+@@ -1600,6 +1584,63 @@ mod tests {
          waiter_gets_it(&mut system, threads);
      }
  
@@ -584,7 +584,8 @@ index 5f4504b..af8fe5f 100644
 +        build();
 +        assert_ne!(signature, fs::read(&stamp).unwrap());
 +        fs::write(dir.join("m045_functions.h"), "").unwrap();
-+        fs::write(dir.join("test.c"), "#include \"m045_functions.h\"\nint answer(void) {return 42;}").unwrap();
++        // A shared unit can switch modules far beyond its first header.
++        fs::write(dir.join("test.c"), format!("{}#include \"m045_functions.h\"\nint answer(void) {{return 42;}}", "\n".repeat(512))).unwrap();
 +        fs::write(dir.join("entries.c"), "").unwrap();
 +        build();
 +        let quick = fs::read(&stamp).unwrap();

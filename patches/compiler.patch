@@ -49,8 +49,8 @@
 -                if !status.is_ok_and(|s| s.success()) {
 -                    failures.lock().unwrap().push(source.clone());
 +                let object = cache.object(&path);
-+                let optimize = cache.optimize(&path);
-+                let signature = cache.signature(&path, optimize);
++                let mut optimize = false;
++                let signature = cache.signature(&path, &mut optimize);
 +                if signature.as_ref().is_some_and(|sig|cache.hit(&object,sig)) {
 +                    reused.fetch_add(1,Ordering::Relaxed);
 +                } else {
