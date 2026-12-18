@@ -3806,7 +3806,7 @@ index 03964e1..004ba46 100644
      fn opposite_circle_keys_cancel_out() {
          let mut keyboard = Keyboard::new(Keys::default());
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..301fbdf 100644
+index 301e984..ae71b18 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,13 +8,21 @@ mod gamepad;
@@ -4211,7 +4211,13 @@ index 301e984..301fbdf 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -794,6 +919,7 @@ impl App {
+@@ -788,12 +913,11 @@ impl App {
+         self.apply_microphone();
+         self.link_room();
+         // nothing left open holds the game back
+-        self.menus.menu_open = false;
+         self.menus.settings_open = false;
+-        self.menus.game_settings = None;
          self.keyboard.release();
          self.paused = false;
          self.next_frame = Instant::now();
@@ -4219,7 +4225,13 @@ index 301e984..301fbdf 100644
          Ok(())
      }
  
-@@ -811,6 +937,11 @@ impl App {
+@@ -806,11 +930,16 @@ impl App {
+         if let Some(audio) = &self.audio {
+             audio.clear();
+         }
+-        self.menus.menu_open = false;
++        self.menus.settings_open = false;
+         self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
          self.apply_layout();
@@ -4231,33 +4243,21 @@ index 301e984..301fbdf 100644
      }
  
      /// arranges the screens another way, for the running game alone when it has an arrangement of its own
-@@ -850,16 +981,31 @@ impl App {
+@@ -849,17 +978,17 @@ impl App {
+         }
          if pressed && !event.repeat {
              match code {
-                 KeyCode::Escape if self.game.is_some() => {
+-                KeyCode::Escape if self.game.is_some() => {
 -                    self.menus.menu_open = !self.menus.menu_open;
-+                    if self.menus.settings_open {
-+                        self.menus.settings_open = false;
-+                        self.menus.rebinding = None;
-+                        self.menus.rebinding_pad = None;
-+                    } else if self.menus.cheats_open {
-+                        self.menus.cheats_open = false;
-+                    } else {
-+                        self.menus.menu_open = !self.menus.menu_open;
-+                    }
++                KeyCode::Escape | KeyCode::F1 if self.game.is_some() => {
++                    self.menus.toggle_pause(if code == KeyCode::F1 { 2 } else { 0 });
                      self.keyboard.release();
                      return;
                  }
 -                KeyCode::F1 => {
 -                    self.paused = !self.paused;
 -                    log::info!("{}", if self.paused { "paused" } else { "resumed" });
-+                KeyCode::F1 if self.game.is_some() => {
-+                    self.menus.settings_open = !self.menus.settings_open;
-+                    self.menus.rebinding = None;
-+                    self.menus.rebinding_pad = None;
-+                    self.keyboard.release();
-+                    return;
-                 }
+-                }
                  KeyCode::F9 => self.set_layout(self.active.layout.next()),
 -                KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
 +                KeyCode::F10 if self.game.is_some() => {
@@ -4268,7 +4268,25 @@ index 301e984..301fbdf 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -946,15 +1092,27 @@ impl App {
+@@ -889,7 +1018,7 @@ impl App {
+                 }
+                 self.apply_settings();
+             } else if button == gilrs::Button::Mode && self.game.is_some() {
+-                self.menus.menu_open = !self.menus.menu_open;
++                self.menus.toggle_pause(0);
+                 self.keyboard.release();
+             }
+         }
+@@ -897,7 +1026,7 @@ impl App {
+ 
+     /// is the pointer busy w/ something other than the game
+     fn pointer_taken(&self, consumed: bool) -> bool {
+-        consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
++        consumed || self.game.is_none() || self.menus.settings_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
+     }
+ 
+     /// touches the bottom screen while the button is down over it
+@@ -946,15 +1075,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -4301,7 +4319,7 @@ index 301e984..301fbdf 100644
              }
          }
      }
-@@ -968,12 +1126,10 @@ impl App {
+@@ -968,12 +1109,10 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -4316,7 +4334,7 @@ index 301e984..301fbdf 100644
              // games read the 3D slider every frame
              let slider = self.active.slider_3d();
              if game.system.config.slider_3d != slider {
-@@ -1053,13 +1209,15 @@ impl App {
+@@ -1053,13 +1192,15 @@ impl App {
                  backend.set_layout(self.layout.screens());
                  backend.set_orientation(self.orientation.screen_orientation());
              }
@@ -4338,7 +4356,7 @@ index 301e984..301fbdf 100644
              }
          }
      }
-@@ -1084,6 +1242,12 @@ impl App {
+@@ -1084,6 +1225,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -4351,7 +4369,7 @@ index 301e984..301fbdf 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1345,101 @@ impl App {
+@@ -1181,6 +1328,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -4453,7 +4471,7 @@ index 301e984..301fbdf 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1447,38 @@ impl App {
+@@ -1188,13 +1430,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -4499,7 +4517,7 @@ index 301e984..301fbdf 100644
                      }
                  }
              }
-@@ -1206,7 +1490,7 @@ impl App {
+@@ -1206,7 +1473,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -4508,7 +4526,16 @@ index 301e984..301fbdf 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1556,46 @@ impl App {
+@@ -1254,7 +1521,7 @@ impl App {
+                 }
+             }
+             Action::Resume => {
+-                self.menus.menu_open = false;
++                self.menus.settings_open = false;
+                 self.keyboard.release();
+             }
+             Action::Reset => {
+@@ -1272,6 +1539,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -4555,7 +4582,7 @@ index 301e984..301fbdf 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1372,32 +1696,58 @@ impl App {
+@@ -1372,32 +1679,58 @@ impl App {
                      audio.clear();
                  }
                  self.next_frame = Instant::now();
@@ -4622,7 +4649,7 @@ index 301e984..301fbdf 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1405,27 +1755,32 @@ impl App {
+@@ -1405,27 +1738,32 @@ impl App {
              let start = Instant::now();
              self.present(event_loop);
              // the next one a frame later, or right away after falling behind, at the console's rate on average
@@ -4661,7 +4688,7 @@ index 301e984..301fbdf 100644
                  };
                  window.set_title(&title);
              }
-@@ -1435,25 +1790,33 @@ impl App {
+@@ -1435,25 +1773,33 @@ impl App {
              }
          }
  
@@ -4702,7 +4729,7 @@ index 301e984..301fbdf 100644
          game.system.set_input(input);
          let outcome = game.system.run_frame();
          // the overlay reads the game the program was built on, not another one its library opened
-@@ -1604,7 +1967,7 @@ impl App {
+@@ -1604,7 +1950,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -4711,7 +4738,7 @@ index 301e984..301fbdf 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1629,6 +1992,7 @@ impl App {
+@@ -1629,6 +1975,7 @@ impl App {
          }
          // the time it took isn't the game's to make up
          self.next_frame = Instant::now();
@@ -4719,7 +4746,16 @@ index 301e984..301fbdf 100644
      }
  
      /// loads the running game's state from the slot chosen
-@@ -1656,6 +2020,7 @@ impl App {
+@@ -1646,7 +1993,7 @@ impl App {
+             Ok(()) => {
+                 log::info!("loaded the state from {}", path.display());
+                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
+-                self.menus.menu_open = false;
++                self.menus.settings_open = false;
+                 // the overlay's line was about the memory b4, the next frame gives the one about the state
+                 self.overlay_corner = None;
+                 if let Some(audio) = &self.audio {
+@@ -1656,6 +2003,7 @@ impl App {
              Err(error) => self.menus.message = Some(error),
          }
          self.next_frame = Instant::now();
@@ -4727,7 +4763,16 @@ index 301e984..301fbdf 100644
      }
  
      /// the file of the running game's cheats
-@@ -1685,7 +2050,14 @@ impl App {
+@@ -1677,7 +2025,7 @@ impl App {
+         // when the chosen slot was saved to, while the menu shows it
+         let saved = self
+             .menus
+-            .menu_open
++            .settings_open
+             .then(|| self.state_path(self.menus.slot))
+             .flatten()
+             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+@@ -1685,10 +2033,17 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -4742,13 +4787,17 @@ index 301e984..301fbdf 100644
 +        });
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
-         let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +2069,12 @@ impl App {
+-        let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
++        let room = self.room.as_ref().filter(|_| self.menus.settings_open).map(|connection| {
+             let members = connection.members();
+             menus::RoomView {
+                 name: connection.room().to_owned(),
+@@ -1697,30 +2052,27 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
 -        let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {
-+        let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open || self.menus.settings_open).map(|game| {
++        let cheats = self.game.as_ref().filter(|_| self.menus.settings_open).map(|game| {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -4757,20 +4806,33 @@ index 301e984..301fbdf 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +2085,10 @@ impl App {
+             match &game {
+-                Some((name, fps, recompiled)) => {
+-                    actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
++                Some((_, fps, recompiled)) => {
++                    actions.extend(menus.game(ui, show_fps.then_some(*fps), *recompiled, fast));
+                     if let Some(text) = &corner {
                          menus::corner(ui.ctx(), text);
                      }
                  }
 -                None => actions.extend(menus.library(ui, library, settings, jobs, waiting)),
+-            }
+-            let own = program_id.is_some_and(|id| settings.has_own(id));
+-            actions.extend(menus.settings(ui.ctx(), settings, own));
+-            actions.extend(menus.game_settings(ui.ctx(), settings));
+-            if menus.multiplayer_open {
+-                actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
 +                None => actions.extend(menus.library(ui, library, settings, jobs, waiting, data_dir.as_deref(), pad_name.as_deref())),
              }
-             let own = program_id.is_some_and(|id| settings.has_own(id));
--            actions.extend(menus.settings(ui.ctx(), settings, own));
-+            actions.extend(menus.settings(ui.ctx(), settings, own, data_dir.as_deref(), program_id, cheats.as_deref(), pad_name.as_deref()));
-             actions.extend(menus.game_settings(ui.ctx(), settings));
-             if menus.multiplayer_open {
-                 actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2133,8 @@ impl App {
+-            if let Some(cheats) = &cheats {
+-                actions.extend(menus.cheats(ui.ctx(), cheats));
++            if let Some((name, _, _)) = &game {
++                let session = menus::PauseView { name, room: room.as_ref(), saved: saved.as_deref(), jobs, waiting: waiting.len() };
++                actions.extend(menus.settings(ui.ctx(), settings, Some(&session), data_dir.as_deref(), program_id, cheats.as_deref(), pad_name.as_deref()));
+             }
+             if let Some(request) = &keyboard {
+                 actions.extend(menus.keyboard(ui.ctx(), request));
+@@ -1759,7 +2111,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -4862,7 +4924,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..ba9fc0f 100644
+index d3478f8..7b0d24b 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,32 +4,42 @@ use std::collections::HashMap;
@@ -4924,7 +4986,7 @@ index d3478f8..ba9fc0f 100644
      Fullscreen,
      /// copy what a report on the game needs
      CopyReport,
-@@ -63,10 +78,40 @@ pub enum Action {
+@@ -63,19 +78,43 @@ pub enum Action {
      ReloadCheats,
      /// show the cheats folder (no judgment)
      CheatsFolder,
@@ -4935,6 +4997,10 @@ index d3478f8..ba9fc0f 100644
  
  #[derive(Default)]
  pub struct Menus {
+-    /// the menu over a running game
+-    pub menu_open: bool,
+-    /// the cheats window, and the cheat being written in it
+-    pub cheats_open: bool,
 +    selected: u64,
 +    tab: usize,
 +    section: usize,
@@ -4962,10 +5028,23 @@ index d3478f8..ba9fc0f 100644
 +    pub(crate) controls_dev_pad: bool,
 +    pub(crate) controls_msg: String,
 +    pub(crate) launcher_cheats: Option<(u64, Vec<(String, bool, String, bool)>)>,
-     /// the menu over a running game
-     pub menu_open: bool,
-     /// the cheats window, and the cheat being written in it
-@@ -97,10 +142,16 @@ pub struct Menus {
+     cheat_name: String,
+     cheat_code: String,
+     pub settings_open: bool,
+-    /// the game whose own settings are open, its id and its name
+-    pub game_settings: Option<(u64, String)>,
+     /// the binding waiting for a key, by its place in Keys::all_mut
+     pub rebinding: Option<usize>,
+     /// the controller binding waiting for a button, by its place in PadButtons::all_mut
+@@ -87,7 +126,6 @@ pub struct Menus {
+     /// the slot states get saved to and loaded from, 1 to 9
+     pub slot: u8,
+     /// the multiplayer window, and the password typed in it
+-    pub multiplayer_open: bool,
+     pub room_password: String,
+     /// the icons of the games offered for Download Play
+     dlp_icons: HashMap<u64, egui::TextureHandle>,
+@@ -97,10 +135,16 @@ pub struct Menus {
      typing: Option<(Request, String)>,
      /// the library's games to recompile once the player agrees to download a compiler for them
      pub compiler_offer: Option<Vec<Wanted>>,
@@ -4983,7 +5062,7 @@ index d3478f8..ba9fc0f 100644
  /// the room the player is in, as the multiplayer window shows it
  pub struct RoomView {
      pub name: String,
-@@ -133,6 +184,7 @@ pub struct OfferView {
+@@ -133,6 +177,7 @@ pub struct OfferView {
  
  /// the picture behind the library, decoded away from the UI
  #[derive(Default)]
@@ -4991,10 +5070,13 @@ index d3478f8..ba9fc0f 100644
  struct Background {
      /// the file shown or being read
      path: Option<PathBuf>,
-@@ -204,185 +256,6 @@ impl Menus {
-         self.menu_open || self.settings_open || self.game_settings.is_some()
-     }
- 
+@@ -201,186 +246,7 @@ fn cover(area: Vec2, picture: [usize; 2]) -> egui::Rect {
+ impl Menus {
+     /// is something open that stops the game while it is
+     pub fn over_game(&self) -> bool {
+-        self.menu_open || self.settings_open || self.game_settings.is_some()
+-    }
+-
 -    /// the library, filling the window, waiting are the games waiting for their turn to recompile
 -    pub fn library(&mut self, ui: &mut egui::Ui, library: &Library, settings: &Settings, jobs: &[Job], waiting: &[Wanted]) -> Vec<Action> {
 -        let mut actions = Vec::new();
@@ -5172,21 +5254,32 @@ index d3478f8..ba9fc0f 100644
 -            });
 -        });
 -        actions
--    }
--
++        self.settings_open
+     }
+ 
      /// what goes over a running game, the menu when it's open and the frame rate when asked for
-     #[allow(clippy::too_many_arguments)]
+@@ -388,17 +254,13 @@ impl Menus {
      pub fn game(
-@@ -390,7 +263,7 @@ impl Menus {
+         &mut self,
          ui: &mut egui::Ui,
-         name: &str,
-         program_id: Option<u64>,
+-        name: &str,
+-        program_id: Option<u64>,
 -        fps: Option<f32>,
 +        fps: Option<(f32, f32)>,
          recompiled: bool,
          fast: bool,
-         jobs: &[Job],
-@@ -424,11 +297,13 @@ impl Menus {
+-        jobs: &[Job],
+-        waiting: usize,
+-        saved: Option<&str>,
+     ) -> Vec<Action> {
+-        let mut actions = Vec::new();
++        let actions = Vec::new();
+         let ctx = ui.ctx().clone();
++        if self.settings_open { return actions; }
+         if let Some((text, since)) = &self.toast {
+             if since.elapsed() < std::time::Duration::from_millis(2500) {
+                 egui::Area::new(egui::Id::new("toast"))
+@@ -424,152 +286,21 @@ impl Menus {
                      });
                  });
          }
@@ -5202,10 +5295,89 @@ index d3478f8..ba9fc0f 100644
                  });
              });
          }
-@@ -515,35 +390,33 @@ impl Menus {
-     pub fn cheats(&mut self, ctx: &egui::Context, cheats: &[(String, bool, String, bool)]) -> Vec<Action> {
-         let mut actions = Vec::new();
-         let mut open = self.cheats_open;
+-        if !self.menu_open {
+-            return actions;
+-        }
+-        egui::Window::new("Paused")
+-            .collapsible(false)
+-            .resizable(false)
+-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+-            .show(&ctx, |ui| {
+-                ui.label(RichText::new(name).strong());
+-                ui.label(RichText::new(if recompiled { "running its recompiled code" } else { "interpreted" }).weak());
+-                ui.add_space(6.0);
+-                let wide = |ui: &mut egui::Ui, text: &str| ui.add_sized([200.0, 28.0], egui::Button::new(text)).clicked();
+-                if wide(ui, "Resume") {
+-                    actions.push(Action::Resume);
+-                }
+-                if wide(ui, "Reset") {
+-                    actions.push(Action::Reset);
+-                }
+-                if wide(ui, "Fullscreen") {
+-                    actions.push(Action::Fullscreen);
+-                }
+-                ui.add_space(4.0);
+-                ui.horizontal(|ui| {
+-                    ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
+-                    ui.label(RichText::new(saved.unwrap_or("empty")).weak());
+-                });
+-                ui.horizontal(|ui| {
+-                    if ui.add_sized([98.0, 28.0], egui::Button::new("Save state")).on_hover_text("F5 saves to this slot while playing.").clicked() {
+-                        actions.push(Action::SaveState);
+-                    }
+-                    if ui
+-                        .add_enabled(saved.is_some(), egui::Button::new("Load state").min_size(Vec2::new(98.0, 28.0)))
+-                        .on_hover_text("F8 loads this slot while playing.")
+-                        .clicked()
+-                    {
+-                        actions.push(Action::LoadState);
+-                    }
+-                });
+-                ui.add_space(4.0);
+-                if wide(ui, "Settings") {
+-                    self.settings_open = true;
+-                }
+-                if let Some(program_id) = program_id.filter(|_| wide(ui, "Settings for this game")) {
+-                    self.game_settings = Some((program_id, name.to_owned()));
+-                }
+-                if wide(ui, "Cheats") {
+-                    self.cheats_open = true;
+-                }
+-                if wide(ui, "Multiplayer") {
+-                    self.multiplayer_open = true;
+-                }
+-                if ui
+-                    .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
+-                    .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
+-                    .clicked()
+-                {
+-                    actions.push(Action::ChooseCameraPicture);
+-                }
+-                if wide(ui, "Copy info for a report") {
+-                    actions.push(Action::CopyReport);
+-                }
+-                if wide(ui, "Back to the library") {
+-                    actions.push(Action::Library);
+-                }
+-                if wide(ui, "Quit") {
+-                    actions.push(Action::Quit);
+-                }
+-                for job in jobs.iter().filter(|job| !job.stage().finished()) {
+-                    ui.separator();
+-                    ui.label(&job.name);
+-                    progress(ui, job);
+-                }
+-                if waiting > 0 {
+-                    ui.label(RichText::new(format!("{waiting} more waiting to recompile")).weak());
+-                }
+-            });
+         actions
+     }
+ 
+-    /// the cheats window over a game, when open, its cheats by name, if each is on, and their notes
+-    pub fn cheats(&mut self, ctx: &egui::Context, cheats: &[(String, bool, String, bool)]) -> Vec<Action> {
+-        let mut actions = Vec::new();
+-        let mut open = self.cheats_open;
 -        egui::Window::new("Cheats").open(&mut open).default_width(380.0).show(ctx, |ui| {
 -            let mut checkbox = |ui: &mut egui::Ui, index: usize, name: &str, enabled: bool, notes: &str| {
 -                let mut on = enabled;
@@ -5218,48 +5390,76 @@ index d3478f8..ba9fc0f 100644
 -                }
 -            };
 -            // Zakuro's own, tested on this build of the game
-+        egui::Window::new("Cheats").open(&mut open).default_width(420.0).show(ctx, |ui| {
-+            let mut dummy = usize::MAX;
-+            let mut oc = OptContext::new(ui, 0.9, BLUE, &mut dummy);
-             if cheats.iter().any(|cheat| cheat.3) {
+-            if cheats.iter().any(|cheat| cheat.3) {
 -                ui.label(RichText::new("Enhancements").strong());
-+                oc.section("Enhancements");
-                 for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| cheat.3) {
+-                for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| cheat.3) {
 -                    checkbox(ui, index, name, *enabled, "");
 -                    // what it does to the game and who made it, in sight b4 it gets turned on
 -                    ui.indent(index, |ui| ui.label(RichText::new(notes).weak().small()));
-+                    let mut on = *enabled;
-+                    if oc.toggle(name, &mut on, false, notes) {
-+                        actions.push(Action::Cheat(index, on));
-+                    }
-                 }
+-                }
 -                ui.separator();
-             }
-             if !cheats.iter().any(|cheat| !cheat.3) {
-                 ui.label(RichText::new("No cheats yet. Add one below, or put the cheat file Citra or Azahar has for this game in the cheats folder.").weak());
-+            } else {
-+                oc.section("Cheats");
-+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |u| {
-+                    let mut d2 = usize::MAX;
-+                    let mut sc = OptContext::new(u, 0.9, BLUE, &mut d2);
-+                    for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| !cheat.3) {
-+                        let mut on = *enabled;
-+                        if sc.toggle(name, &mut on, false, notes) {
-+                            actions.push(Action::Cheat(index, on));
-+                        }
-+                    }
-+                });
-             }
+-            }
+-            if !cheats.iter().any(|cheat| !cheat.3) {
+-                ui.label(RichText::new("No cheats yet. Add one below, or put the cheat file Citra or Azahar has for this game in the cheats folder.").weak());
+-            }
 -            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
 -                for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| !cheat.3) {
 -                    checkbox(ui, index, name, *enabled, notes);
 -                }
 -            });
-             ui.separator();
-             ui.label("Add a cheat");
-             ui.add(egui::TextEdit::singleline(&mut self.cheat_name).hint_text("Name"));
-@@ -678,179 +551,56 @@ impl Menus {
-         actions
+-            ui.separator();
+-            ui.label("Add a cheat");
+-            ui.add(egui::TextEdit::singleline(&mut self.cheat_name).hint_text("Name"));
+-            ui.add(egui::TextEdit::multiline(&mut self.cheat_code).hint_text("00000000 00000000").desired_rows(4).font(egui::TextStyle::Monospace));
+-            ui.horizontal(|ui| {
+-                if ui.button("Add").clicked() && !self.cheat_code.trim().is_empty() {
+-                    actions.push(Action::AddCheat(std::mem::take(&mut self.cheat_name), std::mem::take(&mut self.cheat_code)));
+-                }
+-                if ui.button("Reload").on_hover_text("Read the cheats again from their file, after changing it.").clicked() {
+-                    actions.push(Action::ReloadCheats);
+-                }
+-                if ui.button("Open the cheats folder").clicked() {
+-                    actions.push(Action::CheatsFolder);
+-                }
+-            });
+-        });
+-        self.cheats_open = open;
+-        actions
+-    }
+-
+-    /// the multiplayer window, when open, the room the player's in, or joining one and opening one
+-    pub fn multiplayer(&mut self, ctx: &egui::Context, settings: &mut Settings, room: Option<&RoomView>) -> Vec<Action> {
+-        let mut actions = Vec::new();
+-        let before = settings.clone();
+-        let mut open = self.multiplayer_open;
+-        egui::Window::new("Multiplayer").open(&mut open).default_width(380.0).show(ctx, |ui| {
++    fn wireless_panel(&mut self, ui: &mut egui::Ui, settings: &mut Settings, room: Option<&RoomView>, actions: &mut Vec<Action>) {
++        egui::ScrollArea::vertical().id_salt("wireless").show(ui, |ui| {
+             ui.label(
+                 RichText::new("Local wireless play with others goes through a room, which one of you opens and the others join over the network.")
+                     .weak(),
+@@ -671,214 +402,79 @@ impl Menus {
+                 }
+             }
+         });
+-        self.multiplayer_open = open;
+-        if *settings != before {
+-            actions.push(Action::Settings);
++    }
++
++    pub fn toggle_pause(&mut self, section: usize) {
++        if self.settings_open && self.controls_sub {
++            self.controls_sub = false;
++            return;
+         }
+-        actions
++        self.settings_open = !self.settings_open;
++        self.section = if self.settings_open { section } else { 0 };
++        self.opt_focus = 0;
++        self.opt_desc.clear();
++        self.rebinding = None;
++        self.rebinding_pad = None;
++        self.controls_sub = false;
      }
  
 -    /// the settings window, when open, own says the running game has settings of its own, which go over these
@@ -5269,7 +5469,7 @@ index d3478f8..ba9fc0f 100644
 +        &mut self,
 +        ctx: &egui::Context,
 +        settings: &mut Settings,
-+        _own: bool,
++        session: Option<&PauseView<'_>>,
 +        root: Option<&Path>,
 +        program_id: Option<u64>,
 +        cheats: Option<&[(String, bool, String, bool)]>,
@@ -5277,6 +5477,15 @@ index d3478f8..ba9fc0f 100644
 +    ) -> Vec<Action> {
          let mut actions = Vec::new();
 -        let before = settings.clone();
+-        let mut open = self.settings_open;
+-        // taller than a screen has room for, so it scrolls, and it can be dragged to any size that fits
+-        let room = ctx.content_rect().height() - 16.0;
+-        egui::Window::new("Settings")
+-            .id(egui::Id::new("settings"))
+-            .open(&mut open)
+-            .vscroll(true)
+-            .default_size([460.0, room])
+-            .max_height(room)
 +        if !self.settings_open {
 +            return actions;
 +        }
@@ -5287,15 +5496,6 @@ index d3478f8..ba9fc0f 100644
 +        let w = (sr.width() - 32.).min(1200. * scale).max(320.);
 +        let h = (sr.height() - 32.).min(640. * scale).max(240.);
 +        let panel_rect = egui::Rect::from_center_size(sr.center(), egui::vec2(w, h));
-         let mut open = self.settings_open;
--        // taller than a screen has room for, so it scrolls, and it can be dragged to any size that fits
--        let room = ctx.content_rect().height() - 16.0;
--        egui::Window::new("Settings")
--            .id(egui::Id::new("settings"))
--            .open(&mut open)
--            .vscroll(true)
--            .default_size([460.0, room])
--            .max_height(room)
 +        egui::Area::new(egui::Id::new("settings"))
 +            .fixed_pos(panel_rect.min)
 +            .order(egui::Order::Foreground)
@@ -5419,6 +5619,7 @@ index d3478f8..ba9fc0f 100644
 +                    id,
 +                    cheats.unwrap_or(&[]),
 +                    pad_name,
++                    session,
 +                    &mut actions,
                  );
 -
@@ -5463,22 +5664,41 @@ index d3478f8..ba9fc0f 100644
 -                if ui.button("Default controller").clicked() {
 -                    settings.pad = PadButtons::default();
 -                    self.rebinding_pad = None;
-+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.controls_sub && self.rebinding.is_none() && self.rebinding_pad.is_none() {
-+                    open = false;
-                 }
+-                }
              });
-         self.settings_open = open;
-         if !open {
-             self.rebinding = None;
-             self.rebinding_pad = None;
+-        self.settings_open = open;
+-        if !open {
+-            self.rebinding = None;
+-            self.rebinding_pad = None;
 -        }
 -        if *settings != before {
 -            actions.push(Action::Settings);
-+            self.controls_sub = false;
-         }
+-        }
          actions
      }
-@@ -878,7 +628,6 @@ impl Menus {
+ 
+-    /// the window of what a game has of its own, when open
+-    pub fn game_settings(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Vec<Action> {
+-        let mut actions = Vec::new();
+-        let Some((program_id, name)) = self.game_settings.clone() else { return actions };
++    fn overrides_panel(&mut self, ui: &mut egui::Ui, settings: &mut Settings, program_id: u64) {
+         let key = game_key(program_id);
+         let mut game = settings.per_game.get(&key).cloned().unwrap_or_default();
+         let before = game.clone();
+         let general: &Settings = settings;
+-        let mut open = true;
+-        let room = ctx.content_rect().height() - 16.0;
+-        egui::Window::new(format!("Settings for {name}"))
+-            .id(egui::Id::new("game settings"))
+-            .open(&mut open)
+-            .vscroll(true)
+-            .default_size([420.0, room.min(540.0)])
+-            .max_height(room)
+-            .show(ctx, |ui| {
++        egui::ScrollArea::vertical().id_salt("overrides").show(ui, |ui| {
+                 ui.label(RichText::new("Tick what this game is to have of its own. The rest follows the general settings.").weak());
+                 ui.separator();
+                 ui.heading("Graphics");
                  own(ui, &mut game.hardware_rasterizer, &general.hardware_rasterizer, rasterizer);
                  own(ui, &mut game.resolution, &general.resolution, resolution);
                  own(ui, &mut game.texture_packs, &general.texture_packs, texture_packs);
@@ -5486,7 +5706,25 @@ index d3478f8..ba9fc0f 100644
                  own(ui, &mut game.scale, &general.scale, window_scale);
                  own(ui, &mut game.layout, &general.layout, screens);
                  own(ui, &mut game.orientation, &general.orientation, rotation);
-@@ -1005,13 +754,13 @@ impl Menus {
+@@ -897,17 +493,12 @@ impl Menus {
+                     game = GameSettings::default();
+                 }
+             });
+-        if !open {
+-            self.game_settings = None;
+-        }
+         if game != before {
+             match game == GameSettings::default() {
+                 true => drop(settings.per_game.remove(&key)),
+                 false => drop(settings.per_game.insert(key, game)),
+             }
+-            actions.push(Action::Settings);
+         }
+-        actions
+     }
+ 
+     /// a message box, when there's something to tell
+@@ -1005,13 +596,13 @@ impl Menus {
      }
  }
  
@@ -5504,7 +5742,7 @@ index d3478f8..ba9fc0f 100644
              *own = ticked.then(|| general.clone());
          }
          let mut value = own.clone().unwrap_or_else(|| general.clone());
-@@ -1022,8 +771,21 @@ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl
+@@ -1022,8 +613,21 @@ fn own<T: Clone>(ui: &mut egui::Ui, own: &mut Option<T>, general: &T, row: impl
      });
  }
  
@@ -5527,7 +5765,7 @@ index d3478f8..ba9fc0f 100644
  }
  
  fn resolution(ui: &mut egui::Ui, value: &mut u32) {
-@@ -1032,13 +794,7 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
+@@ -1032,13 +636,7 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
  }
  
  fn texture_packs(ui: &mut egui::Ui, value: &mut bool) {
@@ -5542,7 +5780,7 @@ index d3478f8..ba9fc0f 100644
  }
  
  fn window_scale(ui: &mut egui::Ui, value: &mut u32) {
-@@ -1074,7 +830,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -1074,7 +672,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
  }
  
  fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
@@ -5551,7 +5789,7 @@ index d3478f8..ba9fc0f 100644
  }
  
  fn top_shape(ui: &mut egui::Ui, value: &mut TopShape) {
-@@ -1119,8 +875,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
+@@ -1119,8 +717,8 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
  
  /// what runs the game's code
  fn code(ui: &mut egui::Ui, recompiled: &mut bool) {
@@ -5562,7 +5800,7 @@ index d3478f8..ba9fc0f 100644
  }
  
  /// a line a GameOverlay keeps over the game, in the bottom right corner
-@@ -1136,6 +892,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
+@@ -1136,6 +734,7 @@ pub fn corner(ctx: &egui::Context, text: &str) {
  }
  
  /// the games that aren't recompiling or waiting to, each once, the same game being in the folder twice as a .3ds and a .cci say
@@ -5570,7 +5808,7 @@ index d3478f8..ba9fc0f 100644
  fn idle(games: impl Iterator<Item = Wanted>, jobs: &[Job], waiting: &[Wanted]) -> Vec<Wanted> {
      let busy = |id: u64| waiting.iter().any(|wanted| wanted.program_id == id) || jobs.iter().any(|job| job.program_id == id && !job.stage().finished());
      let mut idle: Vec<Wanted> = Vec::new();
-@@ -1155,6 +912,7 @@ fn progress(ui: &mut egui::Ui, job: &Job) {
+@@ -1155,6 +754,7 @@ fn progress(ui: &mut egui::Ui, job: &Job) {
          Stage::Generating => "finding the code".to_owned(),
          Stage::Compiling { done, total } => format!("compiling {done} of {total}"),
          Stage::Installing => "installing".to_owned(),
@@ -5578,15 +5816,60 @@ index d3478f8..ba9fc0f 100644
          Stage::Done => "done".to_owned(),
          Stage::Failed(error) => format!("failed, {error}"),
      };
-@@ -1212,7 +970,7 @@ mod tests {
+@@ -1203,6 +803,23 @@ mod tests {
+     }
+ 
+     /// the settings stay inside a short screen, scrolling in it instead of running past its bottom
++    #[test]
++    fn victor_pause_and_controls_use_one_panel() {
++        let mut menus = Menus::default();
++        menus.toggle_pause(0);
++        assert!(menus.over_game());
++        assert_eq!(menus.section, 0);
++        menus.toggle_pause(0);
++        assert!(!menus.over_game());
++        menus.toggle_pause(2);
++        assert_eq!(menus.section, 2);
++        menus.controls_sub = true;
++        menus.toggle_pause(0);
++        assert!(menus.over_game() && !menus.controls_sub);
++        menus.toggle_pause(0);
++        assert!(!menus.over_game());
++    }
++
+     #[test]
+     fn the_settings_fit_a_short_screen() {
+         let ctx = egui::Context::default();
+@@ -1212,7 +829,7 @@ mod tests {
          for _ in 0..3 {
              let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
              ctx.run_ui(input, |ui| {
 -                menus.settings(ui.ctx(), &mut settings, false);
-+                menus.settings(ui.ctx(), &mut settings, false, None, None, None, None);
++                menus.settings(ui.ctx(), &mut settings, None, None, None, None, None);
              })
              .drop_without_applying_deltas();
          }
+@@ -1250,17 +867,17 @@ mod tests {
+     #[test]
+     fn a_games_settings_fit_a_short_screen() {
+         let ctx = egui::Context::default();
+-        let mut menus = Menus { game_settings: Some((0x0004_0000_0012_3400, "A game".to_owned())), ..Menus::default() };
++        let mut menus = Menus { settings_open: true, section: 7, ..Menus::default() };
+         let mut settings = Settings::default();
+         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 360.0));
+         for _ in 0..3 {
+             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+             ctx.run_ui(input, |ui| {
+-                menus.game_settings(ui.ctx(), &mut settings);
++                menus.settings(ui.ctx(), &mut settings, None, None, Some(X_ID), None, None);
+             })
+             .drop_without_applying_deltas();
+         }
+-        let window = ctx.memory(|memory| memory.area_rect(egui::Id::new("game settings"))).unwrap();
++        let window = ctx.memory(|memory| memory.area_rect(egui::Id::new("settings"))).unwrap();
+         assert!(screen.contains_rect(window), "{window:?} in {screen:?}");
+         assert!(settings.per_game.is_empty(), "opening the window gives the game nothing");
+     }
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
 index 6d8b6b7..74c1251 100644
 --- a/crates/zakuro/src/recompile.rs

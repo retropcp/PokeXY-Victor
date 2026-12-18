@@ -282,6 +282,7 @@ impl Menus {
                     id,
                     &[],
                     controller,
+                    None,
                     &mut actions,
                 );
                 bar_dot = LILAC;

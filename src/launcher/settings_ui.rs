@@ -1,3 +1,11 @@
+pub struct PauseView<'a> {
+    pub name: &'a str,
+    pub saved: Option<&'a str>,
+    pub room: Option<&'a RoomView>,
+    pub jobs: &'a [Job],
+    pub waiting: usize,
+}
+
 // Settings tabs (Files, Controls, Video, Audio, Cheats, and Quit in-game) matching PokeLA-Victor.
 
 impl Menus {
@@ -14,6 +22,7 @@ impl Menus {
         title_id: u64,
         cheats: &[(String, bool, String, bool)],
         pad_name: Option<&str>,
+        session: Option<&PauseView<'_>>,
         actions: &mut Vec<Action>,
     ) {
         let p = ui.painter();
@@ -30,7 +39,7 @@ impl Menus {
         child.spacing_mut().item_spacing = vec2(8. * scale, 8. * scale);
 
         let tab_names: &[&str] = if in_game {
-            &["Controls", "Video", "Audio", "Cheats", "Quit"]
+            &["Game", "Saves", "Controls", "Video", "Audio", "Cheats", "Multiplayer", "Per-game", "Quit"]
         } else {
             &["Files", "Controls", "Video", "Audio", "Cheats"]
         };
@@ -50,7 +59,7 @@ impl Menus {
                 .layout_no_wrap(name.to_owned(), FontId::proportional(17. * scale), TEXT)
                 .size()
                 .x
-                + 40. * scale;
+                + (if in_game { 24. } else { 40. }) * scale;
             let tr = Rect::from_min_size(pos2(tx, bar_rect.min.y), vec2(tw, tab_h));
             let resp = child
                 .interact(tr, child.id().with(("settings_subtab", i)), egui::Sense::click())
@@ -109,6 +118,9 @@ impl Menus {
 
         let active_name = tab_names[self.section];
         match active_name {
+            "Game" | "Saves" => self.session_tab(&mut body, scale, theme, session, active_name == "Saves", actions),
+            "Multiplayer" => self.wireless_panel(&mut body, settings, session.and_then(|s| s.room), actions),
+            "Per-game" => self.overrides_panel(&mut body, settings, title_id),
             "Files" => self.draw_files_tab(&mut body, scale, theme, root, actions),
             "Controls" => self.draw_controls_tab(&mut body, scale, theme, settings, pad_name, actions),
             "Video" => self.draw_video_tab(&mut body, scale, theme, settings, actions),
@@ -776,6 +788,15 @@ impl Menus {
                 actions.push(if in_game { Action::ReloadCheats } else { Action::ReloadCheatsForTitle(title_id) });
             }
 
+            if in_game {
+                ctx.section("Add a cheat");
+                ctx.ui.add(egui::TextEdit::singleline(&mut self.cheat_name).hint_text("Name"));
+                ctx.ui.add(egui::TextEdit::multiline(&mut self.cheat_code).desired_rows(3)
+                    .hint_text("00000000 00000000").font(egui::TextStyle::Monospace));
+                if ctx.action("Add cheat", "", "Save this cheat for the active game.", false, self.cheat_code.trim().is_empty(), false) {
+                    actions.push(Action::AddCheat(std::mem::take(&mut self.cheat_name), std::mem::take(&mut self.cheat_code)));
+                }
+            }
             if active_list.is_empty() {
                 ctx.section("No cheats found");
                 ctx.action(
@@ -809,6 +830,52 @@ impl Menus {
         self.opt_desc = desc;
     }
 
+    fn session_tab(&mut self, ui: &mut egui::Ui, scale: f32, theme: Theme,
+                   session: Option<&PauseView<'_>>, saves: bool, actions: &mut Vec<Action>) {
+        let mut focus = self.opt_focus;
+        let mut desc = self.opt_desc.clone();
+        let id = if saves { "state_slots" } else { "session" };
+        two_pane_settings(ui, id, scale, theme.accent, &mut focus, &mut desc, |ctx| {
+            if saves {
+                ctx.section("Save states");
+                let mut slot = i32::from(self.slot.max(1));
+                let changed = ctx.int("Slot", &mut slot, 1, 9, 1, 1, "", "Choose a snapshot slot for this game.");
+                self.slot = slot as u8;
+                let saved = session.and_then(|s| s.saved).filter(|_| !changed);
+                ctx.section(if changed { "Checking slot…" } else { saved.unwrap_or("Empty slot") });
+                if ctx.action("Save state", "F5", "Save the current moment, replacing any snapshot in this slot. Your regular game save stays separate.", false, changed, false) {
+                    actions.push(Action::SaveState);
+                }
+                if ctx.action("Load state", "F8", "Resume this snapshot. Unsaved progress since then will be lost.", false, saved.is_none(), false) {
+                    actions.push(Action::LoadState);
+                }
+                if let Some((text, since)) = &self.toast {
+                    if since.elapsed().as_secs_f32() < 2.5 { ctx.ui.label(text.as_str()); }
+                }
+                return;
+            }
+            ctx.section(session.map_or("Paused", |s| s.name));
+            for (label, key, hint, action) in [
+                ("Resume", "Esc", "Continue playing.", Action::Resume),
+                ("Fullscreen", "F11", "Switch between fullscreen and windowed mode.", Action::Fullscreen),
+                ("Camera picture", "", "Choose a picture for the 3DS camera, such as a QR code.", Action::ChooseCameraPicture),
+                ("Copy report", "", "Copy technical details for a bug report.", Action::CopyReport),
+                ("Reset game", "", "Restart the game. Unsaved progress will be lost.", Action::Reset),
+            ] {
+                if ctx.action(label, key, hint, false, false, false) { actions.push(action); }
+            }
+            if let Some(s) = session {
+                for job in s.jobs.iter().filter(|j| !j.stage().finished()) {
+                    ctx.section(&job.name);
+                    progress(ctx.ui, job);
+                }
+                if s.waiting > 0 { ctx.ui.label(format!("{} builds queued", s.waiting)); }
+            }
+        });
+        self.opt_focus = focus;
+        self.opt_desc = desc;
+    }
+
     fn draw_quit_tab(&mut self, ui: &mut egui::Ui, scale: f32, theme: Theme, actions: &mut Vec<Action>) {
         let mut focus = self.opt_focus;
         let mut desc = self.opt_desc.clone();
@@ -823,7 +890,6 @@ impl Menus {
                 false,
             ) {
                 self.settings_open = false;
-                self.menu_open = false;
                 actions.push(Action::Library);
             }
             if ctx.action(
