@@ -174,7 +174,7 @@ index 5ac7cc7..910536b 100644
              text.push_str(&format!("{address:08X}\n"));
          }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..48b52e8 100644
+index 5f4504b..ef9a5f1 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,9 +15,11 @@ pub mod microphone;
@@ -300,7 +300,7 @@ index 5f4504b..48b52e8 100644
              interpreted_instructions: 0,
              recompiled_instructions: 0,
          }
-@@ -322,6 +324,37 @@ impl System {
+@@ -322,16 +324,49 @@ impl System {
  
      // the run loop
  
@@ -338,16 +338,18 @@ index 5f4504b..48b52e8 100644
      /// runs one frame of emulation
      pub fn run_frame(&mut self) -> FrameOutcome {
          // HID samples its inputs on its own, pressed or not
-@@ -329,9 +362,11 @@ impl System {
+-        let input = self.services.hid.input;
          self.idle_interrupted(false);
-         services::hid::update(self, input);
+-        services::hid::update(self, input);
++        if let Some(input) = xy_patch::begin_frame(self) {
++            services::hid::update(self, input);
++        }
          cheats::run(self);
 -        // run up to the boundary step() would end the frame at and end it here once,
 -        // not again when the next frame's first step sees it passed
 -        let deadline = self.next_frame_boundary;
 +        // Advance one frame's dt worth of CPU cycles (keeping 1.0x CPU_CLOCK_HZ & audio DSP timing),
 +        // then fire a single VBlank/GSP end_frame boundary.
-+        xy_patch::begin_frame(self);
 +        let deadline = self.cpu.cycles + self.frame_cycles();
 +        self.next_frame_boundary = deadline;
          while self.cpu.cycles < deadline {
@@ -1008,10 +1010,10 @@ index 50cfbc3..60d8b70 100644
          self.prefetch_aborts.clear();
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..3ad21b9
+index 0000000..8266844
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,676 @@
 +//! Runtime patches for Pokemon X and Y:
 +//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
 +//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
@@ -1026,6 +1028,7 @@ index 0000000..3ad21b9
 +
 +use crate::kernel::thread::CPU_CLOCK_HZ;
 +use crate::memory::{Memory, MemoryRegion, MemoryState, Permission};
++use crate::services::hid::PadState;
 +use crate::System;
 +
 +/// Pokemon X title ID (USA/EUR/JPN/KOR share the 00055D00 program ID).
@@ -1073,6 +1076,7 @@ index 0000000..3ad21b9
 +    cro_base: Option<VAddr>,
 +    set_rot_plt: Option<SavedWord>,
 +    rot_actors: Vec<RotActor>,
++    pending_buttons: PadState,
 +}
 +
 +pub fn is_pokemon_xy_id(program_id: u64) -> bool {
@@ -1179,19 +1183,34 @@ index 0000000..3ad21b9
 +// Fixed-count scripts, movement and physics consume elapsed time at their
 +// original rates. Drawing runs independently on every host refresh.
 +fn crossings(start: u64, elapsed: u64) -> u32 {
-+    let crossed = |rate: u128| {
-+        let tick = |at: u128| (at * rate + CPU_CLOCK_HZ as u128 / 2) / CPU_CLOCK_HZ as u128;
-+        tick(start as u128) != tick(start as u128 + elapsed as u128)
-+    };
-+    crossed(30) as u32 | ((crossed(60) as u32) << 1)
++    // Subdivide a single clock so every 30 Hz tick also samples HID at 60 Hz.
++    let tick = |at: u128| (at * 60 + CPU_CLOCK_HZ as u128 / 2) / CPU_CLOCK_HZ as u128;
++    let first = tick(start as u128);
++    let last = tick(start as u128 + elapsed as u128);
++    (first / 2 != last / 2) as u32 | (((first != last) as u32) << 1)
 +}
 +
-+pub(crate) fn begin_frame(system: &mut System) {
-+    if system.xy_patch.is_none() { return; }
-+    if !system.memory.is_readable(DT_STATE_VA, 24) { return; }
++// A short tap between logic ticks must survive until the game reads HID.
++// Sample the current axes on that tick, without queuing stale directions.
++pub(crate) fn begin_frame(system: &mut System) -> Option<crate::services::hid::InputState> {
++    let mut input = system.services.hid.input;
++    if system.xy_patch.is_none() || !system.memory.is_readable(DT_STATE_VA, 24) {
++        return Some(input);
++    }
 +    let mask = crossings(system.cpu.cycles, system.frame_cycles());
 +    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 16, mask);
 +    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 20, 0x58594454);
++    let state = system.xy_patch.as_mut()?;
++    input.buttons = sample_buttons(&mut state.pending_buttons, input.buttons, mask)?;
++    Some(input)
++}
++
++fn sample_buttons(pending: &mut PadState, buttons: PadState, mask: u32) -> Option<PadState> {
++    if mask == 0 {
++        *pending |= buttons;
++        return None;
++    }
++    Some(buttons | std::mem::take(pending))
 +}
 +
 +fn scan_exe(memory: &mut Memory, base: VAddr, max_len: u32) -> Option<XyState> {
@@ -1539,6 +1558,31 @@ index 0000000..3ad21b9
 +    use crate::services::tests::system_with_thread;
 +
 +    #[test]
++    fn victor_short_tap_reaches_logic_once() {
++        let mut pending = PadState::empty();
++        assert_eq!(sample_buttons(&mut pending, PadState::A, 0), None);
++        assert_eq!(sample_buttons(&mut pending, PadState::empty(), 0), None);
++        assert_eq!(sample_buttons(&mut pending, PadState::empty(), 2), Some(PadState::A));
++        assert_eq!(sample_buttons(&mut pending, PadState::empty(), 3), Some(PadState::empty()));
++    }
++
++    #[test]
++    fn victor_entry_hints_check_both_pages_and_mode() {
++        use recomp3ds::{build::xy_verified_entries, discover::Program, image::Segment};
++        use sha2::{Digest, Sha256};
++        let mut program = Program {
++            text: Segment { base: 0x100000, bytes: vec![0; 8192] },
++            seeds: Vec::new(),
++            slots: None,
++        };
++        let digest = format!("{:x}", Sha256::digest(&program.text.bytes));
++        let hints = format!("{digest} 100000 100001 100002 100001 101000 0");
++        assert_eq!(xy_verified_entries(&mut program, &hints), 2);
++        program.text.bytes[8191] = 1;
++        assert_eq!(xy_verified_entries(&mut program, &hints), 0);
++    }
++
++    #[test]
 +    fn victor_schedule_matches_only_complete_translations() {
 +        let body = "/* 0010E514 E5D4000D */ reg0_ = v; /* 0010E518 E3500000 */
 +            /* 0010E520 E5D4000E */ reg0_ = v; /* 0010E524 E2300001 */
@@ -1562,6 +1606,7 @@ index 0000000..3ad21b9
 +            for f in 0..hz {
 +                let start = f * CPU_CLOCK_HZ / hz;
 +                let mask = crossings(start, (f+1)*CPU_CLOCK_HZ/hz - start);
++                assert_ne!(mask, 1);
 +                counts[0] += mask & 1;
 +                counts[1] += mask >> 1;
 +            }

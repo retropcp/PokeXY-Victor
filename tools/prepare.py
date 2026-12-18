@@ -85,7 +85,7 @@ def quiet_compiler():
     assert build_code.count(seed) == build_code.count(emit) == 1
     build_code = build_code.replace(seed, """    let xy = matches!(title.program_id(), 0x0004000000055D00 | 0x0004000000055E00);
     if xy {
-        let count = xy_entries(&mut programs[0].1);
+        let count = xy_entries(&mut programs[0].1, title.program_id());
         events(Event::Note(format!("Verified {count} additional native entry points")));
     }
 """ + seed).replace(emit, """    let mut generated = codegen::generate(&units, &replaced);

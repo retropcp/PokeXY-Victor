@@ -1,13 +1,33 @@
 // Known executable entry points, verified against both mapped pages before
 // adding them to the static discovery pass. No game bytes are bundled.
-pub fn xy_entries(program: &mut Program) -> usize {
+pub fn xy_entries(program: &mut Program, title: u64) -> usize {
+    let mut candidates = include_str!("xy_entries.txt").to_owned();
+    // Learn local misses on the next rebuild. Read directory names only,
+    // never a library or generated code. Validate against the current image.
+    let dir = abi::library_dir().map(|root| root.join("jit").join(format!("{title:016X}")));
+    let prefix = format!("v1-{}-", abi::GENERATION);
+    if let Some(entries) = dir.and_then(|p| std::fs::read_dir(p).ok()) {
+        for entry in entries.take(512).flatten() {
+            let name = entry.file_name();
+            let Some((pc, digest)) = name.to_str().and_then(|n| n.strip_prefix(&prefix))
+                .and_then(|n| n.split_once('-')) else { continue };
+            if pc.len() != 8 || digest.len() != 64 ||
+                !pc.bytes().chain(digest.bytes()).all(|b| b.is_ascii_hexdigit()) { continue; }
+            candidates.push_str(&format!("\n{digest} {pc}"));
+        }
+    }
+    xy_verified_entries(program, &candidates)
+}
+
+pub fn xy_verified_entries(program: &mut Program, candidates: &str) -> usize {
     use sha2::{Digest, Sha256};
-    let mut added = 0;
-    for row in include_str!("xy_entries.txt").lines() {
+    let mut found = std::collections::BTreeSet::new();
+    for row in candidates.lines() {
         let mut parts = row.split_whitespace();
         let Some(expected) = parts.next() else { continue };
         let mut checked = None;
         for pc in parts.filter_map(|s| u32::from_str_radix(s, 16).ok()) {
+            if pc & 3 == 2 || found.contains(&pc) { continue; }
             let base = pc & !4095;
             if checked != Some(base) {
                 let Some(start) = base.checked_sub(program.text.base) else { continue };
@@ -16,11 +36,11 @@ pub fn xy_entries(program: &mut Program) -> usize {
                 if format!("{:x}", Sha256::digest(bytes)) != expected { continue; }
                 checked = Some(base);
             }
-            program.seeds.push((pc, Source::Hint));
-            added += 1;
+            found.insert(pc);
         }
     }
-    added
+    program.seeds.extend(found.iter().map(|&pc| (pc, Source::Hint)));
+    found.len()
 }
 
 // Specialize the translated app loop before C compilation. Validate the
