@@ -133,7 +133,7 @@ pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool,
 
 // Visual-only passes between logic ticks. Keep the event dispatch loops and
 // the clip-completion callback on the original schedule.
-pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
+pub fn xy_visual(files: &mut [(String, String)], field: usize, sequence: Option<usize>) -> (bool, bool) {
     const HOOKS: &[(&str, &str)] = &[
         ("/* 0010E534 E3A06001 */", "victor_begin(ctx);"),
         ("/* 0010E704 E320F000 */", "if (!reg6_) victor_render(ctx, reg13_);"),
@@ -144,6 +144,10 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
         ("/* 003A91B0 8A000007 */", "if (victor_sampling()) goto L_003A91D4;"),
         ("/* 003609A8 E92D47F0 */", "if (reg1_ == 1) victor_view(ctx, reg0_);"),
         ("/* 00465238 E92D4070 */", "victor_model(ctx, reg0_, reg1_);"),
+        ("/* 0000BEB4 EBFFD257 */", "if (mem_read32(ctx, module_base + 0x81Cu) == 0x0037C92Cu) victor_key(ctx, reg0_, vfp0_, 0x0037C92Cu, 0);"),
+        ("/* 0000ED14 EAFFC721 */", "if (mem_read32(ctx, module_base + 0x9A4u) == 0x00397CF0u) victor_key(ctx, reg0_, vfp0_, 0x00397CF0u, 0);"),
+        ("/* 00372D68 E92D4FF0 */", "if (reg2_) victor_scene(ctx, reg0_, reg1_);"),
+        ("/* 0000F448 E12FFF12 */", "if (reg2_ == 0x00451704u) victor_key(ctx, reg0_, vfp0_, reg2_, reg1_);"),
     ];
     let camera = format!("m{field:03}_f_00021754");
     let groups: &[(&str, &[usize], &[&str])] = &[
@@ -156,21 +160,41 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
         ("f_003A8E18", &[5, 6], &["L_003A8FD0:", "L_003A91D4:", "/* 003A919C 0BFFB98D */"]),
     ];
     let mut units = std::collections::BTreeMap::<usize, Vec<usize>>::new();
-    for &(name, hooks, guards) in groups {
+    let locate = |name: &str, hooks: &[usize], guards: &[&str]| -> Option<usize> {
+
         let function = format!("uint32_t {name}(Context *ctx) {{");
         let mut found = None;
         for (i, (file, src)) in files.iter().enumerate() {
             if !file.starts_with("code") { continue; }
             let Some((_, rest)) = src.split_once(&function) else { continue };
-            let Some((body, _)) = rest.split_once("\n}") else { return false };
+            let Some((body, _)) = rest.split_once("\n}") else { return None };
             if found.is_some() || !src.starts_with("#include \"recomp.h\"\n") ||
                 !guards.iter().all(|&s| body.contains(s)) ||
                 !hooks.iter().all(|&n| body.contains(HOOKS[n].0) && src.matches(HOOKS[n].0).count() == 1)
-            { return false; }
+            { return None; }
             found = Some(i);
         }
-        let Some(i) = found else { return false };
+        found
+    };
+    for &(name, hooks, guards) in groups {
+        let Some(i) = locate(name, hooks, guards) else { return (false, false) };
         units.entry(i).or_default().extend_from_slice(hooks);
+    }
+    // Sequence modules use absolute timeline positions. Install this set
+    // independently, so revisions with different scripts retain field motion.
+    let scripts = sequence.and_then(|id| {
+        let camera = locate(&format!("m{id:03}_f_0000BE4C"), &[9], &["/* 0000BEB0 EEB80AC0 */"])?;
+        let actor = locate(&format!("m{id:03}_f_0000EC84"), &[10], &["/* 0000ECEC EEB80AC0 */"])?;
+        let scene = locate("f_00372D68", &[11], &["/* 00372D94 E12FFF31 */"])?;
+        let model = locate(&format!("m{id:03}_f_0000F3B0"), &[12], &["/* 0000F43C EEB80AC0 */", "/* 0000F440 E5941034 */"])?;
+        locate("f_0037C014", &[], &["/* 0037C01C E1D001FE */", "/* 0037C03C E12FFF32 */"])?;
+        locate("f_00451704", &[], &["/* 00451724 1D820A04 */"])?;
+        Some([camera, actor, scene, model])
+    });
+    if let Some(indices) = scripts {
+        for (offset, i) in indices.into_iter().enumerate() {
+            units.entry(i).or_default().push(9 + offset);
+        }
     }
     for (i, hooks) in units {
         let source = &mut files[i].1;
@@ -183,5 +207,5 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
         source.insert_str(pos, include_str!("visual.h"));
         if hooks.contains(&0) { source.insert_str(pos, "#define VICTOR_VISUAL_IMPL\n"); }
     }
-    true
+    (true, scripts.is_some())
 }

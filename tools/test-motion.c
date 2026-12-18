@@ -22,6 +22,8 @@ static uint32_t mem_read32(Context *ctx, uint32_t address) {
         case 0x01F0011C: return ctx->now >> 32;
         case 0x01F00120: return ctx->epoch;
         case 0x01F00114: return 0x58594454;
+        case model: return 0x510000;
+        case 0x510008: return 0x0037C014;
         case model + 0x93c: return actor;
         case model + 0x6c: return target;
         case camera + 0x64: return target;
@@ -34,10 +36,17 @@ static uint32_t mem_read32(Context *ctx, uint32_t address) {
 #define VICTOR_VISUAL_IMPL
 #include "../src/native/visual.h"
 
-static unsigned poses, views, matrices, skeletons;
+static unsigned poses, views, matrices, skeletons, seeks, scenes;
+static float sample_frame;
 static uint32_t sample(Context *ctx) {
     assert(victor_sampling());
-    if (ctx->r[0] == actor) {
+    if (ctx->r[15] == 0x0037C92C) {
+        sample_frame = vfp_from_s(ctx->vfp[0]);
+        ++seeks;
+    } else if (ctx->r[15] == 0x0037C014) {
+        assert(ctx->r[0] == model);
+        ++scenes;
+    } else if (ctx->r[0] == actor) {
         assert(ctx->r[15] == 0x003A8E18);
         ++poses;
     } else if (ctx->r[0] == model) {
@@ -86,6 +95,32 @@ static void test_visual(void) {
         ctx.now += 4000000;
         victor_render(&ctx, 0x0ffff000);
         assert(poses == views && skeletons == poses);
+
+        // A sequence must seek absolutely, even at the third 120 Hz substep.
+        // Holds, jumps and a new epoch all leave the original cue alone.
+        const float frames[] = {10, 11, 11, 30, 31, 32};
+        seeks = scenes = matrices = 0;
+        ctx.now = 0;
+        for (unsigned n = 0; n < 6; ++n) {
+            if (n == 5) ++ctx.epoch;
+            uint32_t bits;
+            memcpy(&bits, &frames[n], sizeof(bits));
+            victor_begin(&ctx);
+            victor_key(&ctx, target, bits, 0x0037C92C, 0);
+            victor_scene(&ctx, model, target);
+            for (unsigned j = 1; j < hz / 30; ++j) {
+                ctx.now = (268111856ull * (n * (hz / 30) + j)) / hz;
+                unsigned before = seeks;
+                victor_render(&ctx, 0x0ffff000);
+                victor_render(&ctx, 0x0ffff000);
+                if (n == 1 || n == 4) {
+                    float error = sample_frame - (frames[n] + 30.f * j / hz);
+                    assert(error > -0.0001f && error < 0.0001f && seeks == before + 1);
+                } else assert(seeks == before);
+            }
+            ctx.now = (268111856ull * (n + 1)) / 30;
+        }
+        assert(seeks == 2 * (hz / 30 - 1) && seeks == scenes && scenes == matrices);
     }
 }
 

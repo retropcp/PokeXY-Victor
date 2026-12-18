@@ -97,8 +97,10 @@ def quiet_compiler():
         if installed {
             let field = programs.iter().position(|(name, _)| name == "DllField");
             let (camera, animation) = xy_motion(&mut generated, field);
-            let visuals = camera && animation && field.is_some_and(|i| xy_visual(&mut generated, i));
-            events(Event::Note(format!("XY elapsed-time hooks: field camera={camera}, animation={animation}, visual passes={visuals}")));
+            let sequence = programs.iter().position(|(name, _)| name == "DllSequence");
+            let (visuals, scripts) = field.filter(|_| camera && animation)
+                .map(|i| xy_visual(&mut generated, i, sequence)).unwrap_or_default();
+            events(Event::Note(format!("XY elapsed-time hooks: field camera={camera}, animation={animation}, visual passes={visuals}, sequences={scripts}")));
         }
     }""")
     build_code += '\ninclude!("xy_timing.rs");\n'

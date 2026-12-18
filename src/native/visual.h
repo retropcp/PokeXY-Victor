@@ -1,6 +1,8 @@
-// Only linked into a title when all seven generated functions match.
+// The compiler verifies field and sequence hooks separately.
 // The main thread collects live bindings during a normal logic step. Never
 // retain guest memory mappings or queued work across a load/module change.
+void victor_key(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_scene(Context *, uint32_t, uint32_t);
 void victor_begin(Context *);
 void victor_camera(Context *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 void victor_model(Context *, uint32_t, uint32_t);
@@ -14,10 +16,18 @@ typedef struct {
     uint32_t owner, entry, type, binding;
 } VictorTarget;
 
+typedef struct {
+    uint32_t owner, entry, arg, type, scene, binding;
+    float frame;
+    int moving;
+} VictorKey;
+
 static _Thread_local struct {
     uint64_t start, last;
     uint32_t epoch, tls, count, models;
     int sampling;
+    VictorKey keys[2][64];
+    unsigned bank, used[2];
     VictorTarget camera, tracks[64], bindings[64];
     uint32_t output, world, target, view, lens, scene;
 } visual;
@@ -33,8 +43,14 @@ static int victor_live(Context *ctx, uint32_t p, uint32_t size) {
 }
 
 void victor_begin(Context *ctx) {
+    uint32_t previous = visual.epoch;
     visual.epoch = mem_read32(ctx, 0x01F00114u) == 0x58594454u ?
                    mem_read32(ctx, 0x01F00120u) : 0;
+    if (previous != visual.epoch || visual.tls != ctx->tls ||
+        victor_now(ctx) - visual.start > 268111856ull / 20)
+        visual.used[visual.bank] = 0;
+    visual.bank ^= 1;
+    visual.used[visual.bank] = 0;
     visual.tls = ctx->tls;
     visual.start = visual.last = victor_now(ctx);
     visual.models = visual.count = visual.camera.owner = visual.view = 0;
@@ -46,6 +62,38 @@ static int victor_active(Context *ctx) {
     return !visual.sampling && visual.tls == ctx->tls &&
            (visual.epoch >> 24) == 0xD7 &&
            visual.epoch == mem_read32(ctx, 0x01F00120u);
+}
+
+// Sequence cues seek directly to a frame. A paused, newly loaded or
+// discontinuous cue must never inherit the previous sequence's velocity.
+void victor_key(Context *ctx, uint32_t owner, uint32_t bits, uint32_t entry, uint32_t arg) {
+    unsigned b = visual.bank;
+    float frame = vfp_from_s(bits);
+    if (!victor_active(ctx) || !victor_live(ctx, owner, 0x188) ||
+        !(frame >= 0 && frame < 16777216.f) || visual.used[b] >= 64) return;
+    uint32_t type = mem_read32(ctx, owner);
+    VictorKey *key = &visual.keys[b][visual.used[b]++];
+    *key = (VictorKey){owner, entry, arg, type, 0, 0, frame, 0};
+    for (unsigned i = 0; i < visual.used[b ^ 1]; ++i) {
+        const VictorKey *prev = &visual.keys[b ^ 1][i];
+        if (prev->owner == owner && prev->entry == entry && prev->arg == arg &&
+            prev->type == type && prev->frame + 1.f == frame) {
+            key->moving = 1;
+            break;
+        }
+    }
+}
+
+void victor_scene(Context *ctx, uint32_t scene, uint32_t camera) {
+    if (!victor_active(ctx) || !victor_live(ctx, scene, 0x40)) return;
+    unsigned b = visual.bank;
+    for (unsigned i = 0; i < visual.used[b]; ++i) {
+        VictorKey *k = &visual.keys[b][i];
+        if (k->entry == 0x0037C92Cu && k->owner == camera) {
+            k->scene = scene;
+            k->binding = mem_read32(ctx, scene);
+        }
+    }
 }
 
 void victor_camera(Context *ctx, uint32_t entry, uint32_t owner,
@@ -157,6 +205,61 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
     return result == 0x0010E704u && !call.exit && call.r[13] == sp;
 }
 
+// Sample original assets at a fractional timeline position. Script start,
+// end, sound and dialogue commands are deliberately never dispatched here.
+static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
+    unsigned b = visual.bank;
+    if (!visual.used[b]) return 1;
+    uint32_t fp[32] = {0}, status = *ctx->fpscr;
+    Context c = *ctx;
+    c.vfp = fp;
+    c.fpscr = &status;
+    c.r[13] = sp;
+    c.exclusive = 0;
+    c.budget = 1000000;
+    // Seek model channels first, then evaluate attached actors and finally
+    // refresh the scene graph and its view. Only call known AOT routines.
+    const uint32_t order[] = {0x00451704u, 0x00397CF0u, 0x0037C92Cu};
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        for (unsigned i = 0; i < visual.used[b]; ++i) {
+            const VictorKey *k = &visual.keys[b][i];
+            uint32_t p = k->owner;
+            if (!k->moving || k->entry != order[pass] || !victor_live(ctx, p, 0x188) ||
+                mem_read32(ctx, p) != k->type) continue;
+            uint32_t model = 0;
+            if (pass == 1) {
+                if (mem_read32(ctx, p + 0x24) ||
+                    !(k->frame + 1.f < vfp_from_s(mem_read32(ctx, p + 0x20)))) continue;
+                for (unsigned j = 0; j < visual.models; ++j) {
+                    VictorTarget pair = visual.bindings[j];
+                    if (pair.owner == p && pair.binding && victor_live(ctx, pair.entry, 0x948) &&
+                        mem_read32(ctx, pair.entry) == pair.type &&
+                        mem_read32(ctx, pair.entry + 0x6c) == pair.binding &&
+                        mem_read32(ctx, pair.entry + 0x93c) == p) {
+                        model = pair.entry;
+                        break;
+                    }
+                }
+                if (!model) continue;
+            }
+            if (pass == 2 && (!victor_live(ctx, k->scene, 0x40) ||
+                mem_read32(ctx, k->scene) != k->binding || k->binding < 0x100000 ||
+                k->binding >= 0x800000 || mem_read32(ctx, k->binding + 8) != 0x0037C014u)) continue;
+            float frame = k->frame + phase;
+            memcpy(fp, &frame, sizeof(frame));
+            if (victor_publish(&c, k->entry, p, k->arg) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+            if (pass == 0) continue;
+            uint32_t result = model ? victor_publish(&c, 0x003A8E18u, p, 0)
+                                    : victor_publish(&c, 0x0037C014u, k->scene, 0);
+            if (result != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+            result = model ? victor_publish(&c, 0x00465238u, model, p)
+                           : victor_publish(&c, 0x003609A8u, p, 1);
+            if (result != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+        }
+    }
+    return 1;
+}
+
 void victor_render(Context *ctx, uint32_t sp) {
     if (!victor_active(ctx) || sp < 8192 || (sp & 7) ||
         !ctx->write_pages[(sp-1) >> 12] || !ctx->write_pages[(sp-4096) >> 12] ||
@@ -164,6 +267,13 @@ void victor_render(Context *ctx, uint32_t sp) {
     uint64_t now = victor_now(ctx);
     if (now <= visual.last || now - visual.start >= 268111856ull / 30) return;
     visual.last = now;
+    if (visual.used[visual.bank]) {
+        float phase = (float)(now - visual.start) * (30.f / 268111856.f);
+        visual.sampling = 1;
+        int ok = victor_sequence(ctx, sp, phase);
+        visual.sampling = 0;
+        if (!ok) { visual.epoch = 0; return; }
+    }
     for (unsigned i = 0; i < visual.count; ++i)
         if (!victor_sample(ctx, sp, visual.tracks[i], 0)) { visual.epoch = 0; return; }
     if (visual.camera.owner && !victor_sample(ctx, sp, visual.camera, 1)) visual.epoch = 0;
