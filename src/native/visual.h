@@ -17,7 +17,7 @@ typedef struct {
 } VictorTarget;
 
 typedef struct {
-    uint32_t owner, entry, arg, type, scene, binding;
+    uint32_t owner, entry, arg, type, binding;
     float frame;
     int moving;
 } VictorKey;
@@ -28,6 +28,7 @@ static _Thread_local struct {
     int sampling;
     VictorKey keys[2][64];
     unsigned bank, used[2];
+    uint32_t graph, graph_type, lens_owner, lens_type;
     VictorTarget camera, tracks[64], bindings[64];
     uint32_t output, world, target, view, lens, scene;
 } visual;
@@ -49,6 +50,7 @@ void victor_begin(Context *ctx) {
     if (previous != visual.epoch || visual.tls != ctx->tls ||
         victor_now(ctx) - visual.start > 268111856ull / 20)
         visual.used[visual.bank] = 0;
+    visual.graph = 0;
     visual.bank ^= 1;
     visual.used[visual.bank] = 0;
     visual.tls = ctx->tls;
@@ -72,12 +74,17 @@ void victor_key(Context *ctx, uint32_t owner, uint32_t bits, uint32_t entry, uin
     if (!victor_active(ctx) || !victor_live(ctx, owner, 0x188) ||
         !(frame >= 0 && frame < 16777216.f) || visual.used[b] >= 64) return;
     uint32_t type = mem_read32(ctx, owner);
+    uint32_t binding = 0;
+    if (entry == 0x00451704u) {
+        if (arg >= mem_read32(ctx, owner + 0x178)) return;
+        binding = mem_read32(ctx, owner + 0x168);
+    }
     VictorKey *key = &visual.keys[b][visual.used[b]++];
-    *key = (VictorKey){owner, entry, arg, type, 0, 0, frame, 0};
+    *key = (VictorKey){owner, entry, arg, type, binding, frame, 0};
     for (unsigned i = 0; i < visual.used[b ^ 1]; ++i) {
         const VictorKey *prev = &visual.keys[b ^ 1][i];
         if (prev->owner == owner && prev->entry == entry && prev->arg == arg &&
-            prev->type == type && prev->frame + 1.f == frame) {
+            prev->type == type && prev->binding == binding && prev->frame + 1.f == frame) {
             key->moving = 1;
             break;
         }
@@ -85,15 +92,17 @@ void victor_key(Context *ctx, uint32_t owner, uint32_t bits, uint32_t entry, uin
 }
 
 void victor_scene(Context *ctx, uint32_t scene, uint32_t camera) {
-    if (!victor_active(ctx) || !victor_live(ctx, scene, 0x40)) return;
-    unsigned b = visual.bank;
-    for (unsigned i = 0; i < visual.used[b]; ++i) {
-        VictorKey *k = &visual.keys[b][i];
-        if (k->entry == 0x0037C92Cu && k->owner == camera) {
-            k->scene = scene;
-            k->binding = mem_read32(ctx, scene);
-        }
-    }
+    // The title and demo renderer issue several passes for the same view.
+    // Keep one verified scene graph per tick, including shots animated by
+    // model channels alone where no dedicated camera cue is issued.
+    if (!victor_active(ctx) || visual.graph || !visual.used[visual.bank] ||
+        !victor_live(ctx, scene, 0x40) || !victor_live(ctx, camera, 0xb0)) return;
+    uint32_t type = mem_read32(ctx, scene);
+    if (type < 0x100000 || type >= 0x800000 || mem_read32(ctx, type + 8) != 0x0037C014u) return;
+    visual.graph = scene;
+    visual.graph_type = type;
+    visual.lens_owner = camera;
+    visual.lens_type = mem_read32(ctx, camera);
 }
 
 void victor_camera(Context *ctx, uint32_t entry, uint32_t owner,
@@ -209,7 +218,11 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
 // end, sound and dialogue commands are deliberately never dispatched here.
 static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
     unsigned b = visual.bank;
-    if (!visual.used[b]) return 1;
+    if (!visual.used[b] || !victor_live(ctx, visual.graph, 0x40) ||
+        !victor_live(ctx, visual.lens_owner, 0xb0) ||
+        mem_read32(ctx, visual.graph) != visual.graph_type ||
+        mem_read32(ctx, visual.lens_owner) != visual.lens_type) return 1;
+    int changed = 0;
     uint32_t fp[32] = {0}, status = *ctx->fpscr;
     Context c = *ctx;
     c.vfp = fp;
@@ -242,22 +255,22 @@ static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
                 }
                 if (!model) continue;
             }
-            if (pass == 2 && (!victor_live(ctx, k->scene, 0x40) ||
-                mem_read32(ctx, k->scene) != k->binding || k->binding < 0x100000 ||
-                k->binding >= 0x800000 || mem_read32(ctx, k->binding + 8) != 0x0037C014u)) continue;
+            if (pass == 0 && (mem_read32(ctx, p + 0x168) != k->binding ||
+                k->arg >= mem_read32(ctx, p + 0x178))) continue;
+            if (pass == 2 && p != visual.lens_owner) continue;
             float frame = k->frame + phase;
             memcpy(fp, &frame, sizeof(frame));
             if (victor_publish(&c, k->entry, p, k->arg) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
-            if (pass == 0) continue;
-            uint32_t result = model ? victor_publish(&c, 0x003A8E18u, p, 0)
-                                    : victor_publish(&c, 0x0037C014u, k->scene, 0);
-            if (result != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
-            result = model ? victor_publish(&c, 0x00465238u, model, p)
-                           : victor_publish(&c, 0x003609A8u, p, 1);
-            if (result != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+            changed = 1;
+            if (model) {
+                if (victor_publish(&c, 0x003A8E18u, p, 0) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+                if (victor_publish(&c, 0x00465238u, model, p) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+            }
         }
     }
-    return 1;
+    if (!changed) return 1;
+    if (victor_publish(&c, 0x0037C014u, visual.graph, 0) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+    return victor_publish(&c, 0x003609A8u, visual.lens_owner, 1) == 0x0010E704u && !c.exit && c.r[13] == sp;
 }
 
 void victor_render(Context *ctx, uint32_t sp) {
