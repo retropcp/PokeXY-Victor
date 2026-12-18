@@ -12,7 +12,7 @@ index 36dd150..546cdd8 100644
  ab_glyph = "0.2"
  
 diff --git a/crates/zakuro-core/build.rs b/crates/zakuro-core/build.rs
-index 2b3837f..c9d2164 100644
+index 2b3837f..70b3359 100644
 --- a/crates/zakuro-core/build.rs
 +++ b/crates/zakuro-core/build.rs
 @@ -1,7 +1,81 @@
@@ -46,7 +46,7 @@ index 2b3837f..c9d2164 100644
 +fn compute_code_stamp(manifest: &Path) -> String {
 +    let roots: [(&str, &[&str]); 3] = [
 +        ("src", &["rs"]),
-+        ("../../compiler/src", &["rs", "txt"]),
++        ("../../compiler/src", &["rs", "txt", "h"]),
 +        ("../../compiler/abi", &["rs", "h"]),
 +    ];
 +    let mut files = Vec::new();
@@ -1011,10 +1011,10 @@ index 50cfbc3..60d8b70 100644
          self.prefetch_aborts.clear();
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..a458616
+index 0000000..baf876b
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,728 @@
 +//! Runtime patches for Pokemon X and Y:
 +//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
 +//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
@@ -1076,6 +1076,14 @@ index 0000000..a458616
 +    set_rot_plt: Option<SavedWord>,
 +    rot_actors: Vec<RotActor>,
 +    pending_buttons: PadState,
++    motion_epoch: u32,
++}
++
++// New sessions, restored saves and module changes may reuse guest addresses.
++fn next_motion_epoch() -> u32 {
++    use std::sync::atomic::{AtomicU32, Ordering};
++    static NEXT: AtomicU32 = AtomicU32::new(1);
++    0xD700_0000 | (NEXT.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF)
 +}
 +
 +pub fn is_pokemon_xy_id(program_id: u64) -> bool {
@@ -1193,13 +1201,20 @@ index 0000000..a458616
 +// Sample the current axes on that tick, without queuing stale directions.
 +pub(crate) fn begin_frame(system: &mut System) -> Option<crate::services::hid::InputState> {
 +    let mut input = system.services.hid.input;
-+    if system.xy_patch.is_none() || !system.memory.is_readable(DT_STATE_VA, 24) {
++    if system.xy_patch.is_none() || !system.memory.is_readable(DT_STATE_VA, 36) {
 +        return Some(input);
 +    }
 +    let mask = crossings(system.cpu.cycles, system.frame_cycles());
 +    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 16, mask);
 +    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 20, 0x58594454);
 +    let state = system.xy_patch.as_mut()?;
++    // All calls in a frame see the same game clock, even across CPU slices.
++    // A track skipped on a render-only pass consumes that interval next time.
++    if state.motion_epoch == 0 { state.motion_epoch = next_motion_epoch(); }
++    let now = system.cpu.cycles;
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 24, now as u32);
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 28, (now >> 32) as u32);
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 32, state.motion_epoch);
 +    input.buttons = sample_buttons(&mut state.pending_buttons, input.buttons, mask)?;
 +    Some(input)
 +}
@@ -1465,6 +1480,7 @@ index 0000000..a458616
 +            None => return,
 +        },
 +    };
++    state.motion_epoch = next_motion_epoch();
 +    scan_dll_field(&mut system.memory, &mut state, base, size);
 +    sync_hook(system, &state);
 +    system.xy_patch = Some(state);
@@ -1472,10 +1488,10 @@ index 0000000..a458616
 +
 +/// Clears `DllField` state and native hook when `DllField` unloads.
 +pub fn on_cro_unload(system: &mut System, name: &str) {
-+    if !is_pokemon_xy(system) || name != "DllField" {
-+        return;
-+    }
++    if !is_pokemon_xy(system) { return; }
 +    if let Some(state) = &mut system.xy_patch {
++        state.motion_epoch = next_motion_epoch();
++        if name != "DllField" { return; }
 +        state.cro_base = None;
 +        state.set_rot_plt = None;
 +        state.rot_actors.clear();
@@ -1511,6 +1527,9 @@ index 0000000..a458616
 +        state.set_rot_plt = None;
 +        state.rot_actors.clear();
 +    }
++    state.motion_epoch = next_motion_epoch();
++    state.pending_buttons = PadState::empty();
++    state.rot_actors.clear();
 +    sync_hook(system, &state);
 +    system.xy_patch = Some(state);
 +    sync_dt(system);
@@ -1581,6 +1600,19 @@ index 0000000..a458616
 +        assert_eq!(xy_verified_entries(&mut program, &hints), 2);
 +        program.text.bytes[8191] = 1;
 +        assert_eq!(xy_verified_entries(&mut program, &hints), 0);
++    }
++
++    #[test]
++    fn victor_motion_requires_a_verified_field_module() {
++        let body = "#include \"recomp.h\"\nuint32_t m031_f_00021754(Context *ctx) {\n
++            /* 00021754 E92D4FF0 */ /* 00021758 E1A04000 */ reg4_ = r;
++            /* 00021770 EEB08A40 */ vfp16_ = vfp0_;
++            /* 0002187C EB01948B */ /* 000218C0 EB0194EC */ /* 00021950 EB0075AE */\n}";
++        let mut files = vec![("code123.c".to_owned(), body.to_owned())];
++        assert_eq!(recomp3ds::build::xy_motion(&mut files, Some(24)), (false, false));
++        assert_eq!(files[0].1, body);
++        assert_eq!(recomp3ds::build::xy_motion(&mut files, Some(31)), (true, false));
++        assert!(files[0].1.contains("victor_motion(ctx, reg4_)"));
 +    }
 +
 +    #[test]

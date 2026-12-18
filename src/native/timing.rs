@@ -85,3 +85,48 @@ pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
     }
     true
 }
+
+// Apply only to complete, uniquely matched functions. AOT register allocation
+// and module indices can change between updates and between X and Y.
+pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool, bool) {
+    fn specialize(files: &mut [(String, String)], function: &str, guards: &[&str],
+                  anchor: &str, replacement: &str) -> bool {
+        let mut site = None;
+        for (idx, (name, source)) in files.iter().enumerate() {
+            if !name.starts_with("code") { continue; }
+            let Some((_, body)) = source.split_once(function) else { continue };
+            let Some((body, _)) = body.split_once("\n}") else { continue };
+            if !guards.iter().all(|g| body.contains(g)) || body.matches(anchor).count() != 1 ||
+                source.matches(anchor).count() != 1 || !source.starts_with("#include \"recomp.h\"\n") {
+                return false;
+            }
+            if site.replace(idx).is_some() { return false; }
+        }
+        let Some(idx) = site else { return false };
+        let source = &mut files[idx].1;
+        *source = source.replacen(anchor, replacement, 1);
+        source.insert_str("#include \"recomp.h\"\n".len(), include_str!("motion.h"));
+        true
+    }
+    let camera = field.is_some_and(|i| specialize(files,
+        &format!("uint32_t m{i:03}_f_00021754(Context *ctx) {{"),
+        &["/* 00021754 E92D4FF0 */", "/* 0002187C EB01948B */", "/* 000218C0 EB0194EC */",
+          "/* 00021950 EB0075AE */", "/* 00021758 E1A04000 */", "reg4_ = r;", "vfp16_ = vfp0_;"],
+        "/* 00021770 EEB08A40 */",
+        r#"/* 00021770 EEB08A40 */
+    if (!(fpscr_ & FPSCR_LEN) && vfp0_ == 0x3D088889u) {
+        vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp0_) * victor_motion(ctx, reg4_));
+    }"#));
+    let animation = specialize(files, "uint32_t f_003977D8(Context *ctx) {",
+        &["/* 003977D8 E92D43F0 */", "/* 003977F8 EDD00A06 */", "/* 003977FC ED901A09 */",
+          "/* 00397810 0A000003 */", "vfp1_ = SPAN_READ32", "vfp2_ = SPAN_READ32"],
+        "/* 0039780C EE300A81 */\n    { float a = vfp_from_s(vfp1_), b = vfp_from_s(vfp2_), acc = vfp_from_s(vfp0_); vfp0_ = vfp_to_s(ctx, a + b); }",
+        r#"/* 0039780C EE300A81 */
+    {
+        float step = vfp_from_s(vfp2_);
+        if (step == 1.0f && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u))
+            step *= victor_motion(ctx, reg0_);
+        vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp1_) + step);
+    }"#);
+    (camera, animation)
+}

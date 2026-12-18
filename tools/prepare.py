@@ -78,6 +78,7 @@ def quiet_compiler():
 
     build_rs = compiler / "src/build.rs"
     build_code = build_rs.read_text(encoding="utf8")
+    shutil.copy(ROOT / "src/native/motion.h", compiler / "src/motion.h")
     shutil.copy(ROOT / "src/native/timing.rs", compiler / "src/xy_timing.rs")
     shutil.copy(ROOT / "src/native/entries.txt", compiler / "src/xy_entries.txt")
     seed = "    let mut analyses: Vec<Analysis>"
@@ -92,6 +93,11 @@ def quiet_compiler():
     if xy {
         let installed = xy_schedule(&mut generated);
         events(Event::Note(format!("XY variable draw schedule installed: {installed}")));
+        if installed {
+            let field = programs.iter().position(|(name, _)| name == "DllField");
+            let (camera, animation) = xy_motion(&mut generated, field);
+            events(Event::Note(format!("XY elapsed-time hooks: field camera={camera}, animation={animation}")));
+        }
     }""")
     build_code += '\ninclude!("xy_timing.rs");\n'
     old_cache_dir = '''pub fn cache_dir(program_id: u64) -> PathBuf {
