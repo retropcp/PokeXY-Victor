@@ -42,11 +42,17 @@ pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
             if !(0x100000..0x200000).contains(&site) { continue; }
             let base = site + 4;
             let Some(body) = source.get(at..(at+48000).min(source.len())) else { continue };
-            if !body.contains("reg0_ = v;") || !body.contains("reg7_ = v;") { continue; }
+            // Check the load feeding each patched instruction, not merely a
+            // matching register somewhere else in the translation unit.
+            let loads = ["E5D4000D", "E5D4000E", "E5D4000D", "159F7054"];
             let mut edits = Vec::new();
-            for &(offset, opcode, code) in SITES {
+            for (&(offset, opcode, code), load) in SITES.iter().zip(loads) {
                 let marker = format!("/* {:08X} {opcode} */",base + offset);
-                if let Some(pos) = body.find(&marker) { edits.push((at+pos+marker.len(),code)); }
+                let Some(pos) = body.find(&marker) else { break };
+                let Some((_, load_body)) = body[..pos].rsplit_once(&format!(" {load} */")) else { break };
+                let assignment = if offset == 0x2d0 { "reg7_ = v;" } else { "reg0_ = v;" };
+                if load_body.contains("/*") || !load_body.contains(assignment) { break; }
+                edits.push((at+pos+marker.len(),code));
             }
             if edits.len() != SITES.len() { continue; }
             if candidate.is_some() { return false; }

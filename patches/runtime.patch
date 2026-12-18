@@ -1008,10 +1008,10 @@ index 50cfbc3..60d8b70 100644
          self.prefetch_aborts.clear();
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..2d130e1
+index 0000000..3ad21b9
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,633 @@
 +//! Runtime patches for Pokemon X and Y:
 +//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
 +//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
@@ -1049,7 +1049,6 @@ index 0000000..2d130e1
 +/// Maximum angular turn rate in rad/s (~716 deg/s: ~125ms per 90 deg, ~250ms per 180 deg).
 +const TURN_RATE_RAD_PER_SEC: f32 = 12.5;
 +const YAW_EPS: f32 = 0.05;
-+const SAME_FRAME_CYCLES: u64 = CPU_CLOCK_HZ / 600;
 +const STALE_ACTOR_CYCLES: u64 = 90_000_000;
 +const ROT_CACHE_CAP: usize = 32;
 +
@@ -1064,6 +1063,7 @@ index 0000000..2d130e1
 +    node: VAddr,
 +    cur_yaw: f32,
 +    last_cycles: u64,
++    last_frame: u64,
 +}
 +
 +/// Discovered `SetRot` address, `DllField` PLT slot, and per-actor yaw state.
@@ -1298,6 +1298,7 @@ index 0000000..2d130e1
 +    node: VAddr,
 +    rot: (f32, f32, f32),
 +    now_cycles: u64,
++    frame: u64,
 +) -> Option<(f32, f32, f32)> {
 +    let (tx, ty, tz) = rot;
 +    if !(tx.is_finite() && ty.is_finite() && tz.is_finite()) {
@@ -1319,18 +1320,30 @@ index 0000000..2d130e1
 +    let idx = if let Some(i) = actors.iter().position(|a| a.node == node) {
 +        let entry = &mut actors[i];
 +        let elapsed = now_cycles.saturating_sub(entry.last_cycles);
-+        if elapsed < SAME_FRAME_CYCLES {
++        if entry.last_frame == frame {
 +            // Multiple SetRot calls on the same actor within one frame reuse current yaw.
 +        } else if elapsed > STALE_ACTOR_CYCLES {
 +            entry.cur_yaw = target_yaw;
 +            entry.last_cycles = now_cycles;
 +        } else {
 +            let dt = (elapsed as f32 / CPU_CLOCK_HZ as f32).clamp(DT_MIN_SEC, DT_MAX_SEC);
-+            let max_step = TURN_RATE_RAD_PER_SEC * dt;
++            let limit = TURN_RATE_RAD_PER_SEC * dt;
 +            let diff = wrap_pi(target_yaw - entry.cur_yaw);
-+            entry.cur_yaw = wrap_pi(entry.cur_yaw + diff.clamp(-max_step, max_step));
++            // Ease into the requested heading on the shortest arc. Use an
++            // analytic solution for the capped and exponential phases so a
++            // large tick crossing the boundary behaves like several small ones.
++            let distance = diff.abs();
++            let knee = TURN_RATE_RAD_PER_SEC / 32.0;
++            let linear = (distance - knee).max(0.0).min(limit);
++            let remaining = (distance - linear) * (-32.0 * (dt - linear / TURN_RATE_RAD_PER_SEC).max(0.0)).exp();
++            entry.cur_yaw = if remaining < 0.001 {
++                target_yaw
++            } else {
++                wrap_pi(target_yaw - remaining.copysign(diff))
++            };
 +            entry.last_cycles = now_cycles;
 +        }
++        entry.last_frame = frame;
 +        i
 +    } else {
 +        if actors.len() >= ROT_CACHE_CAP {
@@ -1346,6 +1359,7 @@ index 0000000..2d130e1
 +            node,
 +            cur_yaw: target_yaw,
 +            last_cycles: now_cycles,
++            last_frame: frame,
 +        });
 +        actors.len() - 1
 +    };
@@ -1385,11 +1399,12 @@ index 0000000..2d130e1
 +        let ty = f32::from_bits(system.memory.read32(rot_ptr + 4));
 +        let tz = f32::from_bits(system.memory.read32(rot_ptr + 8));
 +
++        let frame = system.frames;
 +        let (out_x, out_y, out_z) = if system.config.smooth_turns {
 +            system
 +                .xy_patch
 +                .as_mut()
-+                .and_then(|s| smooth_yaw_step(&mut s.rot_actors, node, (tx, ty, tz), now_cycles))
++                .and_then(|s| smooth_yaw_step(&mut s.rot_actors, node, (tx, ty, tz), now_cycles, frame))
 +                .unwrap_or((tx, ty, tz))
 +        } else {
 +            (tx, ty, tz)
@@ -1526,10 +1541,14 @@ index 0000000..2d130e1
 +    #[test]
 +    fn victor_schedule_matches_only_complete_translations() {
 +        let body = "/* 0010E514 E5D4000D */ reg0_ = v; /* 0010E518 E3500000 */
-+            /* 0010E524 E2300001 */ /* 0010E6D4 E2661000 */ reg7_ = v; /* 0010E7E8 E5D001EC */";
++            /* 0010E520 E5D4000E */ reg0_ = v; /* 0010E524 E2300001 */
++            /* 0010E6D0 E5D4000D */ reg0_ = v; /* 0010E6D4 E2661000 */
++            /* 0010E7E4 159F7054 */ reg7_ = v; /* 0010E7E8 E5D001EC */";
 +        let mut files = vec![("code003.c".to_owned(), body.to_owned())];
 +        assert!(recomp3ds::build::xy_schedule(&mut files));
 +        assert_eq!(files[0].1.matches("0x58594454u").count(), 4);
++        files[0].1 = body.replacen("reg0_ = v;", "ctx->r[0] = v;", 1);
++        assert!(!recomp3ds::build::xy_schedule(&mut files));
 +        files[0].1 = body.replace("E2661000", "00000000");
 +        let original = files.clone();
 +        assert!(!recomp3ds::build::xy_schedule(&mut files));
@@ -1551,17 +1570,17 @@ index 0000000..2d130e1
 +    }
 +
 +    #[test]
-+    fn smooth_yaw_slews_cardinals_and_diagonals_without_snapping() {
++    fn victor_smooth_yaw_slews_cardinals_and_diagonals_without_snapping() {
 +        let mut actors = Vec::new();
 +        let node = 0x0850_0000;
 +        let frame = CPU_CLOCK_HZ / 30;
 +
 +        // First call snaps initial orientation (+pi/2, facing East)
-+        let first = smooth_yaw_step(&mut actors, node, (0.0, FRAC_PI_2, 0.0), 10 * frame).unwrap();
++        let first = smooth_yaw_step(&mut actors, node, (0.0, FRAC_PI_2, 0.0), 10 * frame, 10).unwrap();
 +        assert!((first.1 - FRAC_PI_2).abs() < 1e-4);
 +
 +        // Request opposite direction (-pi/2, facing West): slews incrementally
-+        let mid = smooth_yaw_step(&mut actors, node, (0.0, -FRAC_PI_2, 0.0), 11 * frame).unwrap();
++        let mid = smooth_yaw_step(&mut actors, node, (0.0, -FRAC_PI_2, 0.0), 11 * frame, 11).unwrap();
 +        let decoded_yaw = if mid.0.abs() > YAW_EPS {
 +            if mid.1 >= 0.0 { PI - mid.1 } else { -PI - mid.1 }
 +        } else {
@@ -1572,10 +1591,28 @@ index 0000000..2d130e1
 +    }
 +
 +    #[test]
-+    fn smooth_yaw_rejects_tilted_non_yaw_rotations() {
++    fn victor_turns_use_elapsed_time_once_per_frame() {
++        let mut reference = None::<f32>;
++        for hz in [30, 60, 120, 240] {
++            let mut actors = Vec::new();
++            smooth_yaw_step(&mut actors, 1, (0.0, 0.0, 0.0), 0, 0).unwrap();
++            for tick in 1..=hz/10 {
++                let cycles = CPU_CLOCK_HZ * tick / hz;
++                let first = smooth_yaw_step(&mut actors, 1, (0.0, 1.3, 0.0), cycles, tick);
++                let repeated = smooth_yaw_step(&mut actors, 1, (0.0, -1.3, 0.0), cycles + 500_000, tick);
++                assert_eq!(first, repeated);
++            }
++            let yaw = actors[0].cur_yaw;
++            assert!((1.0..1.3).contains(&yaw));
++            assert!((yaw - *reference.get_or_insert(yaw)).abs() < 0.0001);
++        }
++    }
++
++    #[test]
++    fn victor_smooth_yaw_rejects_tilted_non_yaw_rotations() {
 +        let mut actors = Vec::new();
-+        assert!(smooth_yaw_step(&mut actors, 0x0850_0000, (0.4, 1.0, 0.0), 1_000_000).is_none());
-+        assert!(smooth_yaw_step(&mut actors, 0x0850_0000, (f32::NAN, 0.0, 0.0), 1_000_000).is_none());
++        assert!(smooth_yaw_step(&mut actors, 0x0850_0000, (0.4, 1.0, 0.0), 1_000_000, 0).is_none());
++        assert!(smooth_yaw_step(&mut actors, 0x0850_0000, (f32::NAN, 0.0, 0.0), 1_000_000, 0).is_none());
 +    }
 +
 +    #[test]
