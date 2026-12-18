@@ -12,14 +12,23 @@ pub(crate) fn run(root: &Path, rom: &Path, stop: &AtomicBool) -> io::Result<()> 
     let result = (|| {
         let replay = scratch.join("startup.txt");
         let mut lines = format!("clock {clock}\n");
-        // Let the title animation run before advancing into the introduction.
-        for f in (240..331).step_by(45).chain((2100..5400).step_by(45)) {
-            lines.push_str(&format!("{f} 1 0 0 -1 -1\n{} 0 0 0 -1 -1\n", f + 6));
+        // Drive the isolated first-run flow through the name screen and
+        // the field demo. Continue past it to warm the indoor pipelines.
+        for f in (240..3500).step_by(45).chain((3510..5100).step_by(45)).chain((5100..6500).step_by(40)) {
+            let buttons = match f {
+                3510..5100 => match (f - 3510) / 45 % 8 {
+                    1 => "10",
+                    3 => "8",
+                    _ => "1",
+                },
+                _ => "1",
+            };
+            lines.push_str(&format!("{f} {buttons} 0 0 -1 -1\n{} 0 0 0 -1 -1\n", f + 6));
         }
         fs::write(&replay, lines)?;
         let mut command = Command::new(std::env::current_exe()?);
-        command.arg(rom).args(["--headless", "5400", "--mute", "--data"]).arg(&scratch)
-            .env("ZAKURO_REPLAY", replay).env_remove("ZAKURO_RECORD").env("RUST_LOG","info,cranelift_jit=warn");
+        command.arg(rom).args(["--headless", "6500", "--mute", "--data"]).arg(&scratch)
+            .env("VICTOR_TEST_HZ", "60").env("ZAKURO_REPLAY", replay).env_remove("ZAKURO_RECORD").env("RUST_LOG","info,cranelift_jit=warn");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

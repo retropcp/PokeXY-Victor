@@ -1711,6 +1711,66 @@ index 0000000..a458616
 +        assert!((system.frame_dt() - DT_MIN_SEC).abs() < 1e-6);
 +    }
 +}
+diff --git a/crates/zakuro-gpu/shaders/transfer.comp b/crates/zakuro-gpu/shaders/transfer.comp
+index a45e434..7c6bbb8 100644
+--- a/crates/zakuro-gpu/shaders/transfer.comp
++++ b/crates/zakuro-gpu/shaders/transfer.comp
+@@ -65,24 +65,40 @@ vec4 console_texel(ivec2 texel) {
+     return vec4(quantize((sum + count / 2u) / count, transfer.output_format));
+ }
+ 
++// One 8x8 group computes the 6x6 console texels it owns and a
++// one-texel border. All lanes participate, including on partial tiles.
++shared vec4 tile[8][8];
++
++void bloom() {
++    int n = transfer.footprint;
++    ivec2 base = ivec2(gl_WorkGroupID.xy) * 6;
++    ivec2 lane = ivec2(gl_LocalInvocationID.xy);
++    ivec2 texels = transfer.size / n;
++    ivec2 sampleAt = clamp(base + lane - 1, ivec2(0), texels - 1);
++    tile[lane.y][lane.x] = console_texel(sampleAt);
++    barrier();
++
++    ivec2 end = min(transfer.size, (base + 6) * n);
++    for (int y = base.y * n + lane.y; y < end.y; y += 8) {
++        for (int x = base.x * n + lane.x; x < end.x; x += 8) {
++            vec2 p = (vec2(x, y) + 0.5) / float(n) - 0.5;
++            ivec2 low = ivec2(floor(p));
++            vec2 f = p - vec2(low);
++            ivec2 a = low - base + 1;
++            vec4 top = mix(tile[a.y][a.x], tile[a.y][a.x+1], f.x);
++            vec4 bottom = mix(tile[a.y+1][a.x], tile[a.y+1][a.x+1], f.x);
++            imageStore(target, ivec2(x, transfer.output_height - 1 - y), round(mix(top, bottom, f.y)) / 255.0);
++        }
++    }
++}
++
+ void main() {
+-    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+-    if (at.x >= transfer.size.x || at.y >= transfer.size.y) {
++    if (transfer.footprint > 1) {
++        bloom();
+         return;
+     }
+-    // a texture made smaller to be blurred (a bloom) holds the console's texels, filtered across the scaled ones,
+-    // averaging only its own few pixels it'd keep all the detail drawn scaled, and the blur would show copies instead
+-    if (transfer.footprint > 1) {
+-        int n = transfer.footprint;
+-        ivec2 texels = transfer.size / n;
+-        vec2 p = (vec2(at) + 0.5) / float(n) - 0.5;
+-        ivec2 low = ivec2(floor(p));
+-        vec2 f = p - vec2(low);
+-        ivec2 a = clamp(low, ivec2(0), texels - 1);
+-        ivec2 b = clamp(low + 1, ivec2(0), texels - 1);
+-        vec4 top = mix(console_texel(a), console_texel(ivec2(b.x, a.y)), f.x);
+-        vec4 bottom = mix(console_texel(ivec2(a.x, b.y)), console_texel(b), f.x);
+-        imageStore(target, ivec2(at.x, transfer.output_height - 1 - at.y), round(mix(top, bottom, f.y)) / 255.0);
++    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
++    if (at.x >= transfer.size.x || at.y >= transfer.size.y) {
+         return;
+     }
+     uvec4 sum = uvec4(0u);
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
 index b60cb43..3004d4a 100644
 --- a/crates/zakuro-gpu/src/backend/mod.rs
@@ -2675,7 +2735,7 @@ index 97e2f48..4cf017f 100644
 -    }
  }
 diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
-index 617c3c5..e454997 100644
+index 617c3c5..402fd70 100644
 --- a/crates/zakuro-gpu/src/raster/hardware.rs
 +++ b/crates/zakuro-gpu/src/raster/hardware.rs
 @@ -20,7 +20,7 @@ use std::thread;
@@ -3177,7 +3237,7 @@ index 617c3c5..e454997 100644
              surface.shadow.clear();
              surface.pixel = None;
              surface.watch = None;
-@@ -4372,33 +4139,15 @@ impl Hardware {
+@@ -4372,32 +4139,18 @@ impl Hardware {
              input_size.1 as i32 * n,
              footprint,
          ];
@@ -3204,14 +3264,17 @@ index 617c3c5..e454997 100644
          self.overdrawn(target, (0, self.surfaces[target].height), None);
          self.capture(target)?;
          // turned upright for showing at any scale, at the console's own too, that beats the CPU waiting for the GPU and decoding the buffer
-         self.capture_screen(target)?;
+-        self.capture_screen(target)?;
 -        if twinned && self.direct {
 -            self.upright_image(target, true)?;
--        }
++        // Only linear surfaces are eligible for screen presentation. A
++        // tiled bloom target still needs the memory capture above.
++        if !t.output_tiled {
++            self.capture_screen(target)?;
+         }
          self.submit()?;
          Ok(true)
-     }
-@@ -4469,17 +4218,6 @@ impl Hardware {
+@@ -4469,17 +4222,6 @@ impl Hardware {
                  break (source, target);
              }
          };
@@ -3229,7 +3292,7 @@ index 617c3c5..e454997 100644
          self.end_rendering();
          self.mark(Work::Copy, false);
          self.barrier();
-@@ -4491,24 +4229,13 @@ impl Hardware {
+@@ -4491,24 +4233,13 @@ impl Hardware {
              .dst_subresource(layers)
              .src_offset(vk::Offset3D { x: (x * n) as i32, y: ((height - y - rows) * n) as i32, z: 0 })
              .extent(vk::Extent3D { width: copy_width * n, height: rows * n, depth: 1 })];
@@ -3261,7 +3324,17 @@ index 617c3c5..e454997 100644
          }
          self.uploads = true;
          self.surfaces[target].drew((0, rows));
-@@ -4630,16 +4357,11 @@ impl Hardware {
+@@ -4545,7 +4276,8 @@ impl Hardware {
+             self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+             self.unfenced = true;
+-            self.device.cmd_dispatch(self.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
++            let group = if constants[11] > 1 { 6 * constants[11] as u32 } else { 8 };
++            self.device.cmd_dispatch(self.commands, size.0.div_ceil(group), size.1.div_ceil(group), 1);
+         }
+         Ok(())
+     }
+@@ -4630,16 +4362,11 @@ impl Hardware {
      }
  
      /// the image of a texture copied from the surface it's part of, copied again whenever the surface changed
@@ -3281,7 +3354,7 @@ index 617c3c5..e454997 100644
          let rows = (self.surfaces[source].height - row).min(texture.height);
          let memory = if rows < texture.height {
              if bound.texels.len() != (texture.width * texture.height) as usize {
-@@ -4650,7 +4372,7 @@ impl Hardware {
+@@ -4650,7 +4377,7 @@ impl Hardware {
              None
          };
          let batch = self.batch;
@@ -3290,7 +3363,7 @@ index 617c3c5..e454997 100644
              let same_memory = match (&copy.memory, &memory) {
                  (Some(kept), Some(now)) => Arc::ptr_eq(kept, now),
                  (kept, now) => kept.is_none() && now.is_none(),
-@@ -4660,13 +4382,13 @@ impl Hardware {
+@@ -4660,13 +4387,13 @@ impl Hardware {
                  return Ok(copy.image.view);
              }
          }
@@ -3307,7 +3380,7 @@ index 617c3c5..e454997 100644
          if memory.is_some() {
              // the rows past the surface as memory has them, scaled up, the copy's rows run like memory's do
              self.texture(bound)?;
-@@ -4697,7 +4419,7 @@ impl Hardware {
+@@ -4697,7 +4424,7 @@ impl Hardware {
              };
          }
          if let Kind::Depth(bytes) = self.surfaces[source].kind {
@@ -3316,7 +3389,7 @@ index 617c3c5..e454997 100644
          } else {
              // the texture's rows run top first, the surface's bottom first, so the copy flips them,
              // and its pixels round to the format like memory would have them
-@@ -4706,11 +4428,11 @@ impl Hardware {
+@@ -4706,11 +4433,11 @@ impl Hardware {
              let (width, height) = ((texture.width * n) as i32, (rows * n) as i32);
              let (row, source_height) = ((row * n) as i32, (self.surfaces[source].height * n) as i32);
              let constants = [width, height, height, height, 1, 1, 1, format, format, row, source_height, 0];
@@ -3330,7 +3403,7 @@ index 617c3c5..e454997 100644
              copy.surface = source;
              copy.generation = generation;
              copy.memory = memory;
-@@ -4719,28 +4441,9 @@ impl Hardware {
+@@ -4719,28 +4446,9 @@ impl Hardware {
          Ok(view)
      }
  
@@ -3361,7 +3434,7 @@ index 617c3c5..e454997 100644
          let n = self.scale;
          let (width, height) = (self.surfaces[source].width * n, self.surfaces[source].height * n);
          let pixels = (width * height) as u64;
-@@ -4781,11 +4484,7 @@ impl Hardware {
+@@ -4781,11 +4489,7 @@ impl Hardware {
          // from a depth image in the general layout into a buffer big enough for both aspects,
          // then a barrier b4 the shader reads it
          unsafe {
@@ -3374,7 +3447,7 @@ index 617c3c5..e454997 100644
              self.unfenced = true;
              self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, samples, &regions);
              self.barrier();
-@@ -4839,7 +4538,7 @@ impl Hardware {
+@@ -4839,7 +4543,7 @@ impl Hardware {
      /// records a copy of a scaled surface turned upright, for showing it
      fn capture_screen(&mut self, index: usize) -> Result<(), String> {
          if self.direct {
@@ -3383,7 +3456,7 @@ index 617c3c5..e454997 100644
          }
          self.mark(Work::Capture, false);
          // a row of the surface is a column of the screen
-@@ -4889,37 +4588,25 @@ impl Hardware {
+@@ -4889,37 +4593,25 @@ impl Hardware {
          Ok(())
      }
  
@@ -3427,7 +3500,7 @@ index 617c3c5..e454997 100644
          upright.batch = batch;
          upright.current = true;
          let source = [vk::DescriptorImageInfo::default().image_view(from).image_layout(vk::ImageLayout::GENERAL)];
-@@ -4952,14 +4639,11 @@ impl Hardware {
+@@ -4952,14 +4644,11 @@ impl Hardware {
          self.direct
      }
  
@@ -3445,7 +3518,7 @@ index 617c3c5..e454997 100644
          let image = upright.ok_or("nothing upright")?.image.image;
          let (width, height) = (rows * self.scale, row_pixels * self.scale);
          let buffer = self.buffer(u64::from(width * height * 4), vk::BufferUsageFlags::TRANSFER_DST, true)?;
-@@ -4999,23 +4683,17 @@ impl Hardware {
+@@ -4999,23 +4688,17 @@ impl Hardware {
      /// and where the screen's pixels lie in it, none once a later picture took its image
      /// the batch that drew it goes to the GPU first, so it runs b4 whatever the presenter submits next
      pub(crate) fn screen_image(&mut self, screen: ScreenRef) -> Result<Option<crate::GpuScreen>, String> {
@@ -3474,7 +3547,7 @@ index 617c3c5..e454997 100644
          if !self.direct {
              return Ok(None);
          }
-@@ -5024,10 +4702,7 @@ impl Hardware {
+@@ -5024,10 +4707,7 @@ impl Hardware {
              s.addr == screen.addr && s.width == row_pixels && s.height == rows && s.kind == Kind::Color(screen.format) && !s.tiled
          });
          let Some(index) = found else { return Ok(None) };
@@ -3486,7 +3559,7 @@ index 617c3c5..e454997 100644
          let Some(upright) = upright.filter(|upright| upright.batch == screen.batch) else {
              return Ok(None);
          };
-@@ -5310,12 +4985,10 @@ impl Hardware {
+@@ -5310,12 +4990,10 @@ impl Hardware {
                  self.destroy_image(&texture.image);
              }
          }
@@ -3503,7 +3576,7 @@ index 617c3c5..e454997 100644
              }
          }
          self.replacing = (std::time::Duration::ZERO, 0);
-@@ -5695,7 +5368,7 @@ impl Drop for Hardware {
+@@ -5695,7 +5373,7 @@ impl Drop for Hardware {
              for texture in self.textures.values() {
                  self.destroy_image(&texture.image);
              }
@@ -3512,7 +3585,7 @@ index 617c3c5..e454997 100644
                  self.destroy_image(&copy.image);
              }
              for replaced in self.replaced.values() {
-@@ -5706,8 +5379,8 @@ impl Drop for Hardware {
+@@ -5706,8 +5384,8 @@ impl Drop for Hardware {
              }
              for surface in &self.surfaces {
                  self.destroy_image(&surface.image);
@@ -3523,7 +3596,32 @@ index 617c3c5..e454997 100644
                      self.destroy_image(image);
                  }
              }
-@@ -6101,10 +5774,6 @@ mod tests {
+@@ -6020,6 +5698,24 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn victor_bloom_tile_matches_clamped_sample_coordinates() {
++        // Both axes use the same mapping. Cover borders and partial groups.
++        for n in 2..=16_i32 {
++            for width in [1, 5, 6, 7, 120, 199, 256, 400] {
++                for x in 0..width*n {
++                    let base = x / (6*n) * 6;
++                    let low = ((x as f32 + 0.5) / n as f32 - 0.5).floor() as i32;
++                    for sample in [low, low+1] {
++                        let lane = sample - base + 1;
++                        assert!((0..8).contains(&lane));
++                        assert_eq!((base+lane-1).clamp(0,width-1), sample.clamp(0,width-1));
++                    }
++                }
++            }
++        }
++    }
++
+     use super::*;
+ 
+     /// tables apart in any one entry, in its value or its step, by any one bit, never share a hash, and the same entries always do
+@@ -6101,10 +5797,6 @@ mod tests {
                  screen: None,
                  upright: None,
                  generation: 0,
@@ -4651,10 +4749,27 @@ index 301e984..301fbdf 100644
                  log::error!("presentation failed: {error}");
                  event_loop.exit();
 diff --git a/crates/zakuro/src/library.rs b/crates/zakuro/src/library.rs
-index 8d9df9c..f435c7f 100644
+index 8d9df9c..45b7d35 100644
 --- a/crates/zakuro/src/library.rs
 +++ b/crates/zakuro/src/library.rs
-@@ -140,11 +140,26 @@ impl Library {
+@@ -115,13 +115,14 @@ impl Library {
+         }
+     }
+ 
+-    /// starts looking thru the games' recompiled code away from the list, opening every library would hold it up
++    /// Read just the sidecar during scans. The loader validates the actual
++    /// native library and ABI on play, without an extra 700 MB DLL mapping.
+     fn check_outdated(&mut self) {
+         let recompiled: Vec<u64> = self.games.iter().filter(|game| game.recompiled).map(|game| game.program_id).collect();
+         self.rebuilt.clear();
+         let (send, receive) = channel();
+         std::thread::spawn(move || {
+-            let outdated = |id: &u64| zakuro_core::recompiled::installed(*id).is_some_and(|path| zakuro_core::recompiled::outdated(&path));
++            let outdated = |id: &u64| !zakuro_core::recompiled::installed_stamp_matches(*id);
+             let _ = send.send(recompiled.into_iter().filter(outdated).collect::<Vec<u64>>());
+         });
+         self.checking = Some(receive);
+@@ -140,11 +141,26 @@ impl Library {
  /// the games in folder, and the Download Play children
  fn scan(folder: &Path, data_dir: Option<&Path>) -> (Vec<Game>, Vec<Addon>) {
      let Ok(entries) = std::fs::read_dir(folder) else { return (Vec::new(), Vec::new()) };
@@ -4686,7 +4801,7 @@ index 8d9df9c..f435c7f 100644
      let (mut games, mut addons, mut children) = (Vec::new(), Vec::new(), Vec::new());
      for path in paths {
          match addon(&path) {
-@@ -275,14 +290,15 @@ fn read_game(path: &Path, data_dir: Option<&Path>) -> Game {
+@@ -275,14 +291,15 @@ fn read_game(path: &Path, data_dir: Option<&Path>) -> Game {
      };
      let program_id = title.program_id();
      let smdh = title.exefs_file("icon").and_then(Smdh::parse);
@@ -5441,7 +5556,7 @@ index d3478f8..ba9fc0f 100644
              .drop_without_applying_deltas();
          }
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..49365f1 100644
+index 6d8b6b7..74c1251 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
 @@ -34,6 +34,7 @@ pub enum Stage {
@@ -5479,13 +5594,7 @@ index 6d8b6b7..49365f1 100644
                  if let (Some(stage), Ok(mut state)) = (Stage::after(&event), progress.lock()) {
                      state.stage = stage;
                  }
-@@ -110,11 +121,29 @@ impl Job {
-                     downloaded
-                 }
-             };
-+            let already_installed = zakuro_core::recompiled::installed(program_id).is_some();
-             // a bug on the way fails this game and the ones waiting get their turn, instead of this one never ending
-             let result = compiler.and_then(|compiler| {
+@@ -115,6 +126,22 @@ impl Job {
                  let build = AssertUnwindSafe(|| recompile(&rom, update.as_deref(), program_id, &game, data_dir.as_deref(), compiler, &stop, &events));
                  std::panic::catch_unwind(build).unwrap_or_else(|_| Err("Zakuro hit a bug recompiling it, please report it".to_owned()))
              });
@@ -5495,7 +5604,6 @@ index 6d8b6b7..49365f1 100644
 +                }
 +            }
 +            if result.is_ok()
-+                && !already_installed
 +                && !stop.load(Ordering::Relaxed)
 +                && matches!(program_id, 0x0004000000055D00 | 0x0004000000055E00)
 +            {
@@ -5509,7 +5617,7 @@ index 6d8b6b7..49365f1 100644
              if let Ok(mut state) = progress.lock() {
                  state.stage = match result {
                      Ok(_) => Stage::Done,
-@@ -168,7 +197,7 @@ fn recompile(
+@@ -168,7 +195,7 @@ fn recompile(
      let mut options = build::Options { cancel: Some(cancel), compiler: Some(compiler), background: true, ..build::Options::default() };
      if let Some(changes) = &changes {
          log::info!(

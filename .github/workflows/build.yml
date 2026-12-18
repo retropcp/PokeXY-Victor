@@ -25,6 +25,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y glslc spirv-tools
       - working-directory: runtime/crates/zakuro-gpu/shaders
         run: |
+          glslc transfer.comp -o transfer.comp.spv
+          spirv-val transfer.comp.spv
           glslc present.frag -o present.frag.spv
           glslc -DSTEREO present.frag -o present_stereo.frag.spv
           spirv-val present.frag.spv
@@ -32,7 +34,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: presenter-shaders
-          path: runtime/crates/zakuro-gpu/shaders/present*.frag.spv
+          path: |
+            runtime/crates/zakuro-gpu/shaders/present*.frag.spv
+            runtime/crates/zakuro-gpu/shaders/transfer.comp.spv
   native:
     needs: shaders
     strategy:
