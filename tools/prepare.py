@@ -78,6 +78,22 @@ def quiet_compiler():
 
     build_rs = compiler / "src/build.rs"
     build_code = build_rs.read_text(encoding="utf8")
+    shutil.copy(ROOT / "src/native/timing.rs", compiler / "src/xy_timing.rs")
+    shutil.copy(ROOT / "src/native/entries.txt", compiler / "src/xy_entries.txt")
+    seed = "    let mut analyses: Vec<Analysis>"
+    emit = "    let generated = codegen::generate(&units, &replaced);"
+    assert build_code.count(seed) == build_code.count(emit) == 1
+    build_code = build_code.replace(seed, """    let xy = matches!(title.program_id(), 0x0004000000055D00 | 0x0004000000055E00);
+    if xy {
+        let count = xy_entries(&mut programs[0].1);
+        events(Event::Note(format!("Verified {count} additional native entry points")));
+    }
+""" + seed).replace(emit, """    let mut generated = codegen::generate(&units, &replaced);
+    if xy {
+        let installed = xy_schedule(&mut generated);
+        events(Event::Note(format!("XY variable draw schedule installed: {installed}")));
+    }""")
+    build_code += '\ninclude!("xy_timing.rs");\n'
     old_cache_dir = '''pub fn cache_dir(program_id: u64) -> PathBuf {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) {

@@ -7,13 +7,21 @@ use sha2::{Digest,Sha256};
 use std::{fs, path::Path, process::Command, time::Instant};
 
 #[derive(Default)]
-pub(crate) struct Pages(Vec<Library>);
+pub(crate) struct Pages {
+    active: Vec<(std::path::PathBuf, Library)>,
+    // Inactive DLLs are invisible to dispatch until their content key matches
+    // the mapped bytes again. Avoid disk/loader work on repeated CRO changes.
+    idle: std::collections::VecDeque<(std::path::PathBuf, Library)>,
+}
 
 impl Pages {
     pub fn lookup(&self, pc: u32) -> Option<Code> {
-        self.0.iter().rev().find_map(|page| page.lookup(pc))
+        self.active.iter().rev().find_map(|(_,page)| page.lookup(pc))
     }
-    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn clear(&mut self) {
+        self.idle.extend(self.active.drain(..));
+        while self.idle.len() > 48 { self.idle.pop_front(); }
+    }
 
     pub fn compile(&mut self, memory:&mut Memory, id:u64, entry:u32) -> Result<(),String> {
         let start=Instant::now();
@@ -31,6 +39,11 @@ impl Pages {
         let key=format!("{entry:08X}-{:x}",Sha256::digest(&bytes));
         let dir=root.join(format!("v1-{}-{key}",recomp_abi::GENERATION));
         let output=dir.join(format!("page.{}",std::env::consts::DLL_EXTENSION));
+        if let Some(i) = self.idle.iter().position(|(key,_)| key == &output) {
+            let page = self.idle.remove(i).unwrap();
+            self.active.push(page);
+            return Ok(());
+        }
         let cached=output.is_file();
         if !cached {
             let program=discover::Program {text:Segment {base,bytes},seeds:vec![(entry,discover::Source::Entry)],slots:None};
@@ -48,7 +61,7 @@ impl Pages {
         }
         let page=Library::open(&output)?;
         if page.lookup(entry).is_none(){return Err(format!("JIT entry {entry:08X} missing after linking"));}
-        self.0.push(page);
+        self.active.push((output,page));
         log::info!("Native page {entry:08X} {} in {:.1?}",if cached {"loaded"}else{"compiled"},start.elapsed());
         Ok(())
     }

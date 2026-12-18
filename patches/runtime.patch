@@ -174,7 +174,7 @@ index 5ac7cc7..910536b 100644
              text.push_str(&format!("{address:08X}\n"));
          }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..fa0c583 100644
+index 5f4504b..48b52e8 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,9 +15,11 @@ pub mod microphone;
@@ -338,7 +338,7 @@ index 5f4504b..fa0c583 100644
      /// runs one frame of emulation
      pub fn run_frame(&mut self) -> FrameOutcome {
          // HID samples its inputs on its own, pressed or not
-@@ -329,9 +362,10 @@ impl System {
+@@ -329,9 +362,11 @@ impl System {
          self.idle_interrupted(false);
          services::hid::update(self, input);
          cheats::run(self);
@@ -347,12 +347,13 @@ index 5f4504b..fa0c583 100644
 -        let deadline = self.next_frame_boundary;
 +        // Advance one frame's dt worth of CPU cycles (keeping 1.0x CPU_CLOCK_HZ & audio DSP timing),
 +        // then fire a single VBlank/GSP end_frame boundary.
++        xy_patch::begin_frame(self);
 +        let deadline = self.cpu.cycles + self.frame_cycles();
 +        self.next_frame_boundary = deadline;
          while self.cpu.cycles < deadline {
              match self.step(Some(deadline)) {
                  StepOutcome::Ran => {}
-@@ -339,7 +373,7 @@ impl System {
+@@ -339,7 +374,7 @@ impl System {
                  StepOutcome::Faulted => return FrameOutcome::Faulted,
              }
          }
@@ -361,7 +362,7 @@ index 5f4504b..fa0c583 100644
          self.end_frame();
          FrameOutcome::Completed
      }
-@@ -355,7 +389,7 @@ impl System {
+@@ -355,7 +390,7 @@ impl System {
  
          // fire the end of frame work on time even when a tool is stepping, else a title waiting on vblank never wakes
          if self.cpu.cycles >= self.next_frame_boundary {
@@ -370,7 +371,7 @@ index 5f4504b..fa0c583 100644
              self.end_frame();
          }
          if self.cpu.cycles >= self.next_audio_frame {
-@@ -369,7 +403,7 @@ impl System {
+@@ -369,7 +404,7 @@ impl System {
  
          if self.kernel.current_thread.is_none() {
              // everything's blocked
@@ -379,7 +380,7 @@ index 5f4504b..fa0c583 100644
              // an audio thread waits on the DSP's interrupt, which only fires at an audio frame boundary, skipping one would lose it
              if self.services.dsp.running {
                  limit = limit.min(self.next_audio_frame);
-@@ -437,24 +471,10 @@ impl System {
+@@ -437,24 +472,10 @@ impl System {
                  exit
              }
              None => {
@@ -408,7 +409,7 @@ index 5f4504b..fa0c583 100644
              }
          };
          if exit.is_some() {
-@@ -501,9 +521,16 @@ impl System {
+@@ -501,9 +522,16 @@ impl System {
      /// runs recompiled code from the pc to the next thing the scheduler must look at, when the lib has code there
      /// its return stands in for what one interpreted step would give
      fn run_recompiled(&mut self, deadline: Option<u64>) -> Option<Option<Exit>> {
@@ -428,7 +429,7 @@ index 5f4504b..fa0c583 100644
          }
          let Some((budget, event, limit)) = self.recompiled_budget(deadline) else {
              return Some(None);
-@@ -519,11 +546,17 @@ impl System {
+@@ -519,11 +547,17 @@ impl System {
              self.kernel.reschedule_pending = true;
          }
          if (ran == 0 && matches!(stop, recompiled::Stop::Left)) || matches!(stop, recompiled::Stop::Declined) {
@@ -450,7 +451,7 @@ index 5f4504b..fa0c583 100644
          }
          Some(match stop {
              recompiled::Stop::Svc(number) => Some(Exit::Supervisor(number)),
-@@ -954,8 +987,12 @@ impl System {
+@@ -954,8 +988,12 @@ impl System {
  
          // grab any buffer swap the game queued straight in GSP shared memory b4 the LCDs latch whatever's configured
          services::gsp::refresh(self);
@@ -465,7 +466,7 @@ index 5f4504b..fa0c583 100644
          }
  
          // both LCDs finish scanning out, in that order
-@@ -964,52 +1001,7 @@ impl System {
+@@ -964,52 +1002,7 @@ impl System {
  
      }
  
@@ -519,7 +520,7 @@ index 5f4504b..fa0c583 100644
  
      /// the DSP finishing an audio frame, plays its voices one frame on and interrupts the title, whose sound lib updates once per interrupt
      fn audio_frame(&mut self) {
-@@ -1230,20 +1222,14 @@ impl System {
+@@ -1230,20 +1223,14 @@ impl System {
              return None;
          }
          let now = self.screen_ref(screen, right)?;
@@ -543,7 +544,7 @@ index 5f4504b..fa0c583 100644
          Some((image, screen.width() * scale, screen.height() * scale))
      }
  
-@@ -1356,9 +1342,6 @@ impl System {
+@@ -1356,9 +1343,6 @@ impl System {
              self.gpu.fills,
              self.gpu.busy,
          );
@@ -553,7 +554,7 @@ index 5f4504b..fa0c583 100644
          if let Some(library) = &self.recompiled {
              // the fallbacks ran inside recompiled code, which counted them
              let interpreted = self.interpreted_instructions + library.fallbacks();
-@@ -1600,6 +1583,62 @@ mod tests {
+@@ -1600,6 +1584,62 @@ mod tests {
          waiter_gets_it(&mut system, threads);
      }
  
@@ -1007,10 +1008,10 @@ index 50cfbc3..60d8b70 100644
          self.prefetch_aborts.clear();
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..c0ee324
+index 0000000..2d130e1
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,551 @@
+@@ -0,0 +1,596 @@
 +//! Runtime patches for Pokemon X and Y:
 +//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
 +//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
@@ -1048,7 +1049,7 @@ index 0000000..c0ee324
 +/// Maximum angular turn rate in rad/s (~716 deg/s: ~125ms per 90 deg, ~250ms per 180 deg).
 +const TURN_RATE_RAD_PER_SEC: f32 = 12.5;
 +const YAW_EPS: f32 = 0.05;
-+const SAME_FRAME_CYCLES: u64 = 2_000_000;
++const SAME_FRAME_CYCLES: u64 = CPU_CLOCK_HZ / 600;
 +const STALE_ACTOR_CYCLES: u64 = 90_000_000;
 +const ROT_CACHE_CAP: usize = 32;
 +
@@ -1173,6 +1174,24 @@ index 0000000..c0ee324
 +    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 4, (dt * 30.0).to_bits());
 +    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 8, (dt * 60.0).to_bits());
 +    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 12, system.config.target_fps);
++}
++
++// Fixed-count scripts, movement and physics consume elapsed time at their
++// original rates. Drawing runs independently on every host refresh.
++fn crossings(start: u64, elapsed: u64) -> u32 {
++    let crossed = |rate: u128| {
++        let tick = |at: u128| (at * rate + CPU_CLOCK_HZ as u128 / 2) / CPU_CLOCK_HZ as u128;
++        tick(start as u128) != tick(start as u128 + elapsed as u128)
++    };
++    crossed(30) as u32 | ((crossed(60) as u32) << 1)
++}
++
++pub(crate) fn begin_frame(system: &mut System) {
++    if system.xy_patch.is_none() { return; }
++    if !system.memory.is_readable(DT_STATE_VA, 24) { return; }
++    let mask = crossings(system.cpu.cycles, system.frame_cycles());
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 16, mask);
++    let _ = write_u32_if_changed(&mut system.memory, DT_STATE_VA + 20, 0x58594454);
 +}
 +
 +fn scan_exe(memory: &mut Memory, base: VAddr, max_len: u32) -> Option<XyState> {
@@ -1503,6 +1522,33 @@ index 0000000..c0ee324
 +mod tests {
 +    use super::*;
 +    use crate::services::tests::system_with_thread;
++
++    #[test]
++    fn victor_schedule_matches_only_complete_translations() {
++        let body = "/* 0010E514 E5D4000D */ reg0_ = v; /* 0010E518 E3500000 */
++            /* 0010E524 E2300001 */ /* 0010E6D4 E2661000 */ reg7_ = v; /* 0010E7E8 E5D001EC */";
++        let mut files = vec![("code003.c".to_owned(), body.to_owned())];
++        assert!(recomp3ds::build::xy_schedule(&mut files));
++        assert_eq!(files[0].1.matches("0x58594454u").count(), 4);
++        files[0].1 = body.replace("E2661000", "00000000");
++        let original = files.clone();
++        assert!(!recomp3ds::build::xy_schedule(&mut files));
++        assert_eq!(files, original);
++    }
++
++    #[test]
++    fn victor_cadence_is_independent_of_display_rate() {
++        for hz in [30, 60, 90, 120, 144, 240, 300] {
++            let mut counts = [0, 0];
++            for f in 0..hz {
++                let start = f * CPU_CLOCK_HZ / hz;
++                let mask = crossings(start, (f+1)*CPU_CLOCK_HZ/hz - start);
++                counts[0] += mask & 1;
++                counts[1] += mask >> 1;
++            }
++            assert_eq!(counts, [30, hz.min(60) as u32]);
++        }
++    }
 +
 +    #[test]
 +    fn smooth_yaw_slews_cardinals_and_diagonals_without_snapping() {
@@ -3575,7 +3621,7 @@ index 03964e1..f7742dc 100644
      fn opposite_circle_keys_cancel_out() {
          let mut keyboard = Keyboard::new(Keys::default());
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..3a63adf 100644
+index 301e984..cf3cc44 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -8,13 +8,21 @@ mod gamepad;
@@ -3725,7 +3771,7 @@ index 301e984..3a63adf 100644
      }
  }
  
-@@ -319,26 +350,31 @@ fn paint_test_pattern(config: Config) -> System {
+@@ -319,26 +350,36 @@ fn paint_test_pattern(config: Config) -> System {
      system
  }
  
@@ -3736,7 +3782,12 @@ index 301e984..3a63adf 100644
      let mut outcome = FrameOutcome::Completed;
      let mut ran = 0;
 -    for _ in 0..frames {
-+    for frame in 0..frames {
++    // Replays are sampled in 60 Hz units even when testing a different display rate.
++    let hz = std::env::var("VICTOR_TEST_HZ").ok().and_then(|s| s.parse::<u64>().ok())
++        .filter(|hz| (30..=300).contains(hz)).unwrap_or(60);
++    system.set_frame_dt(1.0 / hz as f32);
++    for tick in 0..frames {
++        let frame = tick * 60 / hz;
 +        if let Some(replay) = &mut game.replay {
 +            system.set_input(replay.input(frame));
 +        }
@@ -3761,7 +3812,7 @@ index 301e984..3a63adf 100644
      }
      for (thread, pc, hits) in system.hot_spots(10) {
          println!("  hot {thread:<8} 0x{pc:08X} {hits}");
-@@ -359,6 +395,8 @@ struct Running {
+@@ -359,6 +400,8 @@ struct Running {
      /// frames run since counting_since, for the frame rate
      frames: u32,
      counting_since: Instant,
@@ -3770,7 +3821,7 @@ index 301e984..3a63adf 100644
      fps: f32,
  }
  
-@@ -373,6 +411,8 @@ impl Running {
+@@ -373,6 +416,8 @@ impl Running {
              frame: 0,
              frames: 0,
              counting_since: Instant::now(),
@@ -3779,7 +3830,7 @@ index 301e984..3a63adf 100644
              fps: 0.0,
          }
      }
-@@ -382,6 +422,9 @@ impl Running {
+@@ -382,6 +427,9 @@ impl Running {
          let elapsed = self.counting_since.elapsed();
          if elapsed >= Duration::from_millis(500) {
              self.fps = self.frames as f32 / elapsed.as_secs_f32();
@@ -3789,7 +3840,7 @@ index 301e984..3a63adf 100644
              self.frames = 0;
              self.counting_since = Instant::now();
          }
-@@ -429,10 +472,11 @@ struct App {
+@@ -429,10 +477,11 @@ struct App {
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
      last_title_update: Instant,
@@ -3804,7 +3855,7 @@ index 301e984..3a63adf 100644
      /// frames in a row not shown while catching up
      skipped: u32,
      /// frames shown since the title was last updated
-@@ -505,9 +549,9 @@ impl std::fmt::Display for Times {
+@@ -505,9 +554,9 @@ impl std::fmt::Display for Times {
  const FRAME_TIME: Duration =
      Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
  /// how far behind the schedule may fall b4 it starts over instead of running fast to catch up, after a pause say
@@ -3816,7 +3867,7 @@ index 301e984..3a63adf 100644
  
  /// does a frame go unshown, the game running behind the schedule w/ a presenter that waits for the display,
  /// and fewer than MAX_SKIPPED unshown b4 it
-@@ -520,16 +564,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
+@@ -520,16 +569,48 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
  Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
  what went wrong. To draw in software without this message, turn off \"Draw the 3D on the GPU\" in Settings, Graphics.";
  
@@ -3869,7 +3920,7 @@ index 301e984..3a63adf 100644
          }
          let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
              Renderer::Vulkan => RendererKind::Vulkan,
-@@ -553,6 +629,17 @@ impl ApplicationHandler for App {
+@@ -553,6 +634,17 @@ impl ApplicationHandler for App {
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
                  backend.set_stereo(self.active.stereo());
                  self.gui = Some(Gui::new(&window));
@@ -3887,7 +3938,7 @@ index 301e984..3a63adf 100644
                  self.window = Some(window);
                  self.backend = Some(backend);
                  if self.options.fullscreen {
-@@ -598,12 +685,17 @@ impl ApplicationHandler for App {
+@@ -598,12 +690,17 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
@@ -3906,7 +3957,7 @@ index 301e984..3a63adf 100644
                      let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.tilting_from = pressed.then_some(self.cursor);
                      self.tilt();
-@@ -634,7 +726,7 @@ impl App {
+@@ -634,7 +731,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -3915,7 +3966,7 @@ index 301e984..3a63adf 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -644,7 +736,6 @@ impl App {
+@@ -644,7 +741,6 @@ impl App {
              find_recompiled: !interpret,
              hardware_renderer: self.options.hardware_rasterizer.unwrap_or(settings.hardware_rasterizer),
              texture_packs: settings.texture_packs,
@@ -3923,7 +3974,7 @@ index 301e984..3a63adf 100644
              enhancements: settings
                  .enhancements
                  .iter()
-@@ -655,6 +746,8 @@ impl App {
+@@ -655,6 +751,8 @@ impl App {
              username: self.nickname(),
              console_id: settings.console_id,
              slider_3d: settings.slider_3d(),
@@ -3932,7 +3983,7 @@ index 301e984..3a63adf 100644
              ..Config::default()
          }
      }
-@@ -706,6 +799,15 @@ impl App {
+@@ -706,6 +804,15 @@ impl App {
              self.active = self.settings.clone();
          }
          self.apply_layout();
@@ -3948,7 +3999,7 @@ index 301e984..3a63adf 100644
          started
      }
  
-@@ -741,7 +843,15 @@ impl App {
+@@ -741,7 +848,15 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -3965,7 +4016,7 @@ index 301e984..3a63adf 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -794,6 +904,7 @@ impl App {
+@@ -794,6 +909,7 @@ impl App {
          self.keyboard.release();
          self.paused = false;
          self.next_frame = Instant::now();
@@ -3973,7 +4024,7 @@ index 301e984..3a63adf 100644
          Ok(())
      }
  
-@@ -811,6 +922,11 @@ impl App {
+@@ -811,6 +927,11 @@ impl App {
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
          self.apply_layout();
@@ -3985,7 +4036,7 @@ index 301e984..3a63adf 100644
      }
  
      /// arranges the screens another way, for the running game alone when it has an arrangement of its own
-@@ -850,16 +966,31 @@ impl App {
+@@ -850,16 +971,31 @@ impl App {
          if pressed && !event.repeat {
              match code {
                  KeyCode::Escape if self.game.is_some() => {
@@ -4022,7 +4073,7 @@ index 301e984..3a63adf 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -946,15 +1077,27 @@ impl App {
+@@ -946,15 +1082,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -4055,7 +4106,7 @@ index 301e984..3a63adf 100644
              }
          }
      }
-@@ -968,12 +1111,10 @@ impl App {
+@@ -968,12 +1116,10 @@ impl App {
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
          self.settings.save();
@@ -4070,7 +4121,7 @@ index 301e984..3a63adf 100644
              // games read the 3D slider every frame
              let slider = self.active.slider_3d();
              if game.system.config.slider_3d != slider {
-@@ -1053,13 +1194,15 @@ impl App {
+@@ -1053,13 +1199,15 @@ impl App {
                  backend.set_layout(self.layout.screens());
                  backend.set_orientation(self.orientation.screen_orientation());
              }
@@ -4092,7 +4143,7 @@ index 301e984..3a63adf 100644
              }
          }
      }
-@@ -1084,6 +1227,12 @@ impl App {
+@@ -1084,6 +1232,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -4105,7 +4156,7 @@ index 301e984..3a63adf 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1330,101 @@ impl App {
+@@ -1181,6 +1335,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -4207,7 +4258,7 @@ index 301e984..3a63adf 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1432,38 @@ impl App {
+@@ -1188,13 +1437,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -4253,7 +4304,7 @@ index 301e984..3a63adf 100644
                      }
                  }
              }
-@@ -1206,7 +1475,7 @@ impl App {
+@@ -1206,7 +1480,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -4262,7 +4313,7 @@ index 301e984..3a63adf 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1272,6 +1541,46 @@ impl App {
+@@ -1272,6 +1546,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -4309,7 +4360,7 @@ index 301e984..3a63adf 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1372,32 +1681,59 @@ impl App {
+@@ -1372,32 +1686,59 @@ impl App {
                      audio.clear();
                  }
                  self.next_frame = Instant::now();
@@ -4377,7 +4428,7 @@ index 301e984..3a63adf 100644
          if unshown {
              self.skipped += 1;
          } else {
-@@ -1405,27 +1741,29 @@ impl App {
+@@ -1405,27 +1746,29 @@ impl App {
              let start = Instant::now();
              self.present(event_loop);
              // the next one a frame later, or right away after falling behind, at the console's rate on average
@@ -4413,7 +4464,7 @@ index 301e984..3a63adf 100644
                  };
                  window.set_title(&title);
              }
-@@ -1435,25 +1773,29 @@ impl App {
+@@ -1435,25 +1778,29 @@ impl App {
              }
          }
  
@@ -4450,7 +4501,7 @@ index 301e984..3a63adf 100644
          game.system.set_input(input);
          let outcome = game.system.run_frame();
          // the overlay reads the game the program was built on, not another one its library opened
-@@ -1604,7 +1946,7 @@ impl App {
+@@ -1604,7 +1951,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -4459,7 +4510,7 @@ index 301e984..3a63adf 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1629,6 +1971,7 @@ impl App {
+@@ -1629,6 +1976,7 @@ impl App {
          }
          // the time it took isn't the game's to make up
          self.next_frame = Instant::now();
@@ -4467,7 +4518,7 @@ index 301e984..3a63adf 100644
      }
  
      /// loads the running game's state from the slot chosen
-@@ -1656,6 +1999,7 @@ impl App {
+@@ -1656,6 +2004,7 @@ impl App {
              Err(error) => self.menus.message = Some(error),
          }
          self.next_frame = Instant::now();
@@ -4475,7 +4526,7 @@ index 301e984..3a63adf 100644
      }
  
      /// the file of the running game's cheats
-@@ -1685,7 +2029,14 @@ impl App {
+@@ -1685,7 +2034,14 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -4491,7 +4542,7 @@ index 301e984..3a63adf 100644
          let fast = self.fast_forwarding;
          let keyboard = self.game.as_ref().and_then(|game| game.system.keyboard_request().cloned());
          let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
-@@ -1697,10 +2048,12 @@ impl App {
+@@ -1697,10 +2053,12 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -4505,7 +4556,7 @@ index 301e984..3a63adf 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1711,10 +2064,10 @@ impl App {
+@@ -1711,10 +2069,10 @@ impl App {
                          menus::corner(ui.ctx(), text);
                      }
                  }
@@ -4518,7 +4569,7 @@ index 301e984..3a63adf 100644
              actions.extend(menus.game_settings(ui.ctx(), settings));
              if menus.multiplayer_open {
                  actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
-@@ -1759,7 +2112,8 @@ impl App {
+@@ -1759,7 +2117,8 @@ impl App {
              &overlay,
          );
          match result {
