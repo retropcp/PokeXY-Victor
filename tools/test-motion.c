@@ -32,12 +32,15 @@ static uint32_t mem_read32(Context *ctx, uint32_t address) {
 #define VICTOR_VISUAL_IMPL
 #include "../src/native/visual.h"
 
-static unsigned poses, views;
+static unsigned poses, views, matrices;
 static uint32_t sample(Context *ctx) {
     assert(victor_sampling());
     if (ctx->r[0] == actor) {
         assert(ctx->r[15] == 0x003A8E18);
         ++poses;
+    } else if (ctx->r[0] == target) {
+        assert(ctx->r[15] == 0x003609A8 && ctx->r[1] == 1);
+        ++matrices;
     } else {
         assert(ctx->r[0] == camera && ctx->vfp[0] == 0x3D088889);
         ++views;
@@ -56,19 +59,20 @@ static void test_visual(void) {
     uint32_t status = 0;
     Context ctx = {.epoch = 0xD7000001, .host = &host, .write_pages = pages, .fpscr = &status};
     for (unsigned hz = 30; hz <= 120; hz *= 2) {
-        poses = views = 0;
+        poses = views = matrices = 0;
         for (unsigned i = 0; i < hz; ++i) {
             ctx.now = 268111856ull * i / hz;
             if (!(i % (hz / 30))) {
                 victor_begin(&ctx);
                 victor_camera(&ctx, 0x6ca754, camera, target, target, target);
+                victor_view(&ctx, target);
                 victor_track(&ctx, actor, 0x003A91A0);
                 victor_track(&ctx, actor, 0x003A91A0);
             }
             victor_render(&ctx, 0x0ffff000);
             victor_render(&ctx, 0x0ffff000);
         }
-        assert(views == hz - 30 && poses == views);
+        assert(views == hz - 30 && poses == views && matrices == views);
         assert(!ctx.r[0] && !status && !victor_sampling());
         victor_begin(&ctx);
         victor_track(&ctx, actor, 0x003A91A0);

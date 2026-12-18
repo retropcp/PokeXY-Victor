@@ -1,8 +1,9 @@
-// Only linked into a title when all five generated functions match.
+// Only linked into a title when all six generated functions match.
 // The main thread collects live bindings during a normal logic step. Never
 // retain guest memory mappings or queued work across a load/module change.
 void victor_begin(Context *);
 void victor_camera(Context *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_view(Context *, uint32_t);
 void victor_track(Context *, uint32_t, uint32_t);
 int victor_sampling(void);
 void victor_render(Context *, uint32_t);
@@ -17,7 +18,7 @@ static _Thread_local struct {
     uint32_t epoch, tls, count;
     int sampling;
     VictorTarget camera, tracks[64];
-    uint32_t output, world, target;
+    uint32_t output, world, target, view, lens, scene;
 } visual;
 
 static uint64_t victor_now(Context *ctx) {
@@ -35,7 +36,7 @@ void victor_begin(Context *ctx) {
                    mem_read32(ctx, 0x01F00120u) : 0;
     visual.tls = ctx->tls;
     visual.start = visual.last = victor_now(ctx);
-    visual.count = visual.camera.owner = 0;
+    visual.count = visual.camera.owner = visual.view = 0;
 }
 
 int victor_sampling(void) { return visual.sampling; }
@@ -53,9 +54,20 @@ void victor_camera(Context *ctx, uint32_t entry, uint32_t owner,
         !victor_live(ctx, target, 4)) return;
     visual.camera = (VictorTarget){owner, entry, mem_read32(ctx, target),
                                   mem_read32(ctx, world + 0x14)};
+    visual.view = 0;
     visual.output = output;
     visual.world = world;
     visual.target = target;
+}
+
+// Only publish through the same camera object that the normal field pass
+// refreshed. The solver writes eye and target, not the final view matrices.
+void victor_view(Context *ctx, uint32_t output) {
+    if (!victor_active(ctx) || !visual.camera.owner || visual.output != output ||
+        !victor_live(ctx, output, 0xb0)) return;
+    visual.view = output;
+    visual.lens = mem_read32(ctx, output + 0x94);
+    visual.scene = mem_read32(ctx, output + 0x9c);
 }
 
 void victor_track(Context *ctx, uint32_t owner, uint32_t caller) {
@@ -71,8 +83,10 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
     uint32_t p = t.owner;
     if (!victor_live(ctx, p, 0x188)) return 1;
     if (camera) {
-        if (mem_read32(ctx, p) || mem_read32(ctx, p + 0x64) != visual.target ||
-            !victor_live(ctx, visual.output, 4) || !victor_live(ctx, visual.world, 0xb10) ||
+        if (visual.view != visual.output || mem_read32(ctx, p) || mem_read32(ctx, p + 0x64) != visual.target ||
+            !victor_live(ctx, visual.output, 0xb0) ||
+            mem_read32(ctx, visual.output + 0x94) != visual.lens ||
+            mem_read32(ctx, visual.output + 0x9c) != visual.scene || !victor_live(ctx, visual.world, 0xb10) ||
             !victor_live(ctx, visual.target, 4) || mem_read32(ctx, visual.target) != t.type ||
             mem_read32(ctx, visual.world + 0x14) != t.binding) return 1;
     } else {
@@ -103,6 +117,17 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
     fp[0] = camera ? 0x3D088889u : 0;
     visual.sampling = 1;
     uint32_t result = proc(&call);
+    if (camera && result == 0x0010E704u && !call.exit && call.r[13] == sp) {
+        Code view = ctx->host->lookup(ctx, 0x003609A8u);
+        if (view) {
+            call.r[0] = visual.view;
+            call.r[1] = 1;
+            call.r[2] = call.r[3] = 0;
+            call.r[14] = 0x0010E704u;
+            call.r[15] = 0x003609A8u;
+            result = view(&call);
+        } else result = 0;
+    }
     visual.sampling = 0;
     return result == 0x0010E704u && !call.exit && call.r[13] == sp;
 }
