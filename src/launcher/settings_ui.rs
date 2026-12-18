@@ -249,8 +249,13 @@ impl Menus {
             );
 
             ctx.section("Controller");
-            ctx.toggle("Smooth keyboard turns", &mut settings.smooth_turns, true,
-                "Smooths character rotation transitions across cardinal and diagonal directions and eases Circle Pad keyboard turns. Stops stay immediate.");
+            const TURNS: [u32; 5] = [0, 360, 540, 720, 1080];
+            let mut turn = TURNS.iter().position(|&v| v == settings.turn_degrees_per_sec).unwrap_or(2);
+            if ctx.choice("Character rotation rate", &mut turn,
+                &["Original", "360°/s", "540°/s", "720°/s", "1080°/s"], 2,
+                "Limits how fast field characters turn. Keyboard and stick directions respond immediately.", true) {
+                settings.turn_degrees_per_sec = TURNS[turn];
+            }
             ctx.toggle("Rumble", &mut settings.rumble, true, "Controller vibration.");
             if settings.rumble {
                 let mut idx = (settings.rumble_strength / 25).saturating_sub(1).min(3) as usize;
@@ -508,14 +513,14 @@ impl Menus {
                 "Shows the frame rate, frame time, and CPU mode on screen.",
             );
             {
-                const RATES: [u32; 7] = [0, 30, 60, 90, 120, 144, 240];
-                let mut ri = RATES.iter().position(|&r| r == settings.display_hz).unwrap_or(0);
+                const RATES: [u32; 4] = [30, 60, 90, 120];
+                let mut ri = RATES.iter().position(|&r| r == settings.display_hz).unwrap_or(1);
                 if ctx.choice(
                     "Frame rate",
                     &mut ri,
-                    &["Unlocked", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "240 FPS"],
-                    0,
-                    "Presentation frame-rate limit at 1x speed. Unlocked runs uncapped while keeping CPU and audio at 1x.",
+                    &["30 FPS", "60 FPS", "90 FPS", "120 FPS"],
+                    1,
+                    "Maximum display rate at normal game speed. Some scenes update less often.",
                     true,
                 ) {
                     settings.display_hz = RATES[ri];

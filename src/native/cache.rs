@@ -18,7 +18,7 @@ struct Cache {
     dir: PathBuf,
     base_key: Option<Vec<u8>>,
     headers: BTreeMap<String, Vec<u8>>,
-    title_include: Option<String>,
+    hot_headers: Vec<String>,
 }
 
 fn digest(file: &Path) -> std::io::Result<Vec<u8>> {
@@ -60,30 +60,37 @@ impl Cache {
         } else {
             (None, BTreeMap::new())
         };
-        Self { dir: quick, base_key, headers, title_include: Self::title_header(dir) }
+        Self { dir: quick, base_key, headers, hot_headers: Self::scene_headers(dir) }
     }
 
-    // Module numbering depends on the ROM and update. Identify the title
-    // animation by its generated module table, never by a fixed code address.
-    fn title_header(dir: &Path) -> Option<String> {
+    // Resolve scene modules by name on each build. Only these objects
+    // pay the additional optimizer cost. No fast-math or resolution changes.
+    fn scene_headers(dir: &Path) -> Vec<String> {
         use std::io::{BufRead, BufReader};
-        let mut lines = BufReader::new(fs::File::open(dir.join("entries.c")).ok()?);
+        let Ok(file) = fs::File::open(dir.join("entries.c")) else { return Vec::new() };
+        let mut headers = Vec::new();
+        let mut reader = BufReader::new(file);
         let mut line = String::new();
-        while lines.read_line(&mut line).ok()? != 0 {
-            if let Some(row) = line.trim_start().strip_prefix(r#"{"DllTitle", &"#) {
-                let (prefix, _) = row.split_once("_base,")?;
-                return Some(format!("#include \"{prefix}_functions.h\""));
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 { break; }
+            if let Some((name, row)) = line.trim_start().strip_prefix("{\"").and_then(|s| s.split_once("\", &")) {
+                if matches!(name, "DllTitle" | "DllIntro" | "DllSequence" | "DllBackGround" | "DllFieldDemo") {
+                    if let Some((prefix, _)) = row.split_once("_base,") {
+                        headers.push(format!("#include \"{prefix}_functions.h\""));
+                    }
+                }
             }
             line.clear();
         }
-        None
+        headers
     }
 
     fn optimize(&self, path: &Path) -> bool {
-        let Some(include) = &self.title_include else { return false };
         let mut header = [0u8; 200];
-        fs::File::open(path).and_then(|mut f| f.read(&mut header))
-            .is_ok_and(|n| String::from_utf8_lossy(&header[..n]).contains(include.as_str()))
+        fs::File::open(path).and_then(|mut f| f.read(&mut header)).is_ok_and(|n| {
+            let text = String::from_utf8_lossy(&header[..n]);
+            self.hot_headers.iter().any(|h| text.contains(h.as_str()))
+        })
     }
 
     fn object(&self, path: &Path) -> PathBuf {
