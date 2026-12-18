@@ -143,6 +143,7 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
         ("/* 003A8E34 0A000065 */", "if (victor_sampling()) goto L_003A8FD0;"),
         ("/* 003A91B0 8A000007 */", "if (victor_sampling()) goto L_003A91D4;"),
         ("/* 003609A8 E92D47F0 */", "if (reg1_ == 1) victor_view(ctx, reg0_);"),
+        ("/* 00465238 E92D4070 */", "victor_model(ctx, reg0_, reg1_);"),
     ];
     let camera = format!("m{field:03}_f_00021754");
     let groups: &[(&str, &[usize], &[&str])] = &[
@@ -150,6 +151,7 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
         (&camera, &[2], &["/* 000217BC EB0196DE */", "/* 000217CC E5970014 */"]),
         ("f_003977D8", &[3], &["/* 003977FC ED901A09 */"]),
         ("f_003609A8", &[7], &["/* 003609C0 E5901094 */", "/* 00360ADC E59400A0 */", "/* 00360AF8 EB0070D7 */"]),
+        ("f_00465238", &[8], &["/* 00465240 E590006C */", "/* 00465250 E595093C */", "/* 004652D8 EBFD0B1C */"]),
         ("f_003A7768", &[4], &["L_003A7B64:", "/* 003A7B68 EBFFBF1A */"]),
         ("f_003A8E18", &[5, 6], &["L_003A8FD0:", "L_003A91D4:", "/* 003A919C 0BFFB98D */"]),
     ];

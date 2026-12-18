@@ -1,8 +1,9 @@
-// Only linked into a title when all six generated functions match.
+// Only linked into a title when all seven generated functions match.
 // The main thread collects live bindings during a normal logic step. Never
 // retain guest memory mappings or queued work across a load/module change.
 void victor_begin(Context *);
 void victor_camera(Context *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_model(Context *, uint32_t, uint32_t);
 void victor_view(Context *, uint32_t);
 void victor_track(Context *, uint32_t, uint32_t);
 int victor_sampling(void);
@@ -15,9 +16,9 @@ typedef struct {
 
 static _Thread_local struct {
     uint64_t start, last;
-    uint32_t epoch, tls, count;
+    uint32_t epoch, tls, count, models;
     int sampling;
-    VictorTarget camera, tracks[64];
+    VictorTarget camera, tracks[64], bindings[64];
     uint32_t output, world, target, view, lens, scene;
 } visual;
 
@@ -36,7 +37,7 @@ void victor_begin(Context *ctx) {
                    mem_read32(ctx, 0x01F00120u) : 0;
     visual.tls = ctx->tls;
     visual.start = visual.last = victor_now(ctx);
-    visual.count = visual.camera.owner = visual.view = 0;
+    visual.models = visual.count = visual.camera.owner = visual.view = 0;
 }
 
 int victor_sampling(void) { return visual.sampling; }
@@ -79,6 +80,27 @@ void victor_track(Context *ctx, uint32_t owner, uint32_t caller) {
         mem_read32(ctx, owner), mem_read32(ctx, owner + 0x44)};
 }
 
+// The clip evaluator and the skeleton used for rendering are separate.
+// Reuse only an already attached actor/model pair from this logic step.
+void victor_model(Context *ctx, uint32_t model, uint32_t actor) {
+    if (!victor_active(ctx) || visual.models == 64 ||
+        !victor_live(ctx, actor, 0x188) || !victor_live(ctx, model, 0x948) ||
+        mem_read32(ctx, model + 0x93c) != actor) return;
+    visual.bindings[visual.models++] = (VictorTarget){
+        actor, model, mem_read32(ctx, model), mem_read32(ctx, model + 0x6c)};
+}
+
+static uint32_t victor_publish(Context *call, uint32_t entry, uint32_t object, uint32_t arg) {
+    Code proc = call->host->lookup(call, entry);
+    if (!proc) return 0;
+    call->r[0] = object;
+    call->r[1] = arg;
+    call->r[2] = call->r[3] = 0;
+    call->r[14] = 0x0010E704u;
+    call->r[15] = entry;
+    return proc(call);
+}
+
 static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) {
     uint32_t p = t.owner;
     if (!victor_live(ctx, p, 0x188)) return 1;
@@ -118,15 +140,18 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
     visual.sampling = 1;
     uint32_t result = proc(&call);
     if (camera && result == 0x0010E704u && !call.exit && call.r[13] == sp) {
-        Code view = ctx->host->lookup(ctx, 0x003609A8u);
-        if (view) {
-            call.r[0] = visual.view;
-            call.r[1] = 1;
-            call.r[2] = call.r[3] = 0;
-            call.r[14] = 0x0010E704u;
-            call.r[15] = 0x003609A8u;
-            result = view(&call);
-        } else result = 0;
+        result = victor_publish(&call, 0x003609A8u, visual.view, 1);
+    }
+    if (!camera && result == 0x0010E704u && !call.exit && call.r[13] == sp) {
+        for (unsigned i = 0; i < visual.models; ++i) {
+            VictorTarget pair = visual.bindings[i];
+            uint32_t model = pair.entry;
+            if (pair.owner != p || !pair.binding || !victor_live(ctx, model, 0x948) ||
+                mem_read32(ctx, model) != pair.type || mem_read32(ctx, model + 0x6c) != pair.binding ||
+                mem_read32(ctx, model + 0x93c) != p) continue;
+            result = victor_publish(&call, 0x00465238u, model, p);
+            break;
+        }
     }
     visual.sampling = 0;
     return result == 0x0010E704u && !call.exit && call.r[13] == sp;
