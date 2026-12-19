@@ -96,10 +96,8 @@ def quiet_compiler():
         events(Event::Note(format!("XY variable draw schedule installed: {installed}")));
         if installed {
             let field = programs.iter().position(|(name, _)| name == "DllField");
-            let (camera, animation) = xy_motion(&mut generated, field);
-            let (visuals, scripts) = field.filter(|_| camera && animation)
-                .map(|i| xy_visual(&mut generated, i)).unwrap_or_default();
-            events(Event::Note(format!("XY elapsed-time hooks: field camera={camera}, animation={animation}, visual passes={visuals}, sequences={scripts}")));
+            let camera = field.is_some_and(|i| xy_visual(&mut generated, i));
+            events(Event::Note(format!("XY field camera={camera}, original 30 Hz animations and sequences")));
         }
     }""")
     build_code += '\ninclude!("xy_timing.rs");\n'

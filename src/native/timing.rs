@@ -88,7 +88,7 @@ pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
 
 // Apply only to complete, uniquely matched functions. AOT register allocation
 // and module indices can change between updates and between X and Y.
-pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool, bool) {
+pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> bool {
     fn specialize(files: &mut [(String, String)], function: &str, guards: &[&str],
                   anchor: &str, replacement: &str) -> bool {
         let mut site = None;
@@ -117,22 +117,11 @@ pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool,
     if (!(fpscr_ & FPSCR_LEN) && vfp0_ == 0x3D088889u) {
         vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp0_) * victor_motion(ctx, reg4_));
     }"#));
-    let animation = specialize(files, "uint32_t f_003977D8(Context *ctx) {",
-        &["/* 003977D8 E92D43F0 */", "/* 003977F8 EDD00A06 */", "/* 003977FC ED901A09 */",
-          "/* 00397810 0A000003 */", "vfp1_ = SPAN_READ32", "vfp2_ = SPAN_READ32"],
-        "/* 0039780C EE300A81 */\n    { float a = vfp_from_s(vfp1_), b = vfp_from_s(vfp2_), acc = vfp_from_s(vfp0_); vfp0_ = vfp_to_s(ctx, a + b); }",
-        r#"/* 0039780C EE300A81 */
-    {
-        float step = vfp_from_s(vfp2_);
-        if (step > 0.f && step <= 2.f && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u))
-            step *= victor_motion(ctx, reg0_);
-        vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp1_) + step);
-    }"#);
-    (camera, animation)
+    camera
 }
 
-// Visual-only passes between logic ticks. Keep the event dispatch loops and
-// the clip-completion callback on the original schedule.
+// The extra pass may update only the field camera and its view matrix.
+// Scripted scenes, actor clocks, skeletons and callbacks stay on logic ticks.
 fn xy_view_matches(src: &str, marker: &str, guards: &[&str]) -> bool {
     // The generator can emit the same block twice. The wrapper sets r1
     // and falls through into the view function. Verify both before patching.
@@ -147,32 +136,18 @@ fn xy_view_matches(src: &str, marker: &str, guards: &[&str]) -> bool {
     }
 }
 
-pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
+pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
     const HOOKS: &[(&str, &str)] = &[
         ("/* 0010E534 E3A06001 */", "victor_begin(ctx);"),
         ("/* 0010E704 E320F000 */", "if (!reg6_) victor_render(ctx, reg13_);"),
         ("/* 00021754 E92D4FF0 */", "if (vfp0_ == 0x3D088889u) victor_camera(ctx, module_base + 0x21754u, reg0_, reg1_, reg2_, reg3_);"),
-        ("/* 0039780C EE300A81 */", "if (vfp2_ > 0 && vfp2_ <= 0x40000000u && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u)) victor_track(ctx, reg0_, reg14_);"),
-        ("/* 003A78D4 E5D800C8 */", "if (victor_sampling()) goto L_003A7B64;"),
-        ("/* 003A8E34 0A000065 */", "if (victor_sampling()) goto L_003A8FD0;"),
-        ("/* 003A91B0 8A000007 */", "if (victor_sampling()) goto L_003A91D4;"),
         ("/* 003609A8 E92D47F0 */", "if (reg1_ == 1) victor_view(ctx, reg0_);"),
-        ("/* 00465238 E92D4070 */", "victor_model(ctx, reg0_, reg1_);"),
-        ("uint32_t f_0037C92C(Context *ctx) {", "if (ctx->r[15] == 0x0037C92Cu) victor_key(ctx, ctx->r[0], ctx->vfp[0], 0x0037C92Cu, 0);"),
-        ("uint32_t f_00397CF0(Context *ctx) {", "if (ctx->r[15] == 0x00397CF0u) victor_key(ctx, ctx->r[0], ctx->vfp[0], 0x00397CF0u, 0);"),
-        ("/* 00372D68 E92D4FF0 */", "if (reg2_) victor_scene(ctx, reg0_, reg1_);"),
-        ("/* 00451704 E5902178 */", "victor_key(ctx, reg0_, ctx->vfp[0], 0x00451704u, reg1_);"),
-        ("/* 00429F48 E92D4070 */", "victor_cast(ctx, reg0_);"),
     ];
     let camera = format!("m{field:03}_f_00021754");
     let groups: &[(&str, &[usize], &[&str])] = &[
         ("f_0010E4F4", &[0, 1], &["/* 0010E518 E3500000 */", "/* 0010E528 03A06000 */"]),
         (&camera, &[2], &["/* 000217BC EB0196DE */", "/* 000217CC E5970014 */"]),
-        ("f_003977D8", &[3], &["/* 003977FC ED901A09 */"]),
-        ("f_003609A8", &[7], &["/* 003609C0 E5901094 */", "/* 00360ADC E59400A0 */", "/* 00360AF8 EB0070D7 */"]),
-        ("f_00465238", &[8], &["/* 00465240 E590006C */", "/* 00465250 E595093C */", "/* 004652D8 EBFD0B1C */"]),
-        ("f_003A7768", &[4], &["L_003A7B64:", "/* 003A7B68 EBFFBF1A */"]),
-        ("f_003A8E18", &[5, 6], &["L_003A8FD0:", "L_003A91D4:", "/* 003A919C 0BFFB98D */"]),
+        ("f_003609A8", &[3], &["/* 003609C0 E5901094 */", "/* 00360ADC E59400A0 */", "/* 00360AF8 EB0070D7 */"]),
     ];
     let mut units = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     let locate = |name: &str, hooks: &[usize], guards: &[&str]| -> Option<usize> {
@@ -187,7 +162,7 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
                 !guards.iter().all(|&s| body.contains(s)) ||
                 !hooks.iter().all(|&n| {
                     let marker = HOOKS[n].0;
-                    if n == 7 {
+                    if n == 3 {
                         body.matches(marker).count() == 1 && xy_view_matches(src, marker, guards)
                     } else {
                         (function == marker || body.contains(marker)) && src.matches(marker).count() == 1
@@ -199,25 +174,10 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
         found
     };
     for &(name, hooks, guards) in groups {
-        let Some(i) = locate(name, hooks, guards) else { return (false, false) };
+        let Some(i) = locate(name, hooks, guards) else { return false };
         units.entry(i).or_default().extend_from_slice(hooks);
     }
-    // Observe the shared timeline setters regardless of which game module
-    // calls them. Keep the field solver available on unrecognized revisions.
-    let scripts = (|| {
-        let camera = locate("f_0037C92C", &[9], &["/* 0037C92C E590008C */", "/* 0037C94C 379FF101 */"])?;
-        let actor = locate("f_00397CF0", &[10], &["/* 00397CF0 E92D4070 */", "/* 00397D00 ED840A05 */"])?;
-        let scene = locate("f_00372D68", &[11], &["/* 00372D94 E12FFF31 */"])?;
-        let model = locate("f_00451704", &[12], &["/* 00451710 E5903168 */", "/* 00451724 1D820A04 */"])?;
-        locate("f_0037C014", &[], &["/* 0037C01C E1D001FE */", "/* 0037C03C E12FFF32 */"])?;
-        let cast = locate("f_00429F48", &[13], &["/* 00429F4C E5904004 */", "/* 00429FB4 EBFDF7E5 */", "/* 00429FE0 E5944008 */"])?;
-        Some([camera, actor, scene, model, cast])
-    })();
-    if let Some(indices) = scripts {
-        for (offset, i) in indices.into_iter().enumerate() {
-            units.entry(i).or_default().push(9 + offset);
-        }
-    }
+    if !xy_motion(files, Some(field)) { return false; }
     for (i, hooks) in units {
         let source = &mut files[i].1;
         for &n in &hooks {
@@ -229,7 +189,7 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
         source.insert_str(pos, include_str!("visual.h"));
         if hooks.contains(&0) { source.insert_str(pos, "#define VICTOR_VISUAL_IMPL\n"); }
     }
-    (true, scripts.is_some())
+    true
 }
 
 #[cfg(test)]

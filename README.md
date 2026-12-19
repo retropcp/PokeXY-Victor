@@ -75,7 +75,7 @@ Startup replay is optional. Set VICTOR_BUILD_WARMUP=1 to run it after building. 
 
 The launcher loads a native game library. The embedded Zakuro runtime supplies 3DS services, memory, timing and graphics translation. The hardware renderer uses Vulkan. The log records the active GPU and whether software rendering was needed.
 
-The frame cap paces both gameplay and Vulkan presentation. At 60 and 120 Hz, supported camera, character and model tracks sample the game assets between logic ticks. A held pose, a scene transition or a scene that bypasses these functions can repeat a picture. The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. There is no frame interpolation. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
+The frame cap paces both gameplay and Vulkan presentation. At 60 and 120 Hz, the field camera can update between logic ticks. Actor animations and scripted cutscenes retain their original 30 Hz timing, including cameras driven by the cutscene timeline. A held pose, a scene transition or a scene that bypasses these functions can repeat a picture. The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. There is no frame interpolation. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
 
 The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided an additional reference for ARM11-to-C translation. This runtime uses fearkov’s generator and ABI.
 

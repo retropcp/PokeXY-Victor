@@ -1665,9 +1665,9 @@ index 0000000..baf876b
 +            /* 00021770 EEB08A40 */ vfp16_ = vfp0_;
 +            /* 0002187C EB01948B */ /* 000218C0 EB0194EC */ /* 00021950 EB0075AE */\n}";
 +        let mut files = vec![("code123.c".to_owned(), body.to_owned())];
-+        assert_eq!(recomp3ds::build::xy_motion(&mut files, Some(24)), (false, false));
++        assert!(!recomp3ds::build::xy_motion(&mut files, Some(24)));
 +        assert_eq!(files[0].1, body);
-+        assert_eq!(recomp3ds::build::xy_motion(&mut files, Some(31)), (true, false));
++        assert!(recomp3ds::build::xy_motion(&mut files, Some(31)));
 +        assert!(files[0].1.contains("victor_motion(ctx, reg4_)"));
 +    }
 +
