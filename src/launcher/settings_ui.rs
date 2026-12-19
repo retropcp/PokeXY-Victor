@@ -637,10 +637,16 @@ impl Menus {
                 "Scales screens only by integer multiples, keeping every pixel uniform with a border.",
             );
             ctx.toggle(
-                "Texture packs",
+                "Custom textures",
                 &mut settings.texture_packs,
                 true,
-                "Loads custom texture packs when present.",
+                "Load replacement textures on the GPU. Restart the game to apply changes.",
+            );
+            ctx.toggle(
+                "Better Textures",
+                &mut settings.better_textures,
+                true,
+                "Use the XY 5× GUI pack in textures/pokemon_xy_5x_gui_v25.zip. Requires Custom textures. Restart the game to apply changes.",
             );
             {
                 let mut si = Stereo3d::ALL.iter().position(|&s| s == settings.stereo).unwrap_or(0);

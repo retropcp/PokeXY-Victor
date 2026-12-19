@@ -132,7 +132,30 @@ def quiet_compiler():
     entry = f'source = "git+{url}#{rev}"\n'
     assert locked.count(entry) == 2
     locked = locked.replace(entry, "")
-    for package, extra in [("recomp3ds", ["log", "sha2"]), ("zakuro-core", ["recomp3ds", "sha2"])]:
+    # Registry packages for reading the optional local GUI ZIP.
+    locked = locked.replace('[[package]]\nname = "byteorder-lite"', '''[[package]]
+name = "byteorder"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+
+[[package]]
+name = "byteorder-lite"''')
+    locked = locked.replace('[[package]]\nname = "zlib-rs"', '''[[package]]
+name = "zip"
+version = "0.6.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "760394e246e4c28189f19d488c058bf16f564016aefac5d32bb1f3b51d5e9261"
+dependencies = [
+ "byteorder",
+ "crc32fast",
+ "crossbeam-utils",
+ "flate2",
+]
+
+[[package]]
+name = "zlib-rs"''')
+    for package, extra in [("recomp3ds", ["log", "sha2"]), ("zakuro-core", ["recomp3ds", "sha2"]), ("zakuro-gpu", ["zip"])]:
         start = locked.index('dependencies = [\n', locked.index(f'name = "{package}"\n')) + len("dependencies = [\n")
         end = locked.index("]\n", start)
         deps = locked[start:end].splitlines() + [f' "{name}",' for name in extra]
@@ -159,6 +182,7 @@ def main():
     shutil.copy(ROOT / "assets/fonts/Baloo2-SemiBold.ttf", app)
     shader = (ROOT / "src/graphics/easu.glsl").read_text()
     gpu = TREE / "crates/zakuro-gpu"
+    shutil.copy(ROOT / "src/graphics/better_textures.rs", gpu / "src")
     for path, mode, bounds in [
         (gpu / "shaders/present.frag", "crop.mode", "bounds"),
         (gpu / "src/backend/gl.rs", "mode", "vec4(0.5 / size, 1.0 - 0.5 / size)"),
