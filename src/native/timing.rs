@@ -124,7 +124,7 @@ pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool,
         r#"/* 0039780C EE300A81 */
     {
         float step = vfp_from_s(vfp2_);
-        if (step == 1.0f && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u))
+        if (step > 0.f && step <= 2.f && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u))
             step *= victor_motion(ctx, reg0_);
         vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp1_) + step);
     }"#);
@@ -133,19 +133,19 @@ pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool,
 
 // Visual-only passes between logic ticks. Keep the event dispatch loops and
 // the clip-completion callback on the original schedule.
-pub fn xy_visual(files: &mut [(String, String)], field: usize, sequence: Option<usize>) -> (bool, bool) {
+pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
     const HOOKS: &[(&str, &str)] = &[
         ("/* 0010E534 E3A06001 */", "victor_begin(ctx);"),
         ("/* 0010E704 E320F000 */", "if (!reg6_) victor_render(ctx, reg13_);"),
         ("/* 00021754 E92D4FF0 */", "if (vfp0_ == 0x3D088889u) victor_camera(ctx, module_base + 0x21754u, reg0_, reg1_, reg2_, reg3_);"),
-        ("/* 0039780C EE300A81 */", "if (vfp2_ == 0x3F800000u && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u)) victor_track(ctx, reg0_, reg14_);"),
+        ("/* 0039780C EE300A81 */", "if (vfp2_ > 0 && vfp2_ <= 0x40000000u && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u)) victor_track(ctx, reg0_, reg14_);"),
         ("/* 003A78D4 E5D800C8 */", "if (victor_sampling()) goto L_003A7B64;"),
         ("/* 003A8E34 0A000065 */", "if (victor_sampling()) goto L_003A8FD0;"),
         ("/* 003A91B0 8A000007 */", "if (victor_sampling()) goto L_003A91D4;"),
         ("/* 003609A8 E92D47F0 */", "if (reg1_ == 1) victor_view(ctx, reg0_);"),
         ("/* 00465238 E92D4070 */", "victor_model(ctx, reg0_, reg1_);"),
-        ("/* 0000BEB4 EBFFD257 */", "if (mem_read32(ctx, module_base + 0x81Cu) == 0x0037C92Cu) victor_key(ctx, reg0_, vfp0_, 0x0037C92Cu, 0);"),
-        ("/* 0000ED14 EAFFC721 */", "if (mem_read32(ctx, module_base + 0x9A4u) == 0x00397CF0u) victor_key(ctx, reg0_, vfp0_, 0x00397CF0u, 0);"),
+        ("uint32_t f_0037C92C(Context *ctx) {", "if (ctx->r[15] == 0x0037C92Cu) victor_key(ctx, ctx->r[0], ctx->vfp[0], 0x0037C92Cu, 0);"),
+        ("uint32_t f_00397CF0(Context *ctx) {", "if (ctx->r[15] == 0x00397CF0u) victor_key(ctx, ctx->r[0], ctx->vfp[0], 0x00397CF0u, 0);"),
         ("/* 00372D68 E92D4FF0 */", "if (reg2_) victor_scene(ctx, reg0_, reg1_);"),
         ("/* 00451704 E5902178 */", "victor_key(ctx, reg0_, ctx->vfp[0], 0x00451704u, reg1_);"),
         ("/* 00429F48 E92D4070 */", "victor_cast(ctx, reg0_);"),
@@ -171,7 +171,7 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize, sequence: Option<
             let Some((body, _)) = rest.split_once("\n}") else { return None };
             if found.is_some() || !src.starts_with("#include \"recomp.h\"\n") ||
                 !guards.iter().all(|&s| body.contains(s)) ||
-                !hooks.iter().all(|&n| body.contains(HOOKS[n].0) && src.matches(HOOKS[n].0).count() == 1)
+                !hooks.iter().all(|&n| (function == HOOKS[n].0 || body.contains(HOOKS[n].0)) && src.matches(HOOKS[n].0).count() == 1)
             { return None; }
             found = Some(i);
         }
@@ -181,17 +181,17 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize, sequence: Option<
         let Some(i) = locate(name, hooks, guards) else { return (false, false) };
         units.entry(i).or_default().extend_from_slice(hooks);
     }
-    // Sequence modules use absolute timeline positions. Install this set
-    // independently, so revisions with different scripts retain field motion.
-    let scripts = sequence.and_then(|id| {
-        let camera = locate(&format!("m{id:03}_f_0000BE4C"), &[9], &["/* 0000BEB0 EEB80AC0 */"])?;
-        let actor = locate(&format!("m{id:03}_f_0000EC84"), &[10], &["/* 0000ECEC EEB80AC0 */"])?;
+    // Observe the shared timeline setters regardless of which game module
+    // calls them. Keep the field solver available on unrecognized revisions.
+    let scripts = (|| {
+        let camera = locate("f_0037C92C", &[9], &["/* 0037C92C E590008C */", "/* 0037C94C 379FF101 */"])?;
+        let actor = locate("f_00397CF0", &[10], &["/* 00397CF0 E92D4070 */", "/* 00397D00 ED840A05 */"])?;
         let scene = locate("f_00372D68", &[11], &["/* 00372D94 E12FFF31 */"])?;
         let model = locate("f_00451704", &[12], &["/* 00451710 E5903168 */", "/* 00451724 1D820A04 */"])?;
         locate("f_0037C014", &[], &["/* 0037C01C E1D001FE */", "/* 0037C03C E12FFF32 */"])?;
         let cast = locate("f_00429F48", &[13], &["/* 00429F4C E5904004 */", "/* 00429FB4 EBFDF7E5 */", "/* 00429FE0 E5944008 */"])?;
         Some([camera, actor, scene, model, cast])
-    });
+    })();
     if let Some(indices) = scripts {
         for (offset, i) in indices.into_iter().enumerate() {
             units.entry(i).or_default().push(9 + offset);

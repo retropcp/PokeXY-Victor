@@ -107,7 +107,7 @@ static void test_visual(void) {
 
         // A sequence must seek absolutely, even at the third 120 Hz substep.
         // Holds, jumps and a new epoch all leave the original cue alone.
-        const float frames[] = {10, 11, 11, 30, 31, 32};
+        const float frames[] = {10, 10.5f, 10.5f, 30, 32, 33};
         seeks = scenes = matrices = 0;
         ctx.now = 0;
         for (unsigned n = 0; n < 6; ++n) {
@@ -115,6 +115,8 @@ static void test_visual(void) {
             uint32_t bits;
             memcpy(&bits, &frames[n], sizeof(bits));
             victor_begin(&ctx);
+            // Repeated draw passes must not advance a timeline twice.
+            victor_key(&ctx, target, bits, 0x0037C92C, 0);
             victor_key(&ctx, target, bits, 0x0037C92C, 0);
             victor_scene(&ctx, model, target);
             for (unsigned j = 1; j < hz / 30; ++j) {
@@ -123,7 +125,8 @@ static void test_visual(void) {
                 victor_render(&ctx, 0x0ffff000);
                 victor_render(&ctx, 0x0ffff000);
                 if (n == 1 || n == 4) {
-                    float error = sample_frame - (frames[n] + 30.f * j / hz);
+                    float rate = frames[n] - frames[n-1];
+                    float error = sample_frame - (frames[n] + rate * 30.f * j / hz);
                     assert(error > -0.0001f && error < 0.0001f && seeks == before + 1);
                 } else assert(seeks == before);
             }

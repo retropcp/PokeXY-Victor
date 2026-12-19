@@ -20,7 +20,7 @@ typedef struct {
 typedef struct {
     uint32_t owner, entry, arg, type, binding;
     float frame;
-    int moving;
+    float rate;
 } VictorKey;
 
 static _Thread_local struct {
@@ -73,20 +73,30 @@ void victor_key(Context *ctx, uint32_t owner, uint32_t bits, uint32_t entry, uin
     unsigned b = visual.bank;
     float frame = vfp_from_s(bits);
     if (!victor_active(ctx) || !victor_live(ctx, owner, 0x188) ||
-        !(frame >= 0 && frame < 16777216.f) || visual.used[b] >= 64) return;
+        !(frame >= 0 && frame < 16777216.f)) return;
     uint32_t type = mem_read32(ctx, owner);
     uint32_t binding = 0;
     if (entry == 0x00451704u) {
         if (arg >= mem_read32(ctx, owner + 0x178)) return;
         binding = mem_read32(ctx, owner + 0x168);
     }
-    VictorKey *key = &visual.keys[b][visual.used[b]++];
+    // Multiple passes may seek the same channel. Only its final position
+    // belongs to the rendered frame. Duplicate bindings consume one slot.
+    unsigned slot = 0;
+    for (; slot < visual.used[b]; ++slot) {
+        VictorKey *k = &visual.keys[b][slot];
+        if (k->owner == owner && k->entry == entry && k->arg == arg) break;
+    }
+    if (slot == 64) return;
+    if (slot == visual.used[b]) ++visual.used[b];
+    VictorKey *key = &visual.keys[b][slot];
     *key = (VictorKey){owner, entry, arg, type, binding, frame, 0};
     for (unsigned i = 0; i < visual.used[b ^ 1]; ++i) {
         const VictorKey *prev = &visual.keys[b ^ 1][i];
         if (prev->owner == owner && prev->entry == entry && prev->arg == arg &&
-            prev->type == type && prev->binding == binding && prev->frame + 1.f == frame) {
-            key->moving = 1;
+            prev->type == type && prev->binding == binding) {
+            float step = frame - prev->frame;
+            if (step > 0.f && step <= 2.f) key->rate = step;
             break;
         }
     }
@@ -176,11 +186,12 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
             !victor_live(ctx, visual.target, 4) || mem_read32(ctx, visual.target) != t.type ||
             mem_read32(ctx, visual.world + 0x14) != t.binding) return 1;
     } else {
+        float rate = vfp_from_s(mem_read32(ctx, p + 0x24));
         if (mem_read32(ctx, p) != t.type || mem_read32(ctx, p + 0x44) != t.binding ||
-            mem_read32(ctx, p + 0x24) != 0x3F800000u) return 1;
+            !(rate > 0.f && rate <= 2.f)) return 1;
         // Leave clip completion, including callbacks, to a logic tick.
         if (t.entry == 0x003A8E18u && (mem_read32(ctx, p + 0x144) & 0x20) &&
-            vfp_from_s(mem_read32(ctx, p + 0x18)) + 1.f >=
+            vfp_from_s(mem_read32(ctx, p + 0x18)) + rate >=
             vfp_from_s(mem_read32(ctx, p + 0x20))) return 1;
     }
     Code proc = ctx->host->lookup(ctx, t.entry);
@@ -246,12 +257,12 @@ static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
         for (unsigned i = 0; i < visual.used[b]; ++i) {
             const VictorKey *k = &visual.keys[b][i];
             uint32_t p = k->owner;
-            if (!k->moving || k->entry != order[pass] || !victor_live(ctx, p, 0x188) ||
+            if (!k->rate || k->entry != order[pass] || !victor_live(ctx, p, 0x188) ||
                 mem_read32(ctx, p) != k->type) continue;
             uint32_t model = 0;
             if (pass == 1) {
                 if (mem_read32(ctx, p + 0x24) ||
-                    !(k->frame + 1.f < vfp_from_s(mem_read32(ctx, p + 0x20)))) continue;
+                    !(k->frame + k->rate < vfp_from_s(mem_read32(ctx, p + 0x20)))) continue;
                 for (unsigned j = 0; j < visual.models; ++j) {
                     VictorTarget pair = visual.bindings[j];
                     if (pair.owner == p && pair.binding && victor_live(ctx, pair.entry, 0x948) &&
@@ -267,7 +278,7 @@ static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
             if (pass == 0 && (mem_read32(ctx, p + 0x168) != k->binding ||
                 k->arg >= mem_read32(ctx, p + 0x178))) continue;
             if (pass == 2 && p != visual.lens_owner) continue;
-            float frame = k->frame + phase;
+            float frame = k->frame + k->rate * phase;
             memcpy(fp, &frame, sizeof(frame));
             if (victor_publish(&c, k->entry, p, k->arg) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
             changed = 1;

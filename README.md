@@ -71,6 +71,12 @@ Missing ARM and Thumb entry points trigger on-demand native compilation with bun
 
 After installation a hidden worker runs a short local replay through language selection, the title animation and the introduction. It uses disposable save data, leaves local code and Vulkan caches in place and writes `logs/startup-cache.log`. Cancellation or a five-minute timeout stops preparation. First visits to later scenes may still pause for compilation.
 
-The overlay reports top-screen changes in FPS and presentations in Hz. Presentation rate includes repeated pictures. Interpolation is disabled at 30 Hz and while the field cutscene module is loaded. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
+The launcher loads a native game library. The embedded Zakuro runtime supplies 3DS services, memory, timing and graphics translation. The hardware renderer uses Vulkan. The log records the active GPU and whether software rendering was needed.
+
+The frame cap paces both gameplay and Vulkan presentation. At 60 and 120 Hz, supported camera, character and model tracks sample the game assets between logic ticks. A held pose, a scene transition or a scene that bypasses these functions can repeat a picture. The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. There is no frame interpolation. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
 
 The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided an additional reference for ARM11-to-C translation. This runtime uses fearkov’s generator and ABI.
+
+### Better Textures
+
+Place the [Pokémon XY 5X GUI v2.5 archive](https://gamebanana.com/mods/578206) at `textures/pokemon_xy_5x_gui_v25.zip` in the app data folder. Leave it zipped. **Settings → Video → Custom textures** and **Better Textures** are enabled by default. Restart the game after changing either option. Both Pokémon X and Y can use the same archive. Per-game replacements in `mods/<title ID>/textures` take priority for matching hashes. The archive is supplied separately and its artwork remains with its creators.
