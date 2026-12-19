@@ -47,9 +47,12 @@ pub fn xy_verified_entries(program: &mut Program, candidates: &str) -> usize {
 // instruction sequence as a group, including register allocation. A revision
 // with a different layout retains its original implementation.
 pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
+    // Reshiban's XY FPS switch (28C61A85 00000000) clears loop+0xD.
+    // Override both verified loads instead of writing a fixed heap address.
+    // Every host tick can draw, but the update at +0x58 consumes a whole
+    // gameplay tick regardless of the float written later in this function.
     const SITES: &[(u32, &str, &str)] = &[
-        (0, "E3500000", "if (mem_read32(ctx, 0x01F00114u) == 0x58594454u) reg0_ = !(mem_read32(ctx, 0x01F00110u) & (reg0_ ? 1u : 2u));"),
-        (0xc, "E2300001", "if (mem_read32(ctx, 0x01F00114u) == 0x58594454u) reg0_ = 1u;"),
+        (0, "E3500000", "if (mem_read32(ctx, 0x01F00114u) == 0x58594454u) reg0_ = 0u;"),
         (0x1bc, "E2661000", "if (mem_read32(ctx, 0x01F00114u) == 0x58594454u) reg0_ = 0u;"),
         (0x2d0, "E5D001EC", "if (mem_read32(ctx, 0x01F00114u) == 0x58594454u) reg7_ = (uint32_t)(vfp_from_s(mem_read32(ctx, 0x01F00100u)) * 1000000.0f + 0.5f);"),
     ];
@@ -64,7 +67,7 @@ pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
             let Some(body) = source.get(at..(at+48000).min(source.len())) else { continue };
             // Check the load feeding each patched instruction, not merely a
             // matching register somewhere else in the translation unit.
-            let loads = ["E5D4000D", "E5D4000E", "E5D4000D", "159F7054"];
+            let loads = ["E5D4000D", "E5D4000D", "159F7054"];
             let mut edits = Vec::new();
             for (&(offset, opcode, code), load) in SITES.iter().zip(loads) {
                 let marker = format!("/* {:08X} {opcode} */",base + offset);
@@ -75,6 +78,23 @@ pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
                 edits.push((at+pos+marker.len(),code));
             }
             if edits.len() != SITES.len() { continue; }
+            // At the unconditional update branch divert only the extra 60 Hz
+            // pass to the game's existing secondary path. Validate the local
+            // labels and register allocation before changing any source.
+            let jump = format!("/* {:08X} EA000005 */", base + 0x3c);
+            let secondary = format!("L_{:08X}", base + 0x40);
+            let update = format!("L_{:08X}", base + 0x58);
+            let Some(pos) = body.find(&jump) else { continue };
+            let Some(prefix) = body.get(..pos) else { continue };
+            let Some(branch) = body.get(pos+jump.len()..edits[1].0-at) else { continue };
+            if !prefix.contains("reg6_ = r;") ||
+                !prefix.contains(&format!("goto {secondary};")) ||
+                !branch.trim_start().starts_with(&format!("goto {update};")) ||
+                !branch.contains(&format!("{secondary}:")) ||
+                !branch.contains(&format!("{update}:")) { continue; }
+            let guard = format!("if (mem_read32(ctx, 0x01F00114u) == 0x58594454u && mem_read32(ctx, 0x01F0010Cu) == 60u && !(mem_read32(ctx, 0x01F00110u) & 1u)) {{ reg6_ = 0u; goto {secondary}; }}");
+            let mut edits: Vec<_> = edits.into_iter().map(|(at, code)| (at, code.to_owned())).collect();
+            edits.insert(1, (at + pos + jump.len(), guard));
             if candidate.is_some() { return false; }
             candidate = Some((index, edits));
         }
@@ -82,85 +102,6 @@ pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
     let Some((index, edits)) = candidate else { return false };
     for (pos, code) in edits.into_iter().rev() {
         files[index].1.insert_str(pos, &format!("\n    {code}"));
-    }
-    true
-}
-
-// Specialize the game's joint palette and camera submission routines together.
-// An unfamiliar revision must retain the unmodified animation path.
-pub fn xy_visual(files: &mut [(String, String)]) -> bool {
-    fn locate(files: &[(String, String)], entry: &str, guards: &[&str]) -> Option<usize> {
-        let signature = format!("uint32_t f_{entry}(Context *ctx) {{");
-        let mut found = None;
-        for (i, (name, source)) in files.iter().enumerate() {
-            if !name.starts_with("code") { continue; }
-            let Some((_, tail)) = source.split_once(&signature) else { continue };
-            let (body, _) = tail.split_once("\n}")?;
-            if found.replace(i).is_some() || !source.starts_with("#include \"recomp.h\"\n") ||
-                !guards.iter().all(|&marker| body.matches(marker).count() == 1) {
-                return None;
-            }
-        }
-        found
-    }
-
-    // Both palette branches have 0x3c0 bytes of stack scratch. Stage one
-    // sampled joint in the other branch's area before the original math.
-    let Some(palette) = locate(files, "0048D31C", &[
-        "/* 0048D31C E92D5FFF */", "/* 0048D320 E24DDE7A */",
-        "/* 0048D390 E5971014 */", "/* 0048D3B4 E28C202C */",
-        "/* 0048D3B8 EBF41C82 */", "CALL_RETURNING(f_001945C8, 0x0048D3BCu);",
-        "/* 0048D4AC C28D3D0F */", "/* 0048D4B8 E5971014 */",
-        "/* 0048D4D0 E081120C */", "/* 0048D4D4 E2814024 */",
-        "/* 0048D4D8 EC910A08 */", "/* 0048D614 EBF43210 */",
-        "uint32_t reg13_ = ctx->r[13];", "uint32_t reg7_ = ctx->r[7];",
-    ]) else { return false };
-    let Some(_) = locate(files, "00380084", &[
-        "/* 00380230 E28810BC */", "/* 0038023C EBF86706 */",
-        "/* 0038025C E288108C */", "/* 00380270 EBF866F9 */",
-    ]) else { return false };
-    let Some(pack) = locate(files, "00199E5C", &[
-        "/* 00199E5C ECB10A0C */", "reg1_ = base + 0x30u;",
-        "/* 00199E60 E5802004 */", "/* 00199E94 E12FFF1E */",
-        "uint32_t reg14_ = ctx->r[14];",
-    ]) else { return false };
-
-    let edits = [
-        ("/* 0048D3B8 EBF41C82 */", "reg1_ = xy_joint(ctx, reg1_, reg7_, 1, reg13_ + 0x3c0u);"),
-        ("/* 0048D4D4 E2814024 */", "reg1_ = xy_joint(ctx, reg1_, reg7_, 2, reg13_);"),
-    ];
-    if edits.iter().any(|&(mark, _)| files[palette].1.matches(mark).count() != 1) { return false; }
-    let source = &files[pack].1;
-    let first = "/* 00199E60 E5802004 */";
-    let last = "/* 00199E94 E12FFF1E */";
-    if source.matches(first).count() != 1 || source.matches(last).count() != 1 { return false; }
-    let start = source.find(first).unwrap();
-    let end = source.find(last).unwrap();
-    if start >= end { return false; }
-    let mut stores = source[start..end].to_owned();
-    for i in 0..12 {
-        let arg = format!("p + 0u, vfp{i}_);");
-        if stores.matches(&arg).count() != 1 { return false; }
-        stores = stores.replace(&arg, &format!("p + 0u, xy_words[{i}]);"));
-    }
-
-    // Leave the VFP registers and original model data intact. Only the
-    // verified view, world and rigid joint call sites use the sampled values.
-    let block = r#"uint32_t xy_words[] = {vfp0_,vfp1_,vfp2_,vfp3_,vfp4_,vfp5_,vfp6_,vfp7_,vfp8_,vfp9_,vfp10_,vfp11_};
-    if (reg14_ == 0x00380240u || reg14_ == 0x00380274u || reg14_ == 0x0048D618u) {
-        XYTransform xy_key;
-        memcpy(&xy_key, xy_words, 48);
-        const XYTransform *xy_draw = xy_sample(ctx,reg1_-48u,0,reg14_,&xy_key);
-        if (xy_draw) memcpy(xy_words,xy_draw,48);
-    }
-    "#;
-    files[pack].1.replace_range(start..end, &format!("{block}{stores}"));
-    for (mark, code) in edits {
-        let pos = files[palette].1.find(mark).unwrap() + mark.len();
-        files[palette].1.insert_str(pos, &format!("\n    {code}"));
-    }
-    for i in [palette, pack] {
-        files[i].1.insert_str("#include \"recomp.h\"\n".len(), include_str!("visual.h"));
     }
     true
 }

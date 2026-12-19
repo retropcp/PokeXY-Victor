@@ -78,7 +78,6 @@ def quiet_compiler():
 
     build_rs = compiler / "src/build.rs"
     build_code = build_rs.read_text(encoding="utf8")
-    shutil.copy(ROOT / "src/native/visual.h", compiler / "src/visual.h")
     shutil.copy(ROOT / "src/native/timing.rs", compiler / "src/xy_timing.rs")
     shutil.copy(ROOT / "src/native/entries.txt", compiler / "src/xy_entries.txt")
     seed = "    let mut analyses: Vec<Analysis>"
@@ -92,11 +91,7 @@ def quiet_compiler():
 """ + seed).replace(emit, """    let mut generated = codegen::generate(&units, &replaced);
     if xy {
         let installed = xy_schedule(&mut generated);
-        events(Event::Note(format!("XY variable draw schedule installed: {installed}")));
-        if installed {
-            let poses = xy_visual(&mut generated);
-            events(Event::Note(format!("XY joint and camera sampling={poses}, original script clock")));
-        }
+        events(Event::Note(format!("XY FPS switch with original game clock installed: {installed}")));
     }""")
     build_code += '\ninclude!("xy_timing.rs");\n'
     # Preserve identical translation units and avoid a second 700 MB copy

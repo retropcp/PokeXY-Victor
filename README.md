@@ -75,9 +75,9 @@ Startup replay is optional. Set VICTOR_BUILD_WARMUP=1 to run it after building. 
 
 The launcher loads a native game library. The embedded Zakuro runtime supplies 3DS services, memory, timing and graphics translation. The hardware renderer uses Vulkan. The log records the active GPU and whether software rendering was needed.
 
-Choose 30 or 60 FPS. Older 90 and 120 FPS preferences load at 60. Both modes keep game logic, events and scripted animations on the original 30 Hz clock. At 60 FPS the native build samples the camera and skeleton together before drawing. It interpolates rotation, scale and position between adjacent poses, then the game skins and renders the geometry for that sample. This costs one display interval (about 16.7 ms) of visual delay. There is no blending of rendered frames.
+Choose 30 or 60 FPS. Older 90 and 120 FPS preferences load at 60. On verified builds, the compiler applies [Reshiban’s FPS switch](https://github.com/Reshiban/60FPS-AR-CHEATS-3DS) at the game loop’s flag reads. The unmodified cheat speeds up movement and scripts. Victor routes extra ticks through the game’s secondary path so frame-counted updates still run at 30 Hz. There is no pose or frame interpolation. Cameras and animations driven by those updates can hold a pose for two presentations.
 
-Held poses, large discontinuities and models outside the verified paths can repeat a picture. The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
+The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
 
 The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided an additional reference for ARM11-to-C translation. This runtime uses fearkov’s generator and ABI.
 

@@ -1067,10 +1067,10 @@ index 50cfbc3..60d8b70 100644
          self.prefetch_aborts.clear();
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..874cfb2
+index 0000000..e792681
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,725 @@
 +//! Runtime patches for Pokemon X and Y:
 +//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
 +//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
@@ -1659,22 +1659,24 @@ index 0000000..874cfb2
 +    }
 +
 +    #[test]
-+    fn victor_pose_hooks_require_both_verified_paths() {
-+        let source = "#include \"recomp.h\"\nuint32_t f_0048D31C(Context *ctx) {\n/* 0048D31C E92D5FFF */\n}";
-+        let mut files = vec![("code188.c".to_owned(), source.to_owned())];
-+        assert!(!recomp3ds::build::xy_visual(&mut files));
-+        assert_eq!(files[0].1, source);
-+    }
-+
-+    #[test]
 +    fn victor_schedule_matches_only_complete_translations() {
 +        let body = "/* 0010E514 E5D4000D */ reg0_ = v; /* 0010E518 E3500000 */
-+            /* 0010E520 E5D4000E */ reg0_ = v; /* 0010E524 E2300001 */
++            goto L_0010E558; reg6_ = r;
++            /* 0010E554 EA000005 */ goto L_0010E570;
++            L_0010E558:
++            L_0010E570:
 +            /* 0010E6D0 E5D4000D */ reg0_ = v; /* 0010E6D4 E2661000 */
 +            /* 0010E7E4 159F7054 */ reg7_ = v; /* 0010E7E8 E5D001EC */";
 +        let mut files = vec![("code003.c".to_owned(), body.to_owned())];
 +        assert!(recomp3ds::build::xy_schedule(&mut files));
 +        assert_eq!(files[0].1.matches("0x58594454u").count(), 4);
++        assert!(files[0].1.contains("reg6_ = 0u; goto L_0010E558;"));
++        for missing in ["EA000005", "L_0010E558:", "reg6_ = r;", "goto L_0010E570;"] {
++            files[0].1 = body.replace(missing, "unknown");
++            let before = files.clone();
++            assert!(!recomp3ds::build::xy_schedule(&mut files));
++            assert_eq!(files, before);
++        }
 +        files[0].1 = body.replacen("reg0_ = v;", "ctx->r[0] = v;", 1);
 +        assert!(!recomp3ds::build::xy_schedule(&mut files));
 +        files[0].1 = body.replace("E2661000", "00000000");

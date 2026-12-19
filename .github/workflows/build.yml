@@ -92,11 +92,6 @@ jobs:
         run: cargo test --locked --release -p zakuro-gpu --lib victor_
       - name: Bundle verified Zig and test its C compiler
         run: python tools/build/bundle_zig.py
-      - name: Test independent motion clocks
-        shell: bash
-        run: |
-          ./zig/zig cc -O0 -g0 tools/test-motion.c -o check-motion.exe
-          ./check-motion.exe
       - name: Test native ARM and Thumb gap compilation
         working-directory: runtime
         env:
