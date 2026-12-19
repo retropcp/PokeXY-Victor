@@ -69,7 +69,9 @@ The build uses up to four background compiler workers. It optimizes the title an
 
 Missing ARM and Thumb entry points trigger on-demand native compilation with bundled Zig. First encounters can pause gameplay. Native pages live under `extracted/jit`, keyed by loaded bytes, entry point and compiler generation. Unsupported instructions can still stop execution. Logs record build stages and translation failures under `logs`. Keep generated files private.
 
-After installation a hidden worker runs a short local replay through language selection, the title animation and the introduction. It uses disposable save data, leaves local code and Vulkan caches in place and writes `logs/startup-cache.log`. Cancellation or a five-minute timeout stops preparation. First visits to later scenes may still pause for compilation.
+An unchanged rebuild checks the resolved program and modules, discovery hints, compiler, build stamp and installed library digest before skipping generation and linking. When inputs change, the cache operates on generated C translation units. A single ARM instruction can affect multiple units. Keep the extracted folder between updates. A clean install has no native objects to reuse.
+
+Startup replay is optional. Set VICTOR_BUILD_WARMUP=1 to run it after building. The default build finishes without waiting for a second game process. The runtime records a bounded list of ROM block offsets in the local cache for background reading on subsequent launches. First visits can still stall.
 
 The launcher loads a native game library. The embedded Zakuro runtime supplies 3DS services, memory, timing and graphics translation. The hardware renderer uses Vulkan. The log records the active GPU and whether software rendering was needed.
 

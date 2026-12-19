@@ -18,6 +18,7 @@ struct Cache {
     base_key: Option<Vec<u8>>,
     headers: BTreeMap<String, Vec<u8>>,
     hot_headers: Vec<String>,
+    prior: Option<(Vec<u8>, Vec<String>)>,
 }
 
 fn digest(file: &Path) -> std::io::Result<Vec<u8>> {
@@ -59,7 +60,7 @@ impl Cache {
         } else {
             (None, BTreeMap::new())
         };
-        Self { dir: quick, base_key, headers, hot_headers: Self::scene_headers(dir) }
+        Self { dir: quick, base_key, headers, prior: prior_prototypes(dir), hot_headers: Self::scene_headers(dir) }
     }
 
     // Resolve scene modules by name on each build. Only these objects
@@ -112,17 +113,42 @@ impl Cache {
             }
         }
         if *optimize { hash.update(b"title-O2-v1"); }
+        let mut alternate = None;
         for name in included {
             hash.update(name.as_bytes());
             hash.update([0]);
-            if let Some(hd) = self.headers.get(name) {
-                hash.update(hd);
-            } else if let Ok(hd) = digest(&self.dir.parent()?.join(name)) {
-                hash.update(hd);
+            let hd = match self.headers.get(name) {
+                Some(hd) => hd.clone(),
+                None => digest(&self.dir.parent()?.join(name)).ok()?,
+            };
+            if name == "functions.h" {
+                if let Some((before, symbols)) = &self.prior {
+                    if !symbols.iter().any(|symbol| text.contains(symbol.as_str())) {
+                        alternate = Some(hash.clone().chain_update(before));
+                    }
+                }
+            } else if let Some(previous) = &mut alternate {
+                previous.update(name.as_bytes());
+                previous.update([0]);
+                previous.update(&hd);
+            }
+            hash.update(&hd);
+        }
+        let body = Sha256::digest(&source);
+        hash.update(&body);
+        let signature = hash.finalize().to_vec();
+        if let Some(previous) = alternate {
+            let old = previous.chain_update(&body).finalize();
+            let file = self.object(path).with_extension("stamp");
+            // Only migrate matching inputs. hit() still verifies the full object.
+            if let Ok(mut saved) = fs::read(&file) {
+                if saved.len() == 64 && saved[..32] == old[..] {
+                    saved[..32].copy_from_slice(&signature);
+                    let _ = fs::write(file, saved);
+                }
             }
         }
-        hash.update(Sha256::digest(&source));
-        Some(hash.finalize().to_vec())
+        Some(signature)
     }
 
     fn hit(&self, path: &Path, stamp: &[u8]) -> bool {
@@ -130,4 +156,37 @@ impl Cache {
         stored.len() == 64 && stored[..32] == *stamp &&
             digest(path).is_ok_and(|actual| stored[32..] == actual)
     }
+}
+
+// Only additions/removals of known generated prototypes qualify. A change
+// to a type, macro, variable or ABI must invalidate every dependent object.
+fn prior_prototypes(dir: &Path) -> Option<(Vec<u8>, Vec<String>)> {
+    let old = fs::read_to_string(dir.join("functions.prior")).ok()?;
+    let new = fs::read_to_string(dir.join("functions.h")).ok()?;
+    let a: BTreeSet<_> = old.lines().collect();
+    let b: BTreeSet<_> = new.lines().collect();
+    let mut names = Vec::new();
+    for line in a.symmetric_difference(&b) {
+        let name = line.strip_prefix("uint32_t ")?.strip_suffix("(Context *ctx);")?;
+        let (kind, address) = name.rsplit_once('_')?;
+        if !matches!(kind, "f" | "t") || address.len() != 8 ||
+            !address.bytes().all(|c| c.is_ascii_hexdigit()) || names.len() >= 16 { return None; }
+        names.push(name.to_owned());
+    }
+    (!names.is_empty()).then(|| (Sha256::digest(old.as_bytes()).to_vec(), names))
+}
+
+#[cfg(test)]
+#[test]
+fn victor_incremental_prototype_filter() {
+    let dir = std::env::temp_dir().join(format!("xy-proto-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let prototype = "uint32_t f_00105000(Context *ctx);\n";
+    fs::write(dir.join("functions.prior"), prototype).unwrap();
+    fs::write(dir.join("functions.h"), format!("{prototype}uint32_t t_00106000(Context *ctx);\n")).unwrap();
+    assert_eq!(prior_prototypes(&dir).unwrap().1, vec!["t_00106000"]);
+    fs::write(dir.join("functions.h"), format!("{prototype}#define FAST 1\n")).unwrap();
+    assert!(prior_prototypes(&dir).is_none());
+    for name in ["functions.prior", "functions.h"] { fs::remove_file(dir.join(name)).unwrap(); }
+    fs::remove_dir(dir).unwrap();
 }

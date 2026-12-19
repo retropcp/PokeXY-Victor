@@ -84,6 +84,9 @@ jobs:
       - name: Test frontend
         working-directory: runtime
         run: cargo test --locked --release -p zakuro --lib
+      - name: Test native cache dependencies
+        working-directory: runtime/compiler
+        run: cargo test --release --lib victor_incremental_prototype_filter
       - name: Test touchscreen placement
         working-directory: runtime
         run: cargo test --locked --release -p zakuro-gpu --lib victor_

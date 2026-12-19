@@ -107,6 +107,11 @@ def quiet_compiler():
     # on the usual same-volume install. Keep the original cross-device fallback.
     build_code = build_code.replace("std::fs::write(path, contents).map_err", """if std::fs::metadata(path).is_ok_and(|m| m.len() == contents.len() as u64)
             && std::fs::read(path).is_ok_and(|old| old == contents) { return Ok(()); }
+        if path.file_name().and_then(|s| s.to_str()) == Some("functions.h") {
+            if let Ok(old) = std::fs::read(path) {
+                let _ = std::fs::write(path.with_extension("prior"), old);
+            }
+        }
         std::fs::write(path, contents).map_err""")
     build_code = build_code.replace("std::fs::copy(library, &partial)", """std::fs::rename(library, &partial)
             .or_else(|_| std::fs::copy(library, &partial).map(|_| ()))""")
