@@ -133,6 +133,20 @@ pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> (bool,
 
 // Visual-only passes between logic ticks. Keep the event dispatch loops and
 // the clip-completion callback on the original schedule.
+fn xy_view_matches(src: &str, marker: &str, guards: &[&str]) -> bool {
+    // The generator can emit the same block twice. The wrapper sets r1
+    // and falls through into the view function. Verify both before patching.
+    match src.matches(marker).count() {
+        1 => true,
+        2 => src.split_once("uint32_t f_003609A0(Context *ctx) {")
+            .and_then(|(_, tail)| tail.split_once("\n}"))
+            .is_some_and(|(body, _)| body.contains("/* 003609A0 E3A01001 */")
+                && body.matches(marker).count() == 1
+                && guards.iter().all(|guard| body.contains(*guard))),
+        _ => false,
+    }
+}
+
 pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
     const HOOKS: &[(&str, &str)] = &[
         ("/* 0010E534 E3A06001 */", "victor_begin(ctx);"),
@@ -171,7 +185,14 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
             let Some((body, _)) = rest.split_once("\n}") else { return None };
             if found.is_some() || !src.starts_with("#include \"recomp.h\"\n") ||
                 !guards.iter().all(|&s| body.contains(s)) ||
-                !hooks.iter().all(|&n| (function == HOOKS[n].0 || body.contains(HOOKS[n].0)) && src.matches(HOOKS[n].0).count() == 1)
+                !hooks.iter().all(|&n| {
+                    let marker = HOOKS[n].0;
+                    if n == 7 {
+                        body.matches(marker).count() == 1 && xy_view_matches(src, marker, guards)
+                    } else {
+                        (function == marker || body.contains(marker)) && src.matches(marker).count() == 1
+                    }
+                })
             { return None; }
             found = Some(i);
         }
@@ -201,12 +222,22 @@ pub fn xy_visual(files: &mut [(String, String)], field: usize) -> (bool, bool) {
         let source = &mut files[i].1;
         for &n in &hooks {
             let (marker, code) = HOOKS[n];
-            let pos = source.find(marker).unwrap() + marker.len();
-            source.insert_str(pos, &format!("\n    {code}"));
+            // All occurrences were checked above, including overlapping entries.
+            *source = source.replace(marker, &format!("{marker}\n    {code}"));
         }
         let pos = "#include \"recomp.h\"\n".len();
         source.insert_str(pos, include_str!("visual.h"));
         if hooks.contains(&0) { source.insert_str(pos, "#define VICTOR_VISUAL_IMPL\n"); }
     }
     (true, scripts.is_some())
+}
+
+#[cfg(test)]
+#[test]
+fn xy_view_allows_only_the_verified_fallthrough() {
+    let entry = "uint32_t f_003609A0(Context *ctx) {\n/* 003609A0 E3A01001 */\nVIEW\nGUARD\n}\nVIEW";
+    assert!(xy_view_matches(entry, "VIEW", &["GUARD"]));
+    assert!(!xy_view_matches(entry, "VIEW", &["MISSING"]));
+    assert!(!xy_view_matches(&entry.replace("A0(", "B0("), "VIEW", &["GUARD"]));
+    assert!(!xy_view_matches(&format!("{entry} VIEW"), "VIEW", &["GUARD"]));
 }
