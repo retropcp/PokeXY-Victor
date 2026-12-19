@@ -636,10 +636,23 @@ index 5f4504b..36da45f 100644
      fn one_spinning_thread(system: &mut System) -> ThreadId {
          one_thread_running(system, &[0xEAFF_FFFE])
 diff --git a/crates/zakuro-core/src/loader.rs b/crates/zakuro-core/src/loader.rs
-index b06a27c..a9b0b9b 100644
+index b06a27c..71f3cdc 100644
 --- a/crates/zakuro-core/src/loader.rs
 +++ b/crates/zakuro-core/src/loader.rs
-@@ -114,6 +114,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -62,6 +62,12 @@ const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
+ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
+     let mut title = Title::load(path)?;
+     log::info!("loaded {}", title.describe());
++    if matches!(title.program_id(), 0x0004000000055D00 | 0x0004000000055E00) {
++        if let Some(root) = config.data_dir.as_ref() {
++            let file = root.join("extracted/cache").join(format!("{:016X}.reads", title.program_id()));
++            title.shared_image().start_read_cache(file);
++        }
++    }
+     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
+     crate::mods::lay(&mut title, config.data_dir.as_deref());
+     let dlc = load_dlc(&title, &config.dlc);
+@@ -114,6 +120,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
      map_special_pages(&mut system, app_bytes);
      let modded = map_code(&mut system, &title)?;
      map_stack(&mut system, exheader.stack_size);
@@ -647,7 +660,7 @@ index b06a27c..a9b0b9b 100644
  
      system.kernel.heap_top = HEAP_VADDR;
  
-@@ -139,7 +140,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -139,7 +146,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
      if let Some(linked) = &system.config.linked {
          if linked.program_id() != title.program_id() {
              log::warn!(
@@ -656,7 +669,7 @@ index b06a27c..a9b0b9b 100644
                  linked.program_id(),
                  title.program_id()
              );
-@@ -147,7 +148,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -147,7 +154,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
              match crate::recompiled::Library::linked(linked) {
                  // code a mod or the update changed would keep running as recompiled and crash where the update moved stuff
                  Ok(library) if (modded || updated) && !library.checks_itself() => log::warn!(
@@ -665,7 +678,7 @@ index b06a27c..a9b0b9b 100644
                      if modded { "a mod" } else { "the update" }
                  ),
                  Ok(mut library) => {
-@@ -155,12 +156,12 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -155,12 +162,12 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
                      let stale = library.check(&mut system.memory);
                      if stale > 0 {
                          log::warn!(
@@ -680,7 +693,7 @@ index b06a27c..a9b0b9b 100644
              }
          }
      } else if let Some(path) = system.config.recompiled.clone().or_else(|| installed(&system, &title)) {
-@@ -169,7 +170,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -169,7 +176,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
              // code a mod or the update changed would keep running as recompiled
              // a lib that can't tell is older than recompiling w/ the update, it was made from the game w/o it
              Ok(library) if (modded || updated) && !library.checks_itself() => log::warn!(
@@ -689,7 +702,7 @@ index b06a27c..a9b0b9b 100644
                  if modded { "a mod" } else { "the update" },
                  path.display()
              ),
-@@ -181,14 +182,14 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -181,14 +188,14 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
                  let stale = library.check(&mut system.memory);
                  if stale > 0 {
                      log::warn!(
@@ -706,7 +719,7 @@ index b06a27c..a9b0b9b 100644
          }
      }
  
-@@ -202,19 +203,16 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -202,19 +209,16 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
              Err(error) => log::warn!("{error}, drawing in software"),
          }
      }
@@ -730,7 +743,7 @@ index b06a27c..a9b0b9b 100644
              system.gpu.set_texture_pack(Some(std::sync::Arc::new(pack)));
          }
      }
-@@ -229,7 +227,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+@@ -229,7 +233,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
  /// the game carries on from where it was, an error says why it can't
  pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<(), String> {
      if system.config.linked.is_some() || !system.config.find_recompiled {
@@ -739,7 +752,7 @@ index b06a27c..a9b0b9b 100644
      }
      let title = system.title.as_ref().ok_or("no game is running")?;
      let text = exheader_text(title);
-@@ -249,7 +247,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
+@@ -249,7 +253,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
      log::info!("running recompiled code from {} from here on, {}", path.display(), library.describe());
      let stale = library.check(&mut system.memory);
      if stale > 0 {
@@ -748,7 +761,7 @@ index b06a27c..a9b0b9b 100644
      }
      for module in &system.cro.modules {
          library.place(&module.name, module.base, &mut system.memory);
-@@ -273,7 +271,7 @@ fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
+@@ -273,7 +277,7 @@ fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
      let found = recomp_abi::installed(title.program_id());
      if found.is_none() {
          log::info!(
@@ -985,6 +998,23 @@ index 514e86f..9687e89 100644
  impl Run<'_> {
      /// the write table the turn's code goes thru
      fn sandbox_table(&self) -> *const *mut u8 {
+diff --git a/crates/zakuro-core/src/services/fs.rs b/crates/zakuro-core/src/services/fs.rs
+index 0e0f752..c8de221 100644
+--- a/crates/zakuro-core/src/services/fs.rs
++++ b/crates/zakuro-core/src/services/fs.rs
+@@ -1158,9 +1158,9 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
+                 log::warn!("fs: read past the end of the ROM image");
+                 return 0;
+             };
+-            // copy thru a temp so the borrow of title doesn't overlap the mutable borrow of memory (borrowck things)
+-            let data = slice.to_vec();
+-            system.write_from_service(dest, &data);
++            // The cloned backing owns the mapping throughout this service call.
++            image.note_read(start, count);
++            system.write_from_service(dest, slice);
+             count as u32
+         }
+         FileBacking::Host(path) => {
 diff --git a/crates/zakuro-core/src/services/ldr_ro.rs b/crates/zakuro-core/src/services/ldr_ro.rs
 index d27e178..253572b 100644
 --- a/crates/zakuro-core/src/services/ldr_ro.rs
@@ -1769,6 +1799,75 @@ index 0000000..baf876b
 +        assert!((system.frame_dt() - DT_MIN_SEC).abs() < 1e-6);
 +    }
 +}
+diff --git a/crates/zakuro-fs/src/lib.rs b/crates/zakuro-fs/src/lib.rs
+index 673fc6a..ef1a08f 100644
+--- a/crates/zakuro-fs/src/lib.rs
++++ b/crates/zakuro-fs/src/lib.rs
+@@ -85,6 +85,7 @@ pub enum FsError {
+ pub struct RomImage {
+     path: PathBuf,
+     map: Mmap,
++    reads: std::sync::OnceLock<std::sync::mpsc::SyncSender<(usize, usize)>>,
+ }
+ 
+ impl std::fmt::Debug for RomImage {
+@@ -94,12 +95,55 @@ impl std::fmt::Debug for RomImage {
+ }
+ 
+ impl RomImage {
++    /// Keep only block indices. Read the previous working set off the game
++    /// thread, in disk order, without pinning the ROM or retaining its mapping.
++    pub fn start_read_cache(self: &Arc<Self>, file: PathBuf) {
++        use std::io::{Read, Write};
++        const BLOCK: usize = 65536;
++        const LIMIT: usize = 2048; // 128 MiB maximum per launch
++        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize)>(1024);
++        if self.reads.set(tx).is_err() { return; }
++        let weak = Arc::downgrade(self);
++        let _ = std::thread::Builder::new().name("rom-read-ahead".into()).spawn(move || {
++            let mut seen = std::collections::BTreeSet::new();
++            if let Ok(input) = std::fs::File::open(&file) {
++                let mut bytes = Vec::new();
++                let _ = input.take((LIMIT * 4) as u64).read_to_end(&mut bytes);
++                for chunk in bytes.chunks_exact(4) {
++                    seen.insert(u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
++                }
++            }
++            for &index in &seen {
++                let Some(image) = weak.upgrade() else { return };
++                if let Some(page) = image.data().chunks(BLOCK).nth(index) {
++                    for byte in page.iter().step_by(4096) { std::hint::black_box(*byte); }
++                }
++            }
++            if let Some(parent) = file.parent() { let _ = std::fs::create_dir_all(parent); }
++            let Ok(output) = std::fs::OpenOptions::new().create(true).append(true).open(file) else { return };
++            let mut writer = std::io::BufWriter::with_capacity(256, output);
++            while seen.len() < LIMIT {
++                let Ok((start, count)) = rx.recv() else { break };
++                for index in start / BLOCK..=(start + count - 1) / BLOCK {
++                    if seen.len() >= LIMIT { break; }
++                    if seen.insert(index) && writer.write_all(&(index as u32).to_le_bytes()).is_err() { return; }
++                }
++            }
++        });
++    }
++
++    pub fn note_read(&self, start: usize, count: usize) {
++        if count != 0 && start <= self.len() && count <= self.len() - start {
++            if let Some(tx) = self.reads.get() { let _ = tx.try_send((start, count)); }
++        }
++    }
++
+     pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
+         let path = path.as_ref().to_path_buf();
+         let file = std::fs::File::open(&path)?;
+         // safe bc the ROM is a regular file we only ever read
+         let map = unsafe { Mmap::map(&file)? };
+-        Ok(RomImage { path, map })
++        Ok(RomImage { path, map, reads: Default::default() })
+     }
+ 
+     pub fn path(&self) -> &Path {
 diff --git a/crates/zakuro-gpu/Cargo.toml b/crates/zakuro-gpu/Cargo.toml
 index bf437fc..69860e1 100644
 --- a/crates/zakuro-gpu/Cargo.toml
@@ -5067,7 +5166,7 @@ index 8a5163d..1469bdf 100644
      zakuro::run(None);
  }
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..7b0d24b 100644
+index d3478f8..2dd7b22 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -4,32 +4,42 @@ use std::collections::HashMap;
@@ -5434,7 +5533,7 @@ index d3478f8..7b0d24b 100644
 -                    ui.label(RichText::new(format!("{fps:.0} fps")).monospace());
 +                    let mode = if recompiled { "AOT+JIT" } else { "CPU" };
 +                    let text = format!("{fps:.0} FPS · {:.2} ms · {game_fps:.0} swaps/s · {mode}", 1000. / fps);
-+                    ui.label(RichText::new(text).monospace());
++                    ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
                  });
              });
          }
@@ -6014,7 +6113,7 @@ index d3478f8..7b0d24b 100644
          assert!(settings.per_game.is_empty(), "opening the window gives the game nothing");
      }
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..74c1251 100644
+index 6d8b6b7..d4d279c 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
 @@ -34,6 +34,7 @@ pub enum Stage {
@@ -6052,7 +6151,7 @@ index 6d8b6b7..74c1251 100644
                  if let (Some(stage), Ok(mut state)) = (Stage::after(&event), progress.lock()) {
                      state.stage = stage;
                  }
-@@ -115,6 +126,22 @@ impl Job {
+@@ -115,6 +126,24 @@ impl Job {
                  let build = AssertUnwindSafe(|| recompile(&rom, update.as_deref(), program_id, &game, data_dir.as_deref(), compiler, &stop, &events));
                  std::panic::catch_unwind(build).unwrap_or_else(|_| Err("Zakuro hit a bug recompiling it, please report it".to_owned()))
              });
@@ -6061,7 +6160,9 @@ index 6d8b6b7..74c1251 100644
 +                    log::warn!("Failed to write build stamp for {}: {e}", installed.display());
 +                }
 +            }
-+            if result.is_ok()
++            // This optional replay may take minutes on an HDD. Never gate
++            // normal builds on a second launch of the entire game.
++            if result.is_ok() && std::env::var_os("VICTOR_BUILD_WARMUP").as_deref() == Some(std::ffi::OsStr::new("1"))
 +                && !stop.load(Ordering::Relaxed)
 +                && matches!(program_id, 0x0004000000055D00 | 0x0004000000055E00)
 +            {
@@ -6075,7 +6176,7 @@ index 6d8b6b7..74c1251 100644
              if let Ok(mut state) = progress.lock() {
                  state.stage = match result {
                      Ok(_) => Stage::Done,
-@@ -168,7 +195,7 @@ fn recompile(
+@@ -168,12 +197,58 @@ fn recompile(
      let mut options = build::Options { cancel: Some(cancel), compiler: Some(compiler), background: true, ..build::Options::default() };
      if let Some(changes) = &changes {
          log::info!(
@@ -6084,6 +6185,58 @@ index 6d8b6b7..74c1251 100644
              changes.describe()
          );
          options.mods = recomp3ds::Mods { code: changes.code.as_deref(), exheader: changes.exheader.as_deref(), romfs: Some(&files) };
+     }
+-    build::build(rom, &options, events)
++    let key = options.compiler.as_ref().and_then(|tool|
++        build::xy_input_key(rom, options.mods, tool, zakuro_core::recompiled::BUILD_STAMP));
++    if let (Some(key), Some(path)) = (&key, zakuro_core::recompiled::installed(program_id)) {
++        if native_hit(&path, key) {
++            log::info!("Verified existing native library. Skipped generation, compilation and linking.");
++            return Ok(path);
++        }
++    }
++    let path = build::build(rom, &options, events)?;
++    if let Some(mut key) = key {
++        if let Ok(hash) = library_digest(&path) {
++            key.extend(hash);
++            if let Err(e) = std::fs::write(path.with_extension("inputs"), key) {
++                log::warn!("Cannot save native cache key: {e}");
++            }
++        }
++    }
++    Ok(path)
++}
++
++fn library_digest(path: &Path) -> std::io::Result<Vec<u8>> {
++    use sha2::{Digest, Sha256};
++    let mut hash = Sha256::new();
++    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
++    Ok(hash.finalize().to_vec())
++}
++
++fn native_hit(path: &Path, key: &[u8]) -> bool {
++    let Ok(record) = std::fs::read(path.with_extension("inputs")) else { return false };
++    record.len() == 64 && record[..32] == *key &&
++        library_digest(path).is_ok_and(|digest| record[32..] == digest)
++}
++
++#[cfg(test)]
++#[test]
++fn verified_library_needs_matching_code_and_contents() {
++    let path = std::env::temp_dir().join(format!("xy-native-{}.dll", std::process::id()));
++    std::fs::write(&path, b"original").unwrap();
++    let mut key = vec![1u8; 32];
++    key.extend(library_digest(&path).unwrap());
++    std::fs::write(path.with_extension("inputs"), key).unwrap();
++    assert!(native_hit(&path, &[1; 32]));
++    assert!(!native_hit(&path, &[2; 32]));
++    std::fs::write(&path, b"modified").unwrap();
++    assert!(!native_hit(&path, &[1; 32]));
++    std::fs::remove_file(path.with_extension("inputs")).unwrap();
++    std::fs::remove_file(path).unwrap();
+ }
+ 
+ /// what a game's mods change in what gets recompiled
 diff --git a/crates/zakuro/src/report.rs b/crates/zakuro/src/report.rs
 index becb927..b3d83c9 100644
 --- a/crates/zakuro/src/report.rs

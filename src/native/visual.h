@@ -30,6 +30,8 @@ static _Thread_local struct {
     VictorKey keys[2][64];
     unsigned bank, used[2];
     uint32_t graph, graph_type, lens_owner, lens_type, cast, first_actor;
+    uint32_t previous_graph, previous_lens, previous_cast, previous_actor;
+    int ambiguous_scene;
     VictorTarget camera, tracks[64], bindings[64];
     uint32_t output, world, target, view, lens, scene;
 } visual;
@@ -51,6 +53,11 @@ void victor_begin(Context *ctx) {
     if (previous != visual.epoch || visual.tls != ctx->tls ||
         victor_now(ctx) - visual.start > 268111856ull / 20)
         visual.used[visual.bank] = 0;
+    visual.previous_graph = visual.ambiguous_scene ? 0 : visual.graph;
+    visual.previous_lens = visual.lens_owner;
+    visual.previous_cast = visual.cast;
+    visual.previous_actor = visual.first_actor;
+    visual.ambiguous_scene = 0;
     visual.graph = visual.cast = 0;
     visual.bank ^= 1;
     visual.used[visual.bank] = 0;
@@ -112,10 +119,16 @@ void victor_scene(Context *ctx, uint32_t scene, uint32_t camera) {
     // The title and demo renderer issue several passes for the same view.
     // Keep one verified scene graph per tick, including shots animated by
     // model channels alone where no dedicated camera cue is issued.
-    if (!victor_active(ctx) || visual.graph || !visual.used[visual.bank] ||
+    if (!victor_active(ctx) || !visual.used[visual.bank] ||
         !victor_live(ctx, scene, 0x40) || !victor_live(ctx, camera, 0xb0)) return;
     uint32_t type = mem_read32(ctx, scene);
     if (type < 0x100000 || type >= 0x800000 || mem_read32(ctx, type + 8) != 0x0037C014u) return;
+    // A second view can have its own actors. Never apply a combined
+    // channel list to the first view during transitions or overlays.
+    if (visual.graph) {
+        if (visual.graph != scene || visual.lens_owner != camera) visual.ambiguous_scene = 1;
+        return;
+    }
     visual.graph = scene;
     visual.graph_type = type;
     visual.lens_owner = camera;
@@ -236,6 +249,9 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
 // end, sound and dialogue commands are deliberately never dispatched here.
 static int victor_sequence(Context *ctx, uint32_t sp, float phase) {
     unsigned b = visual.bank;
+    if (visual.ambiguous_scene || visual.graph != visual.previous_graph ||
+        visual.lens_owner != visual.previous_lens || visual.cast != visual.previous_cast ||
+        (visual.cast && visual.first_actor != visual.previous_actor)) return 1;
     if (!visual.used[b] || !victor_live(ctx, visual.graph, 0x40) ||
         !victor_live(ctx, visual.lens_owner, 0xb0) ||
         mem_read32(ctx, visual.graph) != visual.graph_type ||

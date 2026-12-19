@@ -103,6 +103,13 @@ def quiet_compiler():
         }
     }""")
     build_code += '\ninclude!("xy_timing.rs");\n'
+    # Preserve identical translation units and avoid a second 700 MB copy
+    # on the usual same-volume install. Keep the original cross-device fallback.
+    build_code = build_code.replace("std::fs::write(path, contents).map_err", """if std::fs::metadata(path).is_ok_and(|m| m.len() == contents.len() as u64)
+            && std::fs::read(path).is_ok_and(|old| old == contents) { return Ok(()); }
+        std::fs::write(path, contents).map_err""")
+    build_code = build_code.replace("std::fs::copy(library, &partial)", """std::fs::rename(library, &partial)
+            .or_else(|_| std::fs::copy(library, &partial).map(|_| ()))""")
     old_cache_dir = '''pub fn cache_dir(program_id: u64) -> PathBuf {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) {

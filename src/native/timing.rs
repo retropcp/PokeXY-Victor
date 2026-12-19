@@ -241,3 +241,30 @@ fn xy_view_allows_only_the_verified_fallthrough() {
     assert!(!xy_view_matches(&entry.replace("A0(", "B0("), "VIEW", &["GUARD"]));
     assert!(!xy_view_matches(&format!("{entry} VIEW"), "VIEW", &["GUARD"]));
 }
+
+// Fingerprint code after update/mod resolution. Assets and user saves never
+// enter this key. Discovery inputs include both learned and bundled entries.
+pub fn xy_input_key(rom: &Path, mods: Mods<'_>, compiler: &compile::Compiler, stamp: &str) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let title = Title::load(rom).ok()?;
+    let id = title.program_id();
+    let mut programs = crate::programs(&title, mods).ok()?;
+    xy_entries(&mut programs.first_mut()?.1, id);
+    let mut hash = Sha256::new();
+    hash.update(stamp.as_bytes());
+    hash.update(id.to_le_bytes());
+    hash.update(format!("{:?}", compiler.leading).as_bytes());
+    let mut tool = std::fs::File::open(&compiler.program).ok()?;
+    let mut tool_hash = Sha256::new();
+    std::io::copy(&mut tool, &mut tool_hash).ok()?;
+    hash.update(tool_hash.finalize());
+    hash.update(format!("{:?}", hints(id)).as_bytes());
+    for (name, program) in programs {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(program.text.base.to_le_bytes());
+        hash.update(Sha256::digest(&program.text.bytes));
+        hash.update(Sha256::digest(format!("{:?} {:?}", program.seeds, program.slots).as_bytes()));
+    }
+    Some(hash.finalize().to_vec())
+}
