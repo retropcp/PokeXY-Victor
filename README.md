@@ -38,7 +38,7 @@ All runtime data is stored in the **same folder as the executable** (or next to 
   - Two-pane layout with left option rows, right live descriptions, keyboard navigation (`Up`/`Down`/`Left`/`Right`/`Enter`), and `◀ value ▶` arrow controls throughout (no checkboxes).
   - **Files**: Open/delete `extracted/` game files (with size confirmation modal) and import/remove 3DS system fonts.
   - **Controls**: **Configure inputs** sub-page for controller and keyboard bindings (`Face buttons`, `Shoulder & Triggers`, `Circle Pad & C-Stick`, `D-pad`, **Restore default controls**), background input toggle, rumble + intensity, button icon style, right-click motion tilt, and confirm button convention.
-  - **Video**: Display, rendering (`Vulkan` / `OpenGL`, internal resolution `1x`–`8x`, scaling filter including FSR 1 EASU, stereoscopic 3D, `Frame rate` in `30` / `60` / `120 fps`), and system settings. Window sizing from `Screens layout`, `Top screen shape`, `Rotation`, and `Window scale` applies in-game only, keeping the launcher fixed at `1280x720`.
+  - **Video**: Display, rendering (`Vulkan` / `OpenGL`, internal resolution `1x`–`8x`, scaling filter including FSR 1 EASU, stereoscopic 3D, `Frame rate` in `30` / `60` fps), and system settings. Window sizing from `Screens layout`, `Top screen shape`, `Rotation`, and `Window scale` applies in-game only, keeping the launcher fixed at `1280x720`.
   - **Cheats**: View, toggle, reload, and open the `cheats/` folder from both the launcher and in-game overlay.
 - **About tab**: Project info, **Project page (GitHub)**, **Report a problem**, **Open the logs folder**, and **Save logs to...** (`xy-victor.log` + `settings.toml` bundle).
 
@@ -75,7 +75,9 @@ Startup replay is optional. Set VICTOR_BUILD_WARMUP=1 to run it after building. 
 
 The launcher loads a native game library. The embedded Zakuro runtime supplies 3DS services, memory, timing and graphics translation. The hardware renderer uses Vulkan. The log records the active GPU and whether software rendering was needed.
 
-The frame cap paces both gameplay and Vulkan presentation. At 60 and 120 Hz, the field camera can update between logic ticks. Actor animations and scripted cutscenes retain their original 30 Hz timing, including cameras driven by the cutscene timeline. A held pose, a scene transition or a scene that bypasses these functions can repeat a picture. The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. There is no frame interpolation. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
+Choose 30 or 60 FPS. Older 90 and 120 FPS preferences load at 60. Both modes keep game logic, events and scripted animations on the original 30 Hz clock. At 60 FPS the native build samples the camera and skeleton together before drawing. It interpolates rotation, scale and position between adjacent poses, then the game skins and renders the geometry for that sample. This costs one display interval (about 16.7 ms) of visual delay. There is no blending of rendered frames.
+
+Held poses, large discontinuities and models outside the verified paths can repeat a picture. The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
 
 The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided an additional reference for ARM11-to-C translation. This runtime uses fearkov’s generator and ABI.
 

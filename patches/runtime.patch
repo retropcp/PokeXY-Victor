@@ -174,7 +174,7 @@ index 5ac7cc7..910536b 100644
              text.push_str(&format!("{address:08X}\n"));
          }
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..36da45f 100644
+index 5f4504b..43dc04a 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
 @@ -15,9 +15,11 @@ pub mod microphone;
@@ -211,7 +211,7 @@ index 5f4504b..36da45f 100644
      pub wireless_reboot: Option<[u8; 16]>,
      /// the interpreter skips to the next event past loops that change nothing, see idle
      pub skip_idle_loops: bool,
-+    /// Presentation cap in FPS, from 30 to 120
++    /// Presentation cap in FPS, either 30 or 60
 +    pub target_fps: u32,
 +    /// smooth yaw slewing for character rotation inside Pokemon X/Y
 +    pub turn_degrees_per_sec: u32,
@@ -1067,10 +1067,10 @@ index 50cfbc3..60d8b70 100644
          self.prefetch_aborts.clear();
 diff --git a/crates/zakuro-core/src/xy_patch.rs b/crates/zakuro-core/src/xy_patch.rs
 new file mode 100644
-index 0000000..baf876b
+index 0000000..874cfb2
 --- /dev/null
 +++ b/crates/zakuro-core/src/xy_patch.rs
-@@ -0,0 +1,728 @@
+@@ -0,0 +1,723 @@
 +//! Runtime patches for Pokemon X and Y:
 +//! - Zero-JIT native Rust `SetRot` yaw smoothing (`DllField` PLT redirect -> `Library::lookup`).
 +//!   Keeps `code.bin` and `DllField` `.text` 100% untouched so AOT performance and
@@ -1659,16 +1659,11 @@ index 0000000..baf876b
 +    }
 +
 +    #[test]
-+    fn victor_motion_requires_a_verified_field_module() {
-+        let body = "#include \"recomp.h\"\nuint32_t m031_f_00021754(Context *ctx) {\n
-+            /* 00021754 E92D4FF0 */ /* 00021758 E1A04000 */ reg4_ = r;
-+            /* 00021770 EEB08A40 */ vfp16_ = vfp0_;
-+            /* 0002187C EB01948B */ /* 000218C0 EB0194EC */ /* 00021950 EB0075AE */\n}";
-+        let mut files = vec![("code123.c".to_owned(), body.to_owned())];
-+        assert!(!recomp3ds::build::xy_motion(&mut files, Some(24)));
-+        assert_eq!(files[0].1, body);
-+        assert!(recomp3ds::build::xy_motion(&mut files, Some(31)));
-+        assert!(files[0].1.contains("victor_motion(ctx, reg4_)"));
++    fn victor_pose_hooks_require_both_verified_paths() {
++        let source = "#include \"recomp.h\"\nuint32_t f_0048D31C(Context *ctx) {\n/* 0048D31C E92D5FFF */\n}";
++        let mut files = vec![("code188.c".to_owned(), source.to_owned())];
++        assert!(!recomp3ds::build::xy_visual(&mut files));
++        assert_eq!(files[0].1, source);
 +    }
 +
 +    #[test]
@@ -4013,7 +4008,7 @@ index 03964e1..004ba46 100644
      fn opposite_circle_keys_cancel_out() {
          let mut keyboard = Keyboard::new(Keys::default());
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..9a1a1c5 100644
+index 301e984..9b001a4 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -6,15 +6,24 @@ mod camera;
@@ -4275,7 +4270,7 @@ index 301e984..9a1a1c5 100644
  
  /// does a frame go unshown, the game running behind the schedule w/ a presenter that waits for the display,
  /// and fewer than MAX_SKIPPED unshown b4 it
-@@ -520,16 +583,97 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
+@@ -520,16 +583,74 @@ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't wo
  Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
  what went wrong. To draw in software without this message, turn off \"Draw the 3D on the GPU\" in Settings, Graphics.";
  
@@ -4296,29 +4291,6 @@ index 301e984..9a1a1c5 100644
 +    winit::dpi::PhysicalPosition::new(x, y)
 +}
 +
-+fn scene_hz<'a>(requested: u32, modules: impl Iterator<Item = &'a str>) -> u32 {
-+    let mut hz = requested;
-+    for name in modules {
-+        match name {
-+            "DllField" => return requested,
-+            "DllIntro" | "DllFieldDemo" => hz = 30,
-+            _ => {}
-+        }
-+    }
-+    hz
-+}
-+
-+#[test]
-+fn victor_scene_clock_restores_field_rate_in_either_load_order() {
-+    for hz in [30, 60, 120] {
-+        assert_eq!(scene_hz(hz, ["DllIntro"].into_iter()), 30);
-+        assert_eq!(scene_hz(hz, ["DllSequence", "DllFieldDemo"].into_iter()), 30);
-+        assert_eq!(scene_hz(hz, ["DllFieldDemo", "DllField"].into_iter()), hz);
-+        assert_eq!(scene_hz(hz, ["DllField", "DllIntro"].into_iter()), hz);
-+        assert_eq!(scene_hz(hz, ["DllTitle"].into_iter()), hz);
-+    }
-+}
-+
 +fn scheduled_dt(previous: Option<Instant>, start: Instant, nominal: Duration) -> f32 {
 +    previous.map_or(nominal, |prev| start.saturating_duration_since(prev))
 +        .as_secs_f32().clamp(zakuro_core::xy_patch::DT_MIN_SEC, zakuro_core::xy_patch::DT_MAX_SEC)
@@ -4336,7 +4308,7 @@ index 301e984..9a1a1c5 100644
 +#[test]
 +fn victor_deadlines_keep_regular_steps_and_recover_real_stalls() {
 +    let start = Instant::now();
-+    for hz in [30, 60, 120] {
++    for hz in [30, 60] {
 +        let frame = Duration::from_secs_f64(1.0 / hz as f64);
 +        assert_eq!(scheduled_dt(None, start, frame), frame.as_secs_f32());
 +        assert_eq!(scheduled_dt(Some(start), start + frame, frame), frame.as_secs_f32());
@@ -4377,7 +4349,7 @@ index 301e984..9a1a1c5 100644
          }
          let renderer = self.options.renderer.unwrap_or(match self.settings.renderer {
              Renderer::Vulkan => RendererKind::Vulkan,
-@@ -553,6 +697,17 @@ impl ApplicationHandler for App {
+@@ -553,6 +674,17 @@ impl ApplicationHandler for App {
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
                  backend.set_stereo(self.active.stereo());
                  self.gui = Some(Gui::new(&window));
@@ -4395,7 +4367,7 @@ index 301e984..9a1a1c5 100644
                  self.window = Some(window);
                  self.backend = Some(backend);
                  if self.options.fullscreen {
-@@ -598,12 +753,17 @@ impl ApplicationHandler for App {
+@@ -598,12 +730,17 @@ impl ApplicationHandler for App {
                  }
              }
              WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
@@ -4414,7 +4386,7 @@ index 301e984..9a1a1c5 100644
                      let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
                      self.tilting_from = pressed.then_some(self.cursor);
                      self.tilt();
-@@ -634,7 +794,7 @@ impl App {
+@@ -634,7 +771,7 @@ impl App {
  
      /// the console's settings for a game, from the command line and the settings it plays w/
      fn config(&self, settings: &Settings) -> Config {
@@ -4423,7 +4395,7 @@ index 301e984..9a1a1c5 100644
          Config {
              new3ds: self.options.new3ds,
              data_dir: self.data_dir.clone(),
-@@ -644,7 +804,7 @@ impl App {
+@@ -644,7 +781,7 @@ impl App {
              find_recompiled: !interpret,
              hardware_renderer: self.options.hardware_rasterizer.unwrap_or(settings.hardware_rasterizer),
              texture_packs: settings.texture_packs,
@@ -4432,7 +4404,7 @@ index 301e984..9a1a1c5 100644
              enhancements: settings
                  .enhancements
                  .iter()
-@@ -655,6 +815,8 @@ impl App {
+@@ -655,6 +792,8 @@ impl App {
              username: self.nickname(),
              console_id: settings.console_id,
              slider_3d: settings.slider_3d(),
@@ -4441,7 +4413,7 @@ index 301e984..9a1a1c5 100644
              ..Config::default()
          }
      }
-@@ -706,6 +868,15 @@ impl App {
+@@ -706,6 +845,15 @@ impl App {
              self.active = self.settings.clone();
          }
          self.apply_layout();
@@ -4457,7 +4429,7 @@ index 301e984..9a1a1c5 100644
          started
      }
  
-@@ -741,7 +912,15 @@ impl App {
+@@ -741,7 +889,15 @@ impl App {
              None => None,
          };
          let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
@@ -4474,7 +4446,7 @@ index 301e984..9a1a1c5 100644
          // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
          let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
          let name = self
-@@ -788,12 +967,11 @@ impl App {
+@@ -788,12 +944,11 @@ impl App {
          self.apply_microphone();
          self.link_room();
          // nothing left open holds the game back
@@ -4488,7 +4460,7 @@ index 301e984..9a1a1c5 100644
          Ok(())
      }
  
-@@ -806,11 +984,16 @@ impl App {
+@@ -806,11 +961,16 @@ impl App {
          if let Some(audio) = &self.audio {
              audio.clear();
          }
@@ -4506,7 +4478,7 @@ index 301e984..9a1a1c5 100644
      }
  
      /// arranges the screens another way, for the running game alone when it has an arrangement of its own
-@@ -849,17 +1032,17 @@ impl App {
+@@ -849,17 +1009,17 @@ impl App {
          }
          if pressed && !event.repeat {
              match code {
@@ -4531,7 +4503,7 @@ index 301e984..9a1a1c5 100644
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
-@@ -889,7 +1072,7 @@ impl App {
+@@ -889,7 +1049,7 @@ impl App {
                  }
                  self.apply_settings();
              } else if button == gilrs::Button::Mode && self.game.is_some() {
@@ -4540,7 +4512,7 @@ index 301e984..9a1a1c5 100644
                  self.keyboard.release();
              }
          }
-@@ -897,7 +1080,7 @@ impl App {
+@@ -897,7 +1057,7 @@ impl App {
  
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
@@ -4549,7 +4521,7 @@ index 301e984..9a1a1c5 100644
      }
  
      /// touches the bottom screen while the button is down over it
-@@ -946,15 +1129,27 @@ impl App {
+@@ -946,15 +1106,27 @@ impl App {
      fn toggle_fullscreen(&mut self) {
          if let Some(window) = &self.window {
              let full = window.fullscreen().is_some();
@@ -4582,7 +4554,7 @@ index 301e984..9a1a1c5 100644
              }
          }
      }
-@@ -967,13 +1162,12 @@ impl App {
+@@ -967,13 +1139,12 @@ impl App {
  
      /// saves the settings and puts to use what can change right away
      fn apply_settings(&mut self) {
@@ -4599,7 +4571,7 @@ index 301e984..9a1a1c5 100644
              // games read the 3D slider every frame
              let slider = self.active.slider_3d();
              if game.system.config.slider_3d != slider {
-@@ -1053,13 +1247,15 @@ impl App {
+@@ -1053,13 +1224,15 @@ impl App {
                  backend.set_layout(self.layout.screens());
                  backend.set_orientation(self.orientation.screen_orientation());
              }
@@ -4621,7 +4593,7 @@ index 301e984..9a1a1c5 100644
              }
          }
      }
-@@ -1084,6 +1280,12 @@ impl App {
+@@ -1084,6 +1257,12 @@ impl App {
      /// or else Zig downloaded first when the player said yes to it
      /// w/ none of those there's none, it asks whether to download Zig for games, or says what's missing
      fn toolchain(&mut self, games: &[Wanted]) -> Option<Toolchain> {
@@ -4634,7 +4606,7 @@ index 301e984..9a1a1c5 100644
          let tools = zig::tools_dir(self.data_dir.as_deref());
          let error = match recomp3ds::compile::check(None) {
              Ok(compiler) => return Some(Toolchain::Ready(compiler)),
-@@ -1181,6 +1383,101 @@ impl App {
+@@ -1181,6 +1360,101 @@ impl App {
  
      fn act(&mut self, action: Action, event_loop: &ActiveEventLoop) {
          match action {
@@ -4736,7 +4708,7 @@ index 301e984..9a1a1c5 100644
              Action::Play(path) => {
                  if let Err(error) = self.play(&path) {
                      self.menus.message = Some(error);
-@@ -1188,13 +1485,38 @@ impl App {
+@@ -1188,13 +1462,38 @@ impl App {
              }
              Action::Recompile(games) => self.recompile(games, false),
              Action::DownloadCompiler(games) => self.recompile(games, true),
@@ -4782,7 +4754,7 @@ index 301e984..9a1a1c5 100644
                      }
                  }
              }
-@@ -1206,7 +1528,7 @@ impl App {
+@@ -1206,7 +1505,7 @@ impl App {
              }
              Action::CancelWaiting => self.waiting.clear(),
              Action::ChooseFolder => {
@@ -4791,7 +4763,7 @@ index 301e984..9a1a1c5 100644
                      self.settings.games = Some(folder.clone());
                      self.settings.save();
                      self.library.scan(&folder);
-@@ -1254,7 +1576,7 @@ impl App {
+@@ -1254,7 +1553,7 @@ impl App {
                  }
              }
              Action::Resume => {
@@ -4800,7 +4772,7 @@ index 301e984..9a1a1c5 100644
                  self.keyboard.release();
              }
              Action::Reset => {
-@@ -1272,6 +1594,46 @@ impl App {
+@@ -1272,6 +1571,46 @@ impl App {
                      self.menus.message = Some("The game's details and the end of the log are copied. Paste them in your report and fill in what happens.".into());
                  }
              }
@@ -4847,28 +4819,20 @@ index 301e984..9a1a1c5 100644
              Action::Cheat(index, on) => {
                  let Some(game) = &mut self.game else { return };
                  let program_id = game.system.title.as_ref().map_or(0, |title| title.program_id());
-@@ -1372,60 +1734,105 @@ impl App {
+@@ -1372,60 +1711,98 @@ impl App {
                      audio.clear();
                  }
                  self.next_frame = Instant::now();
--            }
 +                self.last_scheduled_at = None;
-+            }
-+        }
-+        // Full-screen scripted modules own their cameras. Re-rendering an
-+        // unchanged pose costs another full set of GPU draws and may repeat
-+        // draw-side effects. Resume the selected rate as soon as the field loads.
-+        let hz = if playing && !fast {
-+            let requested = self.active.display_hz.clamp(30, 120);
-+            self.game.as_ref().map_or(requested, |game|
-+                scene_hz(requested, game.system.cro.modules.iter().map(|m| m.name.as_str())))
-+        } else { 60 };
+             }
+         }
++        let hz = if playing && !fast && self.active.display_hz == 30 { 30 } else { 60 };
 +        let frame_time = Duration::from_secs_f64(1.0 / hz as f64);
 +        // Don't burst through several stale presentations after a long stall.
 +        // The elapsed CPU clock below already accounts for the missed time.
 +        if !fast && now.saturating_duration_since(self.next_frame) >= frame_time {
 +            self.next_frame = now;
-         }
++        }
          if playing {
 +            let dt = if fast {
 +                FRAME_TIME.as_secs_f32()
@@ -4969,7 +4933,7 @@ index 301e984..9a1a1c5 100644
                  };
                  window.set_title(&title);
              }
-@@ -1435,25 +1842,24 @@ impl App {
+@@ -1435,25 +1812,24 @@ impl App {
              }
          }
  
@@ -5002,7 +4966,7 @@ index 301e984..9a1a1c5 100644
          game.system.set_input(input);
          let outcome = game.system.run_frame();
          // the overlay reads the game the program was built on, not another one its library opened
-@@ -1604,7 +2010,7 @@ impl App {
+@@ -1604,7 +1980,7 @@ impl App {
      /// the file of a slot of the running game's save states
      fn state_path(&self, slot: u8) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
@@ -5011,7 +4975,7 @@ index 301e984..9a1a1c5 100644
      }
  
      /// saves the running game's state to the slot chosen
-@@ -1629,6 +2035,7 @@ impl App {
+@@ -1629,6 +2005,7 @@ impl App {
          }
          // the time it took isn't the game's to make up
          self.next_frame = Instant::now();
@@ -5019,7 +4983,7 @@ index 301e984..9a1a1c5 100644
      }
  
      /// loads the running game's state from the slot chosen
-@@ -1646,7 +2053,7 @@ impl App {
+@@ -1646,7 +2023,7 @@ impl App {
              Ok(()) => {
                  log::info!("loaded the state from {}", path.display());
                  self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
@@ -5028,7 +4992,7 @@ index 301e984..9a1a1c5 100644
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
                  if let Some(audio) = &self.audio {
-@@ -1656,6 +2063,7 @@ impl App {
+@@ -1656,6 +2033,7 @@ impl App {
              Err(error) => self.menus.message = Some(error),
          }
          self.next_frame = Instant::now();
@@ -5036,7 +5000,7 @@ index 301e984..9a1a1c5 100644
      }
  
      /// the file of the running game's cheats
-@@ -1677,7 +2085,7 @@ impl App {
+@@ -1677,7 +2055,7 @@ impl App {
          // when the chosen slot was saved to, while the menu shows it
          let saved = self
              .menus
@@ -5045,7 +5009,7 @@ index 301e984..9a1a1c5 100644
              .then(|| self.state_path(self.menus.slot))
              .flatten()
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
-@@ -1685,10 +2093,17 @@ impl App {
+@@ -1685,10 +2063,17 @@ impl App {
          let program_id = self.program_id();
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
@@ -5065,7 +5029,7 @@ index 301e984..9a1a1c5 100644
              let members = connection.members();
              menus::RoomView {
                  name: connection.room().to_owned(),
-@@ -1697,30 +2112,27 @@ impl App {
+@@ -1697,30 +2082,27 @@ impl App {
                  port: self.room_server.as_ref().map(|server| server.port()),
              }
          });
@@ -5105,7 +5069,7 @@ index 301e984..9a1a1c5 100644
              }
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
-@@ -1759,7 +2171,8 @@ impl App {
+@@ -1759,7 +2141,8 @@ impl App {
              &overlay,
          );
          match result {
@@ -6290,7 +6254,7 @@ index becb927..b3d83c9 100644
      let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
      for line in &sink.recent {
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..1178517 100644
+index 5f8d429..c4df8c5 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -20,16 +20,19 @@ pub enum Renderer {
@@ -6468,17 +6432,14 @@ index 5f8d429..1178517 100644
          settings.scale = self.scale.unwrap_or(settings.scale);
          settings.layout = self.layout.unwrap_or(settings.layout);
          settings.orientation = self.orientation.unwrap_or(settings.orientation);
-@@ -703,7 +737,22 @@ impl Settings {
+@@ -703,7 +737,19 @@ impl Settings {
      pub fn load() -> Settings {
          let Some(path) = path() else { return Settings::default() };
          match std::fs::read_to_string(&path) {
 -            Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
 +            Ok(text) => toml::from_str::<Settings>(&text).map(|mut s| {
-+                s.display_hz = match s.display_hz {
-+                    30 | 60 | 90 | 120 => s.display_hz,
-+                    0 | 121.. => 120,
-+                    _ => 60,
-+                };
++                // Older configs offered higher caps. Keep an explicit 30 Hz choice.
++                s.display_hz = if s.display_hz == 30 { 30 } else { 60 };
 +                if !matches!(s.turn_degrees_per_sec, 0 | 360 | 540 | 720 | 1080) {
 +                    s.turn_degrees_per_sec = 540;
 +                }
@@ -6492,7 +6453,7 @@ index 5f8d429..1178517 100644
                  // kept aside, the next save would write over it
                  let aside = path.with_extension("toml.bad");
                  let _ = std::fs::copy(&path, &aside);
-@@ -732,17 +781,17 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
+@@ -732,17 +778,17 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
      std::fs::write(path, text)
  }
  
@@ -6520,7 +6481,7 @@ index 5f8d429..1178517 100644
  }
  
  #[cfg(test)]
-@@ -774,7 +823,7 @@ mod tests {
+@@ -774,7 +820,7 @@ mod tests {
          assert_eq!(settings.keys.a, KeyCode::KeyK);
          assert_eq!(settings.keys.b, Keys::default().b);
          assert_eq!(settings.scale, 2);

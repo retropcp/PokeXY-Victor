@@ -1,127 +1,152 @@
-// The only additional native calls allowed between two logic ticks are
-// the verified field camera solver and the corresponding view update.
-void victor_begin(Context *);
-void victor_camera(Context *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-void victor_view(Context *, uint32_t);
-int victor_sampling(void);
-void victor_render(Context *, uint32_t);
+// XY skeleton and view sampling, before skinning or packing camera commands.
+// No script callbacks, texture registers, pixel history or draw matching.
+#ifndef VICTOR_POSE_H
+#define VICTOR_POSE_H
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
 
-#ifdef VICTOR_VISUAL_IMPL
+typedef struct { float v[12]; } XYTransform;
 typedef struct {
-    uint32_t owner, entry, type, binding;
-} VictorTarget;
+    uint32_t source, owner, channel, epoch, tls;
+    uint64_t tick;
+    int half, stable, sampled;
+    XYTransform key, pose;
+} XYTrack;
 
-static _Thread_local struct {
-    uint64_t start, last;
-    uint32_t epoch, tls;
-    int sampling;
-    VictorTarget camera;
-    uint32_t output, world, target, view, lens, scene;
-} visual;
-
-static uint64_t victor_now(Context *ctx) {
-    return mem_read32(ctx, 0x01F00118u) |
-           ((uint64_t)mem_read32(ctx, 0x01F0011Cu) << 32);
-}
-
-static int victor_live(Context *ctx, uint32_t p, uint32_t size) {
-    return p >= 0x08000000u && p < 0x40000000u && !(p & 3) &&
-           ctx->write_pages[p >> 12] && ctx->write_pages[(p + size - 1) >> 12];
-}
-
-void victor_begin(Context *ctx) {
-    visual.epoch = mem_read32(ctx, 0x01F00114u) == 0x58594454u ?
-                   mem_read32(ctx, 0x01F00120u) : 0;
-    visual.tls = ctx->tls;
-    visual.start = visual.last = victor_now(ctx);
-    visual.camera.owner = visual.view = 0;
-}
-
-int victor_sampling(void) { return visual.sampling; }
-
-static int victor_active(Context *ctx) {
-    return !visual.sampling && visual.tls == ctx->tls &&
-           (visual.epoch >> 24) == 0xD7 &&
-           visual.epoch == mem_read32(ctx, 0x01F00120u);
-}
-
-void victor_camera(Context *ctx, uint32_t entry, uint32_t owner,
-                   uint32_t output, uint32_t world, uint32_t target) {
-    if (!victor_active(ctx) || !victor_live(ctx, owner, 0x140) ||
-        !victor_live(ctx, output, 4) || !victor_live(ctx, world, 0xb10) ||
-        !victor_live(ctx, target, 4)) return;
-    visual.camera = (VictorTarget){owner, entry, mem_read32(ctx, target),
-                                  mem_read32(ctx, world + 0x14)};
-    visual.view = 0;
-    visual.output = output;
-    visual.world = world;
-    visual.target = target;
-}
-
-// Only publish through the same camera object that the normal field pass
-// refreshed. The solver writes eye and target, not the final view matrices.
-void victor_view(Context *ctx, uint32_t output) {
-    if (!victor_active(ctx) || !visual.camera.owner || visual.output != output ||
-        !victor_live(ctx, output, 0xb0)) return;
-    visual.view = output;
-    visual.lens = mem_read32(ctx, output + 0x94);
-    visual.scene = mem_read32(ctx, output + 0x9c);
-}
-
-static uint32_t victor_publish(Context *call, uint32_t entry, uint32_t object, uint32_t arg) {
-    Code proc = call->host->lookup(call, entry);
-    if (!proc) return 0;
-    call->r[0] = object;
-    call->r[1] = arg;
-    call->r[2] = call->r[3] = 0;
-    call->r[14] = 0x0010E704u;
-    call->r[15] = entry;
-    return proc(call);
-}
-
-static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t) {
-    uint32_t p = t.owner;
-    if (!victor_live(ctx, p, 0x188)) return 1;
-    if (visual.view != visual.output || mem_read32(ctx, p) || mem_read32(ctx, p + 0x64) != visual.target ||
-            !victor_live(ctx, visual.output, 0xb0) ||
-            mem_read32(ctx, visual.output + 0x94) != visual.lens ||
-            mem_read32(ctx, visual.output + 0x9c) != visual.scene || !victor_live(ctx, visual.world, 0xb10) ||
-            !victor_live(ctx, visual.target, 4) || mem_read32(ctx, visual.target) != t.type ||
-            mem_read32(ctx, visual.world + 0x14) != t.binding) return 1;
-    Code proc = ctx->host->lookup(ctx, t.entry);
-    if (!proc) return 0;
-    // A nested AOT call uses the unused stack below the current SP. Preserve
-    // the caller's flags, registers and scheduling budget.
-    Context call = *ctx;
-    uint32_t fp[32] = {0}, status = *ctx->fpscr;
-    call.vfp = fp;
-    call.fpscr = &status;
-    call.budget = 1000000;
-    call.exclusive = 0;
-    call.r[0] = p;
-    call.r[1] = visual.output;
-    call.r[2] = visual.world;
-    call.r[3] = visual.target;
-    call.r[13] = sp;
-    call.r[14] = 0x0010E704u;
-    call.r[15] = t.entry;
-    fp[0] = 0x3D088889u;
-    visual.sampling = 1;
-    uint32_t result = proc(&call);
-    if (result == 0x0010E704u && !call.exit && call.r[13] == sp) {
-        result = victor_publish(&call, 0x003609A8u, visual.view, 1);
+// Factor the basis into a proper rotation and signed axis lengths. Skip
+// sheared, singular and non-finite transforms instead of changing their shape.
+static int xy_rotation(const float *m, float *scale, float *q) {
+    float r[9];
+    for (int i = 0; i < 3; ++i) {
+        float x = m[i], y = m[i+4], z = m[i+8];
+        float len = sqrtf(x*x+y*y+z*z);
+        if (!(len > 0.00001f && len < 10000.f)) return 0;
+        scale[i] = len;
+        r[i] = x/len; r[3+i] = y/len; r[6+i] = z/len;
     }
-    visual.sampling = 0;
-    return result == 0x0010E704u && !call.exit && call.r[13] == sp;
+    for (int i = 0; i < 3; ++i) {
+        int j = (i+1)%3;
+        if (fabsf(r[i]*r[j]+r[i+3]*r[j+3]+r[i+6]*r[j+6]) > 0.015f) return 0;
+    }
+    float det = r[0]*(r[4]*r[8]-r[5]*r[7]) + r[1]*(r[5]*r[6]-r[3]*r[8])
+              + r[2]*(r[3]*r[7]-r[4]*r[6]);
+    if (det < 0) {
+        r[2] = -r[2]; r[5] = -r[5]; r[8] = -r[8]; scale[2] = -scale[2];
+    }
+    float trace = r[0]+r[4]+r[8];
+    if (trace > 0) {
+        float s = 2.f*sqrtf(1.f+trace);
+        q[0]=(r[7]-r[5])/s; q[1]=(r[2]-r[6])/s; q[2]=(r[3]-r[1])/s; q[3]=s*.25f;
+    } else {
+        int i = r[0] >= r[4] ? 0 : 1;
+        if (r[8] > r[4*i]) i = 2;
+        int j = (i+1)%3, k = (i+2)%3;
+        float s = 2.f*sqrtf(1.f+r[4*i]-r[4*j]-r[4*k]);
+        q[i]=s*.25f; q[j]=(r[i*3+j]+r[j*3+i])/s; q[k]=(r[i*3+k]+r[k*3+i])/s;
+        q[3]=(r[k*3+j]-r[j*3+k])/s;
+    }
+    return 1;
 }
 
-void victor_render(Context *ctx, uint32_t sp) {
-    if (!victor_active(ctx) || sp < 8192 || (sp & 7) ||
-        !ctx->write_pages[(sp-1) >> 12] || !ctx->write_pages[(sp-4096) >> 12] ||
-        !ctx->write_pages[(sp-8192) >> 12]) return;
-    uint64_t now = victor_now(ctx);
-    if (now <= visual.last || now - visual.start >= 268111856ull / 30) return;
-    visual.last = now;
-    if (visual.camera.owner && !victor_sample(ctx, sp, visual.camera)) visual.epoch = 0;
+// Half a logic tick. The normalized sum of two unit quaternions on the
+// shortest arc is exactly the spherical midpoint, even across the yaw seam.
+static int xy_half_pose(const XYTransform *a, const XYTransform *b, XYTransform *out) {
+    float distance = 0;
+    for (int i=3;i<12;i+=4) {
+        float d = b->v[i]-a->v[i];
+        distance += d*d;
+        out->v[i] = a->v[i]+d*.5f;
+    }
+    if (!(distance < 64.f*64.f)) return 0;
+    float s[3], t[3], q[4], p[4];
+    if (!xy_rotation(a->v,s,q) || !xy_rotation(b->v,t,p) || s[2]*t[2] <= 0) return 0;
+    for (int i=0;i<3;i++) {
+        if (t[i]/s[i] < .5f || t[i]/s[i] > 2.f) return 0;
+        s[i] = (s[i]+t[i])*.5f;
+    }
+    float dot = 0, len = 0;
+    for (int i=0;i<4;i++) dot += q[i]*p[i];
+    if (fabsf(dot) < .12f) return 0;
+    for (int i=0;i<4;i++) {
+        q[i] += dot < 0 ? -p[i] : p[i];
+        len += q[i]*q[i];
+    }
+    float x=q[0],y=q[1],z=q[2],w=q[3], k=2.f/len;
+    float *m=out->v;
+    m[0]=(1-k*(y*y+z*z))*s[0]; m[1]=k*(x*y-z*w)*s[1]; m[2]=k*(x*z+y*w)*s[2];
+    m[4]=k*(x*y+z*w)*s[0]; m[5]=(1-k*(x*x+z*z))*s[1]; m[6]=k*(y*z-x*w)*s[2];
+    m[8]=k*(x*z-y*w)*s[0]; m[9]=k*(y*z+x*w)*s[1]; m[10]=(1-k*(x*x+y*y))*s[2];
+    return 1;
+}
+
+// On the logic tick draw the half-step. On the next render-only tick draw
+// the exact key. Never predict past a held pose or advance game state.
+static const XYTransform *xy_sample(Context *ctx, uint32_t source, uint32_t owner,
+                                    uint32_t channel, const XYTransform *input) {
+    static _Thread_local XYTrack tracks[2048];
+    if (mem_read32(ctx,0x01F00114u) != 0x58594454u ||
+        mem_read32(ctx,0x01F0010Cu) != 60u) return NULL;
+    uint32_t epoch = mem_read32(ctx,0x01F00120u);
+    if ((epoch>>24) != 0xD7u) return NULL;
+    uint64_t tick = mem_read32(ctx,0x01F00118u) | ((uint64_t)mem_read32(ctx,0x01F0011Cu)<<32);
+    unsigned mask = mem_read32(ctx,0x01F00110u);
+    uint32_t hash = source*2654435761u + owner*2246822519u + channel*3266489917u;
+    XYTrack *slot = NULL;
+    for (unsigned n=0;n<12;n++) {
+        XYTrack *candidate = &tracks[((hash>>11)+n)&2047u];
+        if (candidate->epoch == epoch && candidate->tls == ctx->tls &&
+            candidate->source == source && candidate->owner == owner && candidate->channel == channel) {
+            slot = candidate;
+            break;
+        }
+        if (!slot && (candidate->epoch != epoch || tick-candidate->tick > 268111856ull/24)) slot = candidate;
+    }
+    if (!slot) return NULL;
+    int same = slot->epoch == epoch && slot->tls == ctx->tls && slot->source == source &&
+               slot->owner == owner && slot->channel == channel;
+    int equal = same && !memcmp(&slot->key,input,sizeof(*input));
+    if (same && slot->tick == tick) {
+        if (!equal) slot->stable = slot->sampled = 0;
+        return slot->sampled ? &slot->pose : NULL;
+    }
+    uint64_t dt = tick-slot->tick;
+    int adjacent = same && dt >= 268111856ull/80 && dt <= 268111856ull/45;
+    slot->sampled = adjacent && mask == 3 && slot->half && slot->stable && !equal &&
+                    xy_half_pose(&slot->key,input,&slot->pose);
+    slot->stable = adjacent && !slot->half && mask == 2 && equal;
+    slot->half = mask == 2;
+    slot->key = *input;
+    slot->source = source; slot->owner = owner; slot->channel = channel;
+    slot->tick = tick; slot->epoch = epoch; slot->tls = ctx->tls;
+    return slot->sampled ? &slot->pose : NULL;
+}
+
+// The two palette branches use disjoint halves of the game's 0x780-byte
+// scratch area. Stage the sampled pose in the unused half. Never write to
+// the actor's original joint array or to an inverse-bind matrix.
+static uint32_t xy_joint(Context *ctx, uint32_t src, uint32_t model, uint32_t channel,
+                         uint32_t scratch) {
+    const uint8_t *data = mem_read_span(ctx,src,48);
+    XYTransform key;
+    if (data) memcpy(&key,data,48);
+    else {
+        for (int i=0;i<12;i++) {
+            uint32_t v=mem_read32(ctx,src+4*i);
+            memcpy(&key.v[i],&v,4);
+        }
+    }
+    const XYTransform *pose = xy_sample(ctx,src,model,channel,&key);
+    if (!pose) return src;
+    uint8_t *out = mem_write_span(ctx,scratch,48);
+    if (out) memcpy(out,pose,48);
+    else {
+        for (int i=0;i<12;i++) {
+            uint32_t v;
+            memcpy(&v,&pose->v[i],4);
+            mem_write32(ctx,scratch+4*i,v);
+        }
+    }
+    return scratch;
 }
 #endif

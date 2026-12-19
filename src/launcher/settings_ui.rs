@@ -525,12 +525,12 @@ impl Menus {
                 "Shows the frame rate, frame time, and CPU mode on screen.",
             );
             {
-                const RATES: [u32; 4] = [30, 60, 90, 120];
+                const RATES: [u32; 2] = [30, 60];
                 let mut ri = RATES.iter().position(|&r| r == settings.display_hz).unwrap_or(1);
                 if ctx.choice(
                     "Frame rate",
                     &mut ri,
-                    &["30 FPS", "60 FPS", "90 FPS", "120 FPS"],
+                    &["30 FPS", "60 FPS"],
                     1,
                     "Maximum display rate at normal game speed. Some scenes update less often.",
                     true,

@@ -86,120 +86,83 @@ pub fn xy_schedule(files: &mut [(String,String)]) -> bool {
     true
 }
 
-// Apply only to complete, uniquely matched functions. AOT register allocation
-// and module indices can change between updates and between X and Y.
-pub fn xy_motion(files: &mut [(String, String)], field: Option<usize>) -> bool {
-    fn specialize(files: &mut [(String, String)], function: &str, guards: &[&str],
-                  anchor: &str, replacement: &str) -> bool {
-        let mut site = None;
-        for (idx, (name, source)) in files.iter().enumerate() {
-            if !name.starts_with("code") { continue; }
-            let Some((_, body)) = source.split_once(function) else { continue };
-            let Some((body, _)) = body.split_once("\n}") else { continue };
-            if !guards.iter().all(|g| body.contains(g)) || body.matches(anchor).count() != 1 ||
-                source.matches(anchor).count() != 1 || !source.starts_with("#include \"recomp.h\"\n") {
-                return false;
-            }
-            if site.replace(idx).is_some() { return false; }
-        }
-        let Some(idx) = site else { return false };
-        let source = &mut files[idx].1;
-        *source = source.replacen(anchor, replacement, 1);
-        source.insert_str("#include \"recomp.h\"\n".len(), include_str!("motion.h"));
-        true
-    }
-    let camera = field.is_some_and(|i| specialize(files,
-        &format!("uint32_t m{i:03}_f_00021754(Context *ctx) {{"),
-        &["/* 00021754 E92D4FF0 */", "/* 0002187C EB01948B */", "/* 000218C0 EB0194EC */",
-          "/* 00021950 EB0075AE */", "/* 00021758 E1A04000 */", "reg4_ = r;", "vfp16_ = vfp0_;"],
-        "/* 00021770 EEB08A40 */",
-        r#"/* 00021770 EEB08A40 */
-    if (!(fpscr_ & FPSCR_LEN) && vfp0_ == 0x3D088889u) {
-        vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp0_) * victor_motion(ctx, reg4_));
-    }"#));
-    camera
-}
-
-// The extra pass may update only the field camera and its view matrix.
-// Scripted scenes, actor clocks, skeletons and callbacks stay on logic ticks.
-fn xy_view_matches(src: &str, marker: &str, guards: &[&str]) -> bool {
-    // The generator can emit the same block twice. The wrapper sets r1
-    // and falls through into the view function. Verify both before patching.
-    match src.matches(marker).count() {
-        1 => true,
-        2 => src.split_once("uint32_t f_003609A0(Context *ctx) {")
-            .and_then(|(_, tail)| tail.split_once("\n}"))
-            .is_some_and(|(body, _)| body.contains("/* 003609A0 E3A01001 */")
-                && body.matches(marker).count() == 1
-                && guards.iter().all(|guard| body.contains(*guard))),
-        _ => false,
-    }
-}
-
-pub fn xy_visual(files: &mut [(String, String)], field: usize) -> bool {
-    const HOOKS: &[(&str, &str)] = &[
-        ("/* 0010E534 E3A06001 */", "victor_begin(ctx);"),
-        ("/* 0010E704 E320F000 */", "if (!reg6_) victor_render(ctx, reg13_);"),
-        ("/* 00021754 E92D4FF0 */", "if (vfp0_ == 0x3D088889u) victor_camera(ctx, module_base + 0x21754u, reg0_, reg1_, reg2_, reg3_);"),
-        ("/* 003609A8 E92D47F0 */", "if (reg1_ == 1) victor_view(ctx, reg0_);"),
-    ];
-    let camera = format!("m{field:03}_f_00021754");
-    let groups: &[(&str, &[usize], &[&str])] = &[
-        ("f_0010E4F4", &[0, 1], &["/* 0010E518 E3500000 */", "/* 0010E528 03A06000 */"]),
-        (&camera, &[2], &["/* 000217BC EB0196DE */", "/* 000217CC E5970014 */"]),
-        ("f_003609A8", &[3], &["/* 003609C0 E5901094 */", "/* 00360ADC E59400A0 */", "/* 00360AF8 EB0070D7 */"]),
-    ];
-    let mut units = std::collections::BTreeMap::<usize, Vec<usize>>::new();
-    let locate = |name: &str, hooks: &[usize], guards: &[&str]| -> Option<usize> {
-
-        let function = format!("uint32_t {name}(Context *ctx) {{");
+// Specialize the game's joint palette and camera submission routines together.
+// An unfamiliar revision must retain the unmodified animation path.
+pub fn xy_visual(files: &mut [(String, String)]) -> bool {
+    fn locate(files: &[(String, String)], entry: &str, guards: &[&str]) -> Option<usize> {
+        let signature = format!("uint32_t f_{entry}(Context *ctx) {{");
         let mut found = None;
-        for (i, (file, src)) in files.iter().enumerate() {
-            if !file.starts_with("code") { continue; }
-            let Some((_, rest)) = src.split_once(&function) else { continue };
-            let Some((body, _)) = rest.split_once("\n}") else { return None };
-            if found.is_some() || !src.starts_with("#include \"recomp.h\"\n") ||
-                !guards.iter().all(|&s| body.contains(s)) ||
-                !hooks.iter().all(|&n| {
-                    let marker = HOOKS[n].0;
-                    if n == 3 {
-                        body.matches(marker).count() == 1 && xy_view_matches(src, marker, guards)
-                    } else {
-                        (function == marker || body.contains(marker)) && src.matches(marker).count() == 1
-                    }
-                })
-            { return None; }
-            found = Some(i);
+        for (i, (name, source)) in files.iter().enumerate() {
+            if !name.starts_with("code") { continue; }
+            let Some((_, tail)) = source.split_once(&signature) else { continue };
+            let (body, _) = tail.split_once("\n}")?;
+            if found.replace(i).is_some() || !source.starts_with("#include \"recomp.h\"\n") ||
+                !guards.iter().all(|&marker| body.matches(marker).count() == 1) {
+                return None;
+            }
         }
         found
-    };
-    for &(name, hooks, guards) in groups {
-        let Some(i) = locate(name, hooks, guards) else { return false };
-        units.entry(i).or_default().extend_from_slice(hooks);
     }
-    if !xy_motion(files, Some(field)) { return false; }
-    for (i, hooks) in units {
-        let source = &mut files[i].1;
-        for &n in &hooks {
-            let (marker, code) = HOOKS[n];
-            // All occurrences were checked above, including overlapping entries.
-            *source = source.replace(marker, &format!("{marker}\n    {code}"));
-        }
-        let pos = "#include \"recomp.h\"\n".len();
-        source.insert_str(pos, include_str!("visual.h"));
-        if hooks.contains(&0) { source.insert_str(pos, "#define VICTOR_VISUAL_IMPL\n"); }
+
+    // Both palette branches have 0x3c0 bytes of stack scratch. Stage one
+    // sampled joint in the other branch's area before the original math.
+    let Some(palette) = locate(files, "0048D31C", &[
+        "/* 0048D31C E92D5FFF */", "/* 0048D320 E24DDE7A */",
+        "/* 0048D390 E5971014 */", "/* 0048D3B4 E28C202C */",
+        "/* 0048D3B8 EBF41C82 */", "CALL_RETURNING(f_001945C8, 0x0048D3BCu);",
+        "/* 0048D4AC C28D3D0F */", "/* 0048D4B8 E5971014 */",
+        "/* 0048D4D0 E081120C */", "/* 0048D4D4 E2814024 */",
+        "/* 0048D4D8 EC910A08 */", "/* 0048D614 EBF43210 */",
+        "uint32_t reg13_ = ctx->r[13];", "uint32_t reg7_ = ctx->r[7];",
+    ]) else { return false };
+    let Some(_) = locate(files, "00380084", &[
+        "/* 00380230 E28810BC */", "/* 0038023C EBF86706 */",
+        "/* 0038025C E288108C */", "/* 00380270 EBF866F9 */",
+    ]) else { return false };
+    let Some(pack) = locate(files, "00199E5C", &[
+        "/* 00199E5C ECB10A0C */", "reg1_ = base + 0x30u;",
+        "/* 00199E60 E5802004 */", "/* 00199E94 E12FFF1E */",
+        "uint32_t reg14_ = ctx->r[14];",
+    ]) else { return false };
+
+    let edits = [
+        ("/* 0048D3B8 EBF41C82 */", "reg1_ = xy_joint(ctx, reg1_, reg7_, 1, reg13_ + 0x3c0u);"),
+        ("/* 0048D4D4 E2814024 */", "reg1_ = xy_joint(ctx, reg1_, reg7_, 2, reg13_);"),
+    ];
+    if edits.iter().any(|&(mark, _)| files[palette].1.matches(mark).count() != 1) { return false; }
+    let source = &files[pack].1;
+    let first = "/* 00199E60 E5802004 */";
+    let last = "/* 00199E94 E12FFF1E */";
+    if source.matches(first).count() != 1 || source.matches(last).count() != 1 { return false; }
+    let start = source.find(first).unwrap();
+    let end = source.find(last).unwrap();
+    if start >= end { return false; }
+    let mut stores = source[start..end].to_owned();
+    for i in 0..12 {
+        let arg = format!("p + 0u, vfp{i}_);");
+        if stores.matches(&arg).count() != 1 { return false; }
+        stores = stores.replace(&arg, &format!("p + 0u, xy_words[{i}]);"));
+    }
+
+    // Leave the VFP registers and original model data intact. Only the
+    // verified view, world and rigid joint call sites use the sampled values.
+    let block = r#"uint32_t xy_words[] = {vfp0_,vfp1_,vfp2_,vfp3_,vfp4_,vfp5_,vfp6_,vfp7_,vfp8_,vfp9_,vfp10_,vfp11_};
+    if (reg14_ == 0x00380240u || reg14_ == 0x00380274u || reg14_ == 0x0048D618u) {
+        XYTransform xy_key;
+        memcpy(&xy_key, xy_words, 48);
+        const XYTransform *xy_draw = xy_sample(ctx,reg1_-48u,0,reg14_,&xy_key);
+        if (xy_draw) memcpy(xy_words,xy_draw,48);
+    }
+    "#;
+    files[pack].1.replace_range(start..end, &format!("{block}{stores}"));
+    for (mark, code) in edits {
+        let pos = files[palette].1.find(mark).unwrap() + mark.len();
+        files[palette].1.insert_str(pos, &format!("\n    {code}"));
+    }
+    for i in [palette, pack] {
+        files[i].1.insert_str("#include \"recomp.h\"\n".len(), include_str!("visual.h"));
     }
     true
-}
-
-#[cfg(test)]
-#[test]
-fn xy_view_allows_only_the_verified_fallthrough() {
-    let entry = "uint32_t f_003609A0(Context *ctx) {\n/* 003609A0 E3A01001 */\nVIEW\nGUARD\n}\nVIEW";
-    assert!(xy_view_matches(entry, "VIEW", &["GUARD"]));
-    assert!(!xy_view_matches(entry, "VIEW", &["MISSING"]));
-    assert!(!xy_view_matches(&entry.replace("A0(", "B0("), "VIEW", &["GUARD"]));
-    assert!(!xy_view_matches(&format!("{entry} VIEW"), "VIEW", &["GUARD"]));
 }
 
 // Fingerprint code after update/mod resolution. Assets and user saves never
