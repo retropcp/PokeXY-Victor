@@ -646,7 +646,7 @@ impl Menus {
                 "Better Textures",
                 &mut settings.better_textures,
                 true,
-                "Use the XY 5× GUI pack in textures/pokemon_xy_5x_gui_v25.zip. Requires Custom textures. Restart the game to apply changes.",
+                "Auto-download XY 5× GUI from GameBanana (60 MB) if missing. Requires Custom textures. Restart the game after download.",
             );
             {
                 let mut si = Stereo3d::ALL.iter().position(|&s| s == settings.stereo).unwrap_or(0);
