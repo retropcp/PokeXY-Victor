@@ -13,7 +13,7 @@ No game files or Nintendo system fonts are included. Playability has yet to be v
 - **Windows (`x64`)**: `PokeXY-Victor-Windows-x64.zip` (plus standalone `PokeXY-Victor.exe` artifact)
 - **Linux (`x64`)**: `PokeXY-Victor-Linux-x64.AppImage` and `PokeXY-Victor-Linux-x64.tar.gz` (requires ALSA, udev, Vulkan/OpenGL drivers, and `libxkbcommon-x11-0` on X11)
 
-Both packages bundle **Zig 0.17.0** (`zig cc`) alongside the executable for local ahead-of-time C compilation. Keep the `zig` folder with the executable when extracting `.zip` / `.tar.gz`.
+Both packages bundle **Zig 0.17.0** (`zig cc`) alongside the executable for local ahead-of-time C compilation. Keep the `zig` folder with the executable. The Windows ZIP includes only the headers used by the generated C and prebuilt runtime libraries for both the initial build and on-demand compilation. Extract into a fresh folder to avoid retaining files from an older Zig installation.
 
 ## Portable Storage Layout
 

@@ -113,6 +113,8 @@ jobs:
           if ($smoke.ExitCode) { exit $smoke.ExitCode }
           Copy-Item runtime/LICENSE LICENSE-Zakuro
           7z a -tzip -mx=3 PokeXY-Victor-Windows-x64.zip PokeXY-Victor.exe README.md LICENSE LICENSE-Zakuro LICENSE-FidelityFX LICENSE-Baloo2.txt assets/victor.ico zig
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/build/bundle_zig.py --verify-windows PokeXY-Victor-Windows-x64.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: runner.os == 'Windows'
         with:

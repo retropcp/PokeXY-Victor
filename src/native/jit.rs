@@ -68,20 +68,42 @@ impl Pages {
 }
 
 fn link(dir:&Path, zig:&Path, files:&[(String,String)], output:&Path)->Result<(),String>{
-    let mut cmd=Command::new(zig);
-    recomp3ds::compile::zig_cache(&mut cmd);
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000 | 0x00004000); // hidden, below normal priority
-    }
-    cmd.current_dir(dir).args(["cc","-O0","-g0","-fno-sanitize=undefined","-ffp-contract=off","-fno-math-errno","-w","-shared"]);
-    if !cfg!(windows){cmd.arg("-fPIC");}
+    let temp=dir.join(format!("build-{}.{}",std::process::id(),std::env::consts::DLL_EXTENSION));
+    let mut sources = Vec::new();
     for (name,contents) in files {
         fs::write(dir.join(name),contents).map_err(|e|e.to_string())?;
-        if name.ends_with(".c"){cmd.arg(name);}
+        if name.ends_with(".c") { sources.push(name); }
     }
-    let temp=dir.join(format!("build-{}.{}",std::process::id(),std::env::consts::DLL_EXTENSION));
-    let result=cmd.arg("-o").arg(&temp).output().map_err(|e|format!("Cannot start Zig: {e}"))?;
-    if !result.status.success(){return Err(String::from_utf8_lossy(&result.stderr).chars().take(800).collect());}
+    // The slim Windows bundle ships prebuilt CRT objects. Use the AOT linker
+    // without hashing the entire compiler again for every missing page.
+    let slim = cfg!(windows) && zig.with_file_name("rt/link.rsp").is_file();
+    let compile = |inputs: &[&String], dest: &Path| -> Result<(),String> {
+        let mut cmd = Command::new(zig);
+        recomp3ds::compile::zig_cache(&mut cmd);
+        #[cfg(windows)] {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000 | 0x00004000); // hidden, below normal priority
+        }
+        cmd.current_dir(dir).args(["cc","-O0","-g0","-fno-sanitize=undefined","-ffp-contract=off","-fno-math-errno","-w"]);
+        if !cfg!(windows) { cmd.arg("-fPIC"); }
+        let result = cmd.arg(if slim { "-c" } else { "-shared" }).args(inputs)
+            .arg("-o").arg(dest).output().map_err(|e|format!("Cannot start Zig: {e}"))?;
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).chars().take(800).collect());
+        }
+        Ok(())
+    };
+    if slim {
+        let compiler = recomp3ds::compile::Compiler::new(zig, &["cc"]);
+        let mut objects = Vec::new();
+        for name in sources {
+            let object = dir.join(name).with_extension("o");
+            compile(&[name], &object)?;
+            objects.push(object);
+        }
+        recomp3ds::compile::shared(&compiler, &objects, &temp)?;
+    } else {
+        compile(&sources, &temp)?;
+    }
     fs::rename(temp,output).map_err(|e|e.to_string())
 }

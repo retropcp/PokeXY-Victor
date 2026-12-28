@@ -90,3 +90,22 @@
  }
  
  /// links objects into a shared library. on Windows gcc's runtime goes in
+@@ -277,6 +293,18 @@
+ /// with it, so the DLL needs no other DLL beside it.
+ pub fn shared(compiler: &Compiler, objects: &[PathBuf], library: &Path) -> Result<(), String> {
++    if cfg!(windows) && compiler.leading == ["cc"] {
++        let rt = compiler.program.with_file_name("rt");
++        let rsp = rt.join("link.rsp");
++        if rsp.is_file() {
++            let mut command = Command::new(&compiler.program);
++            lower(&mut command);
++            let objects = from_folder(&mut command, objects);
++            let output = std::path::absolute(library).map_err(|e| e.to_string())?;
++            command.arg("lld-link").arg(format!("@{}", rsp.display())).arg(format!("-LIBPATH:{}", rt.display()));
++            return finished(command.arg(format!("-OUT:{}", output.display())).args(objects).status(), "linking");
++        }
++    }
+     let mut command = compiler.command();
+     if cfg!(windows) && compiler.is_gcc() {
+         command.arg("-static-libgcc");
+     }
