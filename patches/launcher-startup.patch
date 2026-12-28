@@ -1,0 +1,59 @@
+--- a/crates/zakuro/src/lib.rs
++++ b/crates/zakuro/src/lib.rs
+@@ -129,6 +129,7 @@
+         gui: None,
+         backend: None,
+         window: None,
++        awaiting_first_present: cfg!(windows),
+         audio: None,
+         mouse_down: false,
+         tilting_from: None,
+@@ -489,6 +490,7 @@
+     // which on Wayland does a protocol round trip against the window's wl_surface
+     backend: Option<Backend>,
+     window: Option<Window>,
++    awaiting_first_present: bool,
+     keyboard: Keyboard,
+     gamepads: gamepad::Gamepads,
+     audio: Option<audio::Audio>,
+@@ -649,6 +651,8 @@
+ 
+         let size = winit::dpi::LogicalSize::new(1280., 720.);
+         let mut attributes = Window::default_attributes()
++            // Keep the unpainted Win32 client area off screen during GPU and UI setup.
++            .with_visible(!self.awaiting_first_present)
+             .with_title("PokeXY-Victor")
+             .with_window_icon(victor_icon())
+             .with_inner_size(size)
+@@ -771,7 +775,12 @@
+         }
+     }
+ 
+-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
++    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
++        // A hidden window may receive no redraw until it becomes visible.
++        // Present directly and retry a stale swapchain on the next event.
++        if self.awaiting_first_present && self.backend.is_some() && !event_loop.exiting() {
++            self.present(event_loop);
++        }
+         if let Some(window) = &self.window {
+             window.request_redraw();
+         }
+@@ -2183,7 +2192,16 @@
+             &overlay,
+         );
+         match result {
+-            Ok(()) => self.shown += 1,
++            Ok(()) => {
++                self.shown += 1;
++                if self.awaiting_first_present {
++                    if let Some(window) = &self.window {
++                        self.awaiting_first_present = false;
++                        window.set_visible(true);
++                        log::info!("Launcher window shown after first presentation");
++                    }
++                }
++            }
+             Err(PresentError::OutOfDate) => {}
+             Err(error) => {
+                 log::error!("presentation failed: {error}");

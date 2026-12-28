@@ -323,6 +323,46 @@ static void test_lens_binding(void) {
     assert(!victor_lens_clock(&ctx, lens));
 }
 
+static void test_player_shadow(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000051, .hz=60, .write_pages=pages};
+    const uint32_t actor=0x08000000, joints=actor+0x300, node=actor+0xe00;
+    const uint32_t link=actor+0x200, matrix=actor+0x220, stride=0x120;
+    const uint32_t left=joints+5*stride, right=joints+9*stride;
+    pages[actor >> 12] = ctx.mem;
+    tick(&ctx, 2);
+    victor_begin(&ctx);
+    mem_write32(&ctx, actor+0x44, joints);
+    mem_write32(&ctx, actor+0x4c, 0x4022a);
+    mem_write32(&ctx, actor+0x50, stride);
+    mem_write32(&ctx, actor+0x144, 0x400);
+    assert(victor_foot_joint(&ctx, actor, left));
+    assert(victor_foot_joint(&ctx, actor, right));
+    assert(!victor_foot_joint(&ctx, actor, left+4));
+    assert(!victor_foot_joint(&ctx, actor, left+stride));
+    assert(!victor_walker(&ctx, actor));
+    mem_write32(&ctx, link+8, node);
+    mem_write32(&ctx, link+0x14, right);
+    mem_write32(&ctx, right+0x34, vfp_to_s(&ctx, 1.f));
+    mem_write32(&ctx, matrix+8, vfp_to_s(&ctx, 0.75f));
+    mem_write32(&ctx, matrix+32, vfp_to_s(&ctx, -0.75f));
+    mem_write32(&ctx, matrix+28, 42);
+    victor_shadow(&ctx, link, right, actor);
+    victor_rigid(&ctx, node+0x38, matrix);
+    assert(vfp_from_s(mem_read32(&ctx, matrix)) == 0.75f);
+    tick(&ctx, 3);
+    visual.last = ctx.now;
+    victor_shadow_pose(&ctx, actor);
+    mem_write32(&ctx, right+0x34, 0);
+    mem_write32(&ctx, right+0x54, vfp_to_s(&ctx,-1.f));
+    victor_rigid(&ctx, node+0x38, matrix);
+    assert(vfp_from_s(mem_read32(&ctx, matrix+8)) == 0.75f);
+    assert(vfp_from_s(mem_read32(&ctx, matrix+32)) == -0.75f);
+    assert(mem_read32(&ctx, matrix+28) == 42);
+    mem_write32(&ctx, actor+0x144, 0);
+    assert(!victor_foot_joint(&ctx, actor, right));
+}
+
 static void test_shadow_draw(void) {
     static uint8_t *pages[0x8001];
     Context ctx = {.epoch=0xD7000050, .hz=60, .write_pages=pages};
@@ -648,6 +688,7 @@ int main(void) {
     test_script_camera();
     test_lens_binding();
     test_shadow_draw();
+    test_player_shadow();
     test_demo_clock();
     test_demo_order(0x00465238, 0x93c);
     test_demo_order(0x00468C44, 0x9e8);

@@ -183,6 +183,7 @@ def main():
     git("apply", "--check", patch)
     git("apply", patch)
     git("apply", str(ROOT / "patches/frame-dump.patch"))
+    git("apply", str(ROOT / "patches/launcher-startup.patch"))
     git("diff", "--check")
     quiet_compiler()
     app = TREE / "crates/zakuro"

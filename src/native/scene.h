@@ -790,6 +790,19 @@ static void victor_foot_axis(Context *ctx, uint32_t joint, uint32_t matrix) {
     mem_write32(ctx,matrix+40,vfp_to_s(ctx,c*scale));
 }
 
+// The player's 42-joint skeleton uses the same shadow projection as
+// the patrol rig, but its movement and facing are controlled separately.
+static int victor_foot_joint(Context *ctx, uint32_t actor, uint32_t joint) {
+    if (!victor_live(ctx, actor, 0x1a0)) return 0;
+    uint32_t joints = mem_read32(ctx, actor+0x44);
+    uint32_t stride = mem_read32(ctx, actor+0x50) & 65535;
+    if (!joints || joint < joints || stride < 0x60 || (joint-joints)%stride) return 0;
+    uint32_t index = (joint-joints)/stride;
+    if (victor_walker(ctx, actor)) return index < 28;
+    return (mem_read32(ctx, actor+0x4c) & 65535) == 0x022au &&
+           (mem_read32(ctx, actor+0x144) & 0x400u) && (index == 5 || index == 9);
+}
+
 void victor_rigid(Context *ctx, uint32_t object, uint32_t matrix) {
     int extra = visual.last != visual.start;
     if (!visual.shadow_count || !victor_active(ctx) ||
@@ -805,11 +818,8 @@ void victor_rigid(Context *ctx, uint32_t object, uint32_t matrix) {
         // Keep the same axis when a walk clip stops. DllField+E0688
         // still supplies the owner of the idle foot joints.
         uint32_t a = visual.shadows[i].foot_actor;
-        if (a && !visual.demo && victor_walker(ctx, a)) {
-            uint32_t joints = mem_read32(ctx,a+0x44), stride = mem_read32(ctx,a+0x50)&65535;
-            if (joints && stride >= 0x60 && (joint-joints)%stride == 0 &&
-                (joint-joints)/stride < 28) victor_foot_axis(ctx,joint,matrix);
-        }
+        if (a && !visual.demo && victor_foot_joint(ctx, a, joint))
+            victor_foot_axis(ctx, joint, matrix);
         if (!extra || !visual.shadows[i].ready) break;
         mem_write32(ctx, matrix + 12, mem_read32(ctx, joint + 0x3c));
         mem_write32(ctx, matrix + 44, mem_read32(ctx, joint + 0x5c));
