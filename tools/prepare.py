@@ -74,12 +74,15 @@ def quiet_compiler():
         .and_then(|exe| exe.parent().map(|dir| dir.join("extracted")))
 }'''
     assert abi_code.count(old_lib_dir) == 1
+    abi_code += (ROOT / "src/native/frame_abi.rs").read_text(encoding="utf8")
     abi_lib.write_text(abi_code.replace(old_lib_dir, new_lib_dir), encoding="utf8", newline="\n")
 
     build_rs = compiler / "src/build.rs"
     build_code = build_rs.read_text(encoding="utf8")
     shutil.copy(ROOT / "src/native/timing.rs", compiler / "src/xy_timing.rs")
     shutil.copy(ROOT / "src/native/entries.txt", compiler / "src/xy_entries.txt")
+    for name in ("scene.rs", "scene.h", "frame_trace.h", "motion.h", "visual.h"):
+        shutil.copy(ROOT / "src/native" / name, compiler / "src")
     seed = "    let mut analyses: Vec<Analysis>"
     emit = "    let generated = codegen::generate(&units, &replaced);"
     assert build_code.count(seed) == build_code.count(emit) == 1
@@ -91,7 +94,12 @@ def quiet_compiler():
 """ + seed).replace(emit, """    let mut generated = codegen::generate(&units, &replaced);
     if xy {
         let installed = xy_schedule(&mut generated);
-        events(Event::Note(format!("XY FPS switch with original game clock installed: {installed}")));
+        let field = programs.iter().position(|(name, _)| name == "DllField");
+        let demo = programs.iter().position(|(name, _)| name == "DllFieldDemo");
+        let sequence = programs.iter().position(|(name, _)| name == "DllSequence");
+        let native = installed && field.is_some_and(|i| xy_native(&mut generated, i, demo, sequence));
+        let sampled = installed && !native && xy_visual(&mut generated);
+        events(Event::Note(format!("XY fixed game clock: {installed}, native camera and animation: {native}, base pose interpolation: {sampled}")));
     }""")
     build_code += '\ninclude!("xy_timing.rs");\n'
     # Preserve identical translation units and avoid a second 700 MB copy
@@ -157,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"''')
-    for package, extra in [("recomp3ds", ["log", "sha2"]), ("zakuro-core", ["recomp3ds", "sha2"]), ("zakuro-gpu", ["zip"])]:
+    for package, extra in [("recomp3ds", ["log", "sha2"]), ("zakuro-core", ["recomp3ds", "sha2"]), ("zakuro-gpu", ["zip"]), ("zakuro", ["zip"])]:
         start = locked.index('dependencies = [\n', locked.index(f'name = "{package}"\n')) + len("dependencies = [\n")
         end = locked.index("]\n", start)
         deps = locked[start:end].splitlines() + [f' "{name}",' for name in extra]
@@ -174,11 +182,13 @@ def main():
     patch = str(ROOT / "patches/runtime.patch")
     git("apply", "--check", patch)
     git("apply", patch)
+    git("apply", str(ROOT / "patches/frame-dump.patch"))
     git("diff", "--check")
     quiet_compiler()
     app = TREE / "crates/zakuro"
     for source in (ROOT / "src/launcher").glob("*.rs"):
         shutil.copy(source, app / "src")
+    shutil.copy(ROOT / "src/launcher/frame_format.txt", app / "src")
     for scene in (ROOT / "assets/scenes").glob("*.png"):
         shutil.copy(scene, app)
     shutil.copy(ROOT / "assets/fonts/Baloo2-SemiBold.ttf", app)

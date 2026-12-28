@@ -1,0 +1,191 @@
+--- a/crates/zakuro-core/src/recompiled.rs
++++ b/crates/zakuro-core/src/recompiled.rs
+@@ -507,6 +507,10 @@
+     /// can the code tell which funcs changed in memory, gen 2 and up can
+     pub fn checks_itself(&self) -> bool {
+         self.code.origins(0).is_some()
++    }
++
++    pub fn victor_frame(&self, out: &mut [u32]) -> Option<usize> {
++        self.code.victor_frame(out)
+     }
+ 
+     /// instrs the code handed to the interpreter
+--- a/crates/zakuro/src/lib.rs
++++ b/crates/zakuro/src/lib.rs
+@@ -2,6 +2,7 @@
+ //! plus the loop that drives the emulated console one frame at a time
+ 
+ mod audio;
++mod frame_dump;
+ mod camera;
+ mod cli;
+ mod gamepad;
+@@ -358,6 +359,7 @@
+     let start = Instant::now();
+     let mut outcome = FrameOutcome::Completed;
+     let mut ran = 0;
++    let dump = std::env::var_os("VICTOR_FRAME_DUMP");
+     let mut samples = Vec::new();
+     // Replays are sampled in 60 Hz units even when testing a different display rate.
+     let hz = std::env::var("VICTOR_TEST_HZ").ok().and_then(|s| s.parse::<u64>().ok())
+@@ -372,12 +374,22 @@
+         outcome = system.run_frame();
+         let _ = system.take_audio();
+         if samples.len() < 60_000 { samples.push(begin.elapsed()); }
++        if dump.is_some() {
++            let mut timing = frame_dump::Timing::new(begin, hz, false);
++            timing.emulation = begin.elapsed();
++            timing.present = "headless";
++            game.dump.record(tick + 1, system, timing);
++        }
+         ran += 1;
+         if outcome != FrameOutcome::Completed {
+             break;
+         }
+     }
+     let elapsed = start.elapsed();
++    if let Some(dir) = dump {
++        log::info!("{}", game.dump.save(Path::new(&dir)));
++        if let Some(message) = game.dump.finish() { log::info!("{message}"); }
++    }
+     if !samples.is_empty() {
+         samples.sort_unstable();
+         let budget = Duration::from_secs_f64(1.0 / hz as f64);
+@@ -410,6 +422,7 @@
+     /// played back in place of the keyboard's and the controllers', and the frames run
+     replay: Option<zakuro_core::replay::Replay>,
+     frame: u64,
++    dump: frame_dump::History,
+     /// frames run since counting_since, for the frame rate
+     frames: u32,
+     counting_since: Instant,
+@@ -427,6 +440,7 @@
+             recorder: None,
+             replay: None,
+             frame: 0,
++            dump: frame_dump::History::default(),
+             frames: 0,
+             counting_since: Instant::now(),
+             swaps: 0,
+@@ -1021,6 +1035,14 @@
+                     if let Some(backend) = &mut self.backend { backend.set_layout(self.layout.screens()); }
+                 }
+                 KeyCode::F11 => self.toggle_fullscreen(),
++                KeyCode::F7 if self.game.is_some() => {
++                    if let (Some(game), Some(dir)) = (&mut self.game, &self.data_dir) {
++                        self.menus.toast = Some((game.dump.save(dir), Instant::now()));
++                    } else {
++                        self.menus.toast = Some(("No frame dump directory".into(), Instant::now()));
++                    }
++                    return;
++                }
+                 KeyCode::F5 if self.game.is_some() => self.save_state(),
+                 KeyCode::F8 if self.game.is_some() => self.load_state(),
+                 _ => {}
+@@ -1721,6 +1743,7 @@
+         if !fast && now.saturating_duration_since(self.next_frame) >= frame_time {
+             self.next_frame = now;
+         }
++        let mut timing = frame_dump::Timing::new(now, hz, fast);
+         if playing {
+             let dt = if fast {
+                 FRAME_TIME.as_secs_f32()
+@@ -1732,6 +1755,7 @@
+             let start = Instant::now();
+             self.emulate_with_dt(dt);
+             let cost = start.elapsed();
++            timing.emulation = cost;
+             self.spent.emulating.add(cost);
+             // Track recent CPU peaks, releasing the margin gradually after
+             // a hitch. Never hold a finished frame until the next input poll.
+@@ -1764,6 +1788,8 @@
+         } else {
+             skips_showing(playing, behind, waits, self.skipped)
+         };
++        timing.behind = behind;
++        timing.waits = waits;
+         if unshown {
+             self.skipped += 1;
+         } else {
+@@ -1775,13 +1801,26 @@
+                 wait_until(self.next_frame - (frame_time - budget), true);
+             }
+             let start = Instant::now();
++            let before = self.shown;
+             self.present(event_loop);
++            timing.present = if self.shown != before { "submitted" } else { "failed" };
++            timing.present_at = Some(start);
++            timing.presenter = start.elapsed();
+             // the next one a frame later, or right away after falling behind, at the console's rate on average
+             let cadence = frame_time;
+             self.next_shown = (self.next_shown + cadence).max(Instant::now() - FRAME_TIME);
+             self.spent.showing.add(start.elapsed());
+         }
+ 
++        if let Some(game) = &mut self.game {
++            if playing {
++                timing.backend = self.backend.as_ref().map_or("none", Backend::name);
++                game.dump.record(game.frame, &game.system, timing);
++            }
++            if let Some(message) = game.dump.poll() {
++                self.menus.toast = Some((message, Instant::now()));
++            }
++        }
+         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
+             let shown = self.shown as f32 / self.last_title_update.elapsed().as_secs_f32();
+             self.display_fps = shown;
+@@ -2021,6 +2060,7 @@
+             .and_then(|bytes| game.system.load_state(&bytes).map_err(|error| format!("The state could not be loaded, {error}.")));
+         match loaded {
+             Ok(()) => {
++                game.dump.reset();
+                 log::info!("loaded the state from {}", path.display());
+                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
+                 self.menus.settings_open = false;
+@@ -2063,6 +2103,7 @@
+         let program_id = self.program_id();
+         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
+         let show_fps = self.settings.show_fps;
++        let frame_id = self.game.as_ref().map_or(0, |game| game.frame);
+         let game = self.game.as_ref().map(|game| {
+             let shown_fps = if game.game_fps <= 0.1 {
+                 0.0
+@@ -2093,7 +2134,7 @@
+         let overlay = gui.frame(window, |ui| {
+             match &game {
+                 Some((_, fps, recompiled)) => {
+-                    actions.extend(menus.game(ui, show_fps.then_some(*fps), *recompiled, fast));
++                    actions.extend(menus.game(ui, show_fps.then_some(*fps), *recompiled, fast, frame_id));
+                     if let Some(text) = &corner {
+                         menus::corner(ui.ctx(), text);
+                     }
+--- a/crates/zakuro/src/menus.rs
++++ b/crates/zakuro/src/menus.rs
+@@ -257,6 +257,7 @@
+         fps: Option<(f32, f32)>,
+         recompiled: bool,
+         fast: bool,
++        frame_id: u64,
+     ) -> Vec<Action> {
+         let actions = Vec::new();
+         let ctx = ui.ctx().clone();
+@@ -291,7 +292,7 @@
+             egui::Area::new(egui::Id::new("fps")).fixed_pos(egui::pos2(8.0, 8.0)).interactable(false).show(&ctx, |ui| {
+                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+                     let mode = if recompiled { "AOT+JIT" } else { "CPU" };
+-                    let text = format!("{fps:.0} presents/s · {game_fps:.0} top swaps/s · {mode}");
++                    let text = format!("#{frame_id} · {fps:.0} presents/s · {game_fps:.0} top swaps/s · {mode}");
+                     ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
+                 });
+             });
+--- a/crates/zakuro/Cargo.toml
++++ b/crates/zakuro/Cargo.toml
+@@ -13,6 +13,7 @@
+ path = "src/main.rs"
+ 
+ [dependencies]
++zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
+ zakuro-common.workspace = true
+ zakuro-core.workspace = true
+ zakuro-fs.workspace = true

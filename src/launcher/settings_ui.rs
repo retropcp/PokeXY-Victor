@@ -519,10 +519,10 @@ impl Menus {
                 }
             }
             ctx.toggle(
-                "Show FPS",
+                "Show display rate",
                 &mut settings.show_fps,
                 true,
-                "Shows the frame rate, frame time, and CPU mode on screen.",
+                "Shows presentations and top-screen swaps per second, plus CPU mode. Camera and animation updates can be slower.",
             );
             {
                 const RATES: [u32; 2] = [30, 60];

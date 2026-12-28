@@ -75,11 +75,29 @@ Startup replay is optional. Set VICTOR_BUILD_WARMUP=1 to run it after building. 
 
 The launcher loads a native game library. The embedded Zakuro runtime supplies 3DS services, memory, timing and graphics translation. The hardware renderer uses Vulkan. The log records the active GPU and whether software rendering was needed.
 
-Choose 30 or 60 FPS. Older 90 and 120 FPS preferences load at 60. On verified builds, the compiler applies [Reshiban’s FPS switch](https://github.com/Reshiban/60FPS-AR-CHEATS-3DS) at the game loop’s flag reads. The unmodified cheat speeds up movement and scripts. Victor routes extra ticks through the game’s secondary path so frame-counted updates still run at 30 Hz. There is no pose or frame interpolation. Cameras and animations driven by those updates can hold a pose for two presentations.
+### Native 60 FPS on Pokémon X v1.5
+
+Choose 30 or 60 FPS. Older 90 and 120 FPS preferences load at 60. The on-screen rates count presentations and top-screen swaps. Neither counter measures camera movement. On verified builds, the compiler applies [Reshiban’s FPS switch](https://github.com/Reshiban/60FPS-AR-CHEATS-3DS) at the game loop’s flag reads. Extra draws take the game’s secondary path so that movement, events and scripts keep their original 30 Hz clock.
+
+On Pokémon X v1.5, the 60 FPS option runs supported animations and cameras at 60 Hz while game logic stays at 30 Hz. Each walking actor has its own tile movement record. The field camera follows the same committed step as its target. A held endpoint stops moving the camera. Body and foot shadows follow the live skeleton. Ground contact runs once per gameplay tick so it cannot apply a second correction to the legs. The intro also updates standalone animated models and their camera views on the extra draw.
+
+For the tested Vaniville NPCs, abrupt walking reversals now turn the character in steps of up to 30 degrees per draw. Foot shadows follow the foot’s sideways axis so they stay aligned on stairs and when the NPC stops. These changes leave player input and the duration of each step untouched.
+
+Timed field turns and supported single-node effects, including the exclamation mark, use their own game animation curves. Head turns and release damping respect the original per-tick limits. A late display frame cannot advance these clips by several gameplay ticks at once. Instant field camera zone changes use the game's own easing over 100 ms. Scripted cuts and timed zone changes retain their authored timing. Loading pauses can still interrupt presentation.
+
+Scripted shots use the game’s own camera and animation curves. A continuous script step is shown at its halfway point and then at the time the script requested. This adds about 17 ms of visual delay and requires no prediction. Clock-driven field demos can buffer one additional 30 Hz tick (about 33 ms) to smooth repeated and skipped clock readings.
+
+This path does not blend rendered frames or joint matrices. Other camera controllers, discontinuous cues, some character movement and prerecorded video can still update at 30 Hz. The compiler checks the entire set of hooks before enabling it. Base X retains the older camera and joint interpolation with one display interval of delay. At 30 FPS both paths are disabled.
 
 The overlay counts swaps and presentations, so it cannot establish how many distinct images were drawn. Smooth keyboard turns apply to the Circle Pad bindings, which default to I/J/K/L. Opposite keys cancel.
 
 The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided an additional reference for ARM11-to-C translation. This runtime uses fearkov’s generator and ABI.
+
+### Frame dumps
+
+Press **F7** during play to save the last 600 emulator steps to a ZIP in `frame-dumps` next to the executable (or under your selected data folder). That covers about ten seconds at 60 Hz or twenty at 30 Hz. You can press F7 while paused. Starting another game or loading a save state clears the history.
+
+Turn on **Show display rate** for a frame number you can match to screenshots. The ZIP includes per-step timing, presentation results, top-screen swaps, rendering counters, guest clock and gamepad input in `frames.csv`. Compatible recompiled games also provide camera, model and first joint matrices in `transforms.csv` and update calls and animation steps in `evaluators.csv`. See `about.txt` inside for field definitions and limits. The dump stays local and contains no screenshots or audio.
 
 ### Better Textures
 

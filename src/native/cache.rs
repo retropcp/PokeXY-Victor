@@ -103,6 +103,8 @@ impl Cache {
         // one module header only recompiles units referencing it.
         let mut included = BTreeSet::new();
         let text = String::from_utf8_lossy(&source);
+        // Camera and palette sampling run for every visible model.
+        *optimize |= text.lines().take(10).any(|line| matches!(line, "#define VICTOR_POSE_H" | "#define VICTOR_VISUAL_IMPL"));
         for line in text.lines() {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("#include \"") {

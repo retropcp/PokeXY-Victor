@@ -4165,7 +4165,7 @@ index 301e984..9b001a4 100644
      }
  }
  
-@@ -319,26 +353,46 @@ fn paint_test_pattern(config: Config) -> System {
+@@ -319,26 +353,47 @@ fn paint_test_pattern(config: Config) -> System {
      system
  }
  
@@ -4180,6 +4180,7 @@ index 301e984..9b001a4 100644
 +    // Replays are sampled in 60 Hz units even when testing a different display rate.
 +    let hz = std::env::var("VICTOR_TEST_HZ").ok().and_then(|s| s.parse::<u64>().ok())
 +        .filter(|hz| (30..=300).contains(hz)).unwrap_or(60);
++    system.config.target_fps = hz as u32;
 +    system.set_frame_dt(1.0 / hz as f32);
 +    for tick in 0..frames {
 +        let frame = tick * 60 / hz;
@@ -5529,7 +5530,7 @@ index d3478f8..2dd7b22 100644
                  egui::Frame::popup(ui.style()).show(ui, |ui| {
 -                    ui.label(RichText::new(format!("{fps:.0} fps")).monospace());
 +                    let mode = if recompiled { "AOT+JIT" } else { "CPU" };
-+                    let text = format!("{fps:.0} FPS · {:.2} ms · {game_fps:.0} swaps/s · {mode}", 1000. / fps);
++                    let text = format!("{fps:.0} presents/s · {game_fps:.0} top swaps/s · {mode}");
 +                    ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
                  });
              });

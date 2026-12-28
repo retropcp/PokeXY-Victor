@@ -90,6 +90,9 @@ jobs:
       - name: Test touchscreen placement
         working-directory: runtime
         run: cargo test --locked --release -p zakuro-gpu --lib victor_
+      - name: Check camera and skeleton cadence
+        if: runner.os == 'Linux'
+        run: cc -std=c11 -Wall -Wextra -Werror tools/test-motion.c -lm -o test-motion && ./test-motion
       - name: Bundle verified Zig and test its C compiler
         run: python tools/build/bundle_zig.py
       - name: Test native ARM and Thumb gap compilation

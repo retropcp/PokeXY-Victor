@@ -1,0 +1,1059 @@
+uint32_t victor_demo_time(Context *, uint32_t, uint32_t, uint32_t);
+void victor_eye_node(uint32_t);
+int victor_use_eye(Context *, uint32_t);
+void victor_bind(Context *, uint32_t, uint32_t);
+uint32_t victor_draw_view(Context *, uint32_t);
+void victor_override(Context *, uint32_t);
+void victor_script(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_script_commit(Context *, uint32_t, uint32_t);
+// The main thread collects live bindings during a normal logic step. Never
+// retain guest memory mappings or queued work across a load/module change.
+void victor_effect(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_walk(Context *, uint32_t, uint32_t);
+void victor_shadow(Context *, uint32_t, uint32_t, uint32_t);
+void victor_rigid(Context *, uint32_t, uint32_t);
+void victor_skin(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
+uint32_t victor_key(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_cast(Context *, uint32_t);
+void victor_scene(Context *, uint32_t, uint32_t);
+void victor_begin(Context *);
+void victor_camera(Context *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+void victor_model(Context *, uint32_t, uint32_t, uint32_t);
+void victor_view(Context *, uint32_t);
+void victor_track(Context *, uint32_t, uint32_t);
+void victor_hand(Context *, uint32_t, uint32_t);
+uint32_t victor_hand_matrix(uint32_t, uint32_t);
+int victor_zone(Context *, uint32_t);
+int victor_sampling(void);
+uint32_t victor_graph_mask(void);
+void victor_render(Context *, uint32_t);
+void victor_actor_position(Context *, uint32_t, uint32_t);
+void victor_solve(Context *, uint32_t, int);
+
+#ifdef VICTOR_VISUAL_IMPL
+typedef struct {
+    uint32_t owner, entry, type, binding;
+} VictorTarget;
+
+typedef struct {
+    uint32_t actor, model, type, skeleton, entry;
+} VictorModel;
+
+typedef struct {
+    uint32_t owner, entry, arg, type, binding;
+    float frame;
+    int split;
+} VictorKey;
+
+typedef struct {
+    uint32_t route, actor, timer, x, z, turn;
+    float turn_step, pivot;
+    uint32_t rig;
+} VictorWalk;
+
+static _Thread_local struct {
+    uint64_t start, last, logic_tick;
+    uint32_t epoch, tls, count, models;
+    int sampling, published, demo, model_seek;
+    struct { uint32_t dest, src; uint64_t tick; } links[2048];
+    VictorKey keys[2][64];
+    unsigned bank, used[2];
+    uint32_t graph, graph_type, lens_owner, lens_type, cast, first_actor;
+    struct { uint32_t pending, active, base, matrix[12], fov, distance; } script;
+    VictorTarget camera, tracks[64];
+    VictorModel bindings[64];
+    struct { uint32_t link, node, matrix, type; } hands[8];
+    unsigned hand_count;
+    uint32_t hand_node, hand_pose;
+    struct { uint32_t actor, joint, node, slot, type, ready, foot_actor; } shadows[32];
+    struct { uint32_t actor, binding, node, type, arg, second, second_type, entry; } skins[32];
+    struct { uint32_t curve, node, slot, map, resource, time; } effects[32];
+    unsigned shadow_count, skin_count, effect_count;
+    VictorWalk walks[2][32];
+    unsigned previous_walks;
+    uint32_t walk_count, shot, solving, target_xyz[3];
+    uint32_t eye, output, world, target, view, lens, scene;
+} visual;
+
+static uint64_t victor_now(Context *ctx) {
+    return mem_read32(ctx, 0x01F00118u) |
+           ((uint64_t)mem_read32(ctx, 0x01F0011Cu) << 32);
+}
+
+static int victor_live(Context *ctx, uint32_t p, uint32_t size) {
+    return p >= 0x08000000u && p < 0x40000000u && !(p & 3) &&
+           ctx->write_pages[p >> 12] && ctx->write_pages[(p + size - 1) >> 12];
+}
+
+#ifndef VICTOR_FIELD_DEMO
+#define VICTOR_FIELD_DEMO 0u
+#endif
+
+// 0037993C publishes the model pose only with all three bits in 0x52.
+// Keep placement off for the intro and camera-only traversals.
+uint32_t victor_graph_mask(void) { return visual.model_seek ? 0x5bu : 0x09u; }
+
+void victor_begin(Context *ctx) {
+    uint32_t previous = visual.epoch;
+    visual.epoch = mem_read32(ctx, 0x01F00114u) == 0x58594454u && mem_read32(ctx,0x01F0010Cu) == 60u ?
+                   mem_read32(ctx, 0x01F00120u) : 0;
+    int demo = VICTOR_FIELD_DEMO != 0;
+    if (previous != visual.epoch || visual.tls != ctx->tls || victor_now(ctx) < visual.start)
+        visual.logic_tick = 0;
+    visual.logic_tick += 2;
+    visual.previous_walks = visual.walk_count;
+    if (demo != visual.demo || previous != visual.epoch || visual.tls != ctx->tls ||
+        victor_now(ctx) - visual.start > 268111856ull / 20) {
+        visual.used[visual.bank] = 0;
+        visual.previous_walks = 0;
+    }
+    visual.demo = demo;
+    visual.script.pending = visual.script.active = 0;
+    visual.model_seek = 0;
+    visual.published = 0;
+    visual.graph = visual.cast = 0;
+    visual.bank ^= 1;
+    visual.used[visual.bank] = 0;
+    visual.tls = ctx->tls;
+    visual.start = visual.last = victor_now(ctx);
+    visual.effect_count = 0;
+    visual.shadow_count = visual.skin_count = visual.walk_count = visual.shot = visual.solving = 0;
+    visual.hand_count = visual.hand_node = 0;
+    visual.models = visual.count = visual.camera.owner = visual.view = 0;
+}
+
+int victor_sampling(void) { return visual.sampling; }
+
+// A late presentation can cover several clock crossings, but the game
+// still processes only one logic command. Use its committed timeline.
+// Regular calls are two half-ticks apart. Only one intervening draw may
+// consume a half-tick. This avoids charging the hitch twice on recovery.
+uint64_t victor_pose_clock(Context *ctx, uint32_t epoch, uint64_t now) {
+    if (visual.epoch != epoch || visual.tls != ctx->tls || !visual.logic_tick ||
+        visual.last != now) return now;
+    uint64_t tick = visual.logic_tick + (visual.last != visual.start);
+    return tick * 268111856ull / 60;
+}
+
+static int victor_active(Context *ctx) {
+    return !visual.sampling && visual.tls == ctx->tls &&
+           (visual.epoch >> 24) == 0xD7 &&
+           visual.epoch == mem_read32(ctx, 0x01F00120u);
+}
+
+// The field setter writes the local eye into +58/+68/+78. The regular
+// graph walk copies it to +98/+a8/+b8. During a follow update the latter
+// still contains the previous eye, while the look-at point is already live.
+// Feed the new position directly to the view builder for that node only.
+void victor_eye_node(uint32_t node) {
+    if (visual.sampling == 2) visual.eye = node;
+}
+
+int victor_use_eye(Context *ctx, uint32_t node) {
+    return visual.sampling == 2 && node == visual.eye && victor_live(ctx, node, 0xbc);
+}
+
+// The scene pass copies a view into each model at +0xbc. On a secondary
+// draw use the live view only after the game has evaluated that same shot.
+void victor_bind(Context *ctx, uint32_t dst, uint32_t src) {
+    if (!victor_active(ctx) || !victor_live(ctx, dst, 48)) return;
+    if (visual.graph && src == visual.lens_owner + 0x228u) visual.shot = src;
+    unsigned i = (dst * 2654435761u) >> 21;
+    visual.links[i].dest = dst;
+    visual.links[i].src = src;
+    visual.links[i].tick = visual.start;
+}
+
+uint32_t victor_draw_view(Context *ctx, uint32_t dst) {
+    unsigned i = (dst * 2654435761u) >> 21;
+    // The intro also submits auxiliary draws outside the scene copy loop.
+    // Bind only a byte-identical normal view of the active camera.
+    if (!visual.published && visual.shot && visual.last == visual.start &&
+        victor_active(ctx) && victor_live(ctx, dst, 48) && victor_live(ctx, visual.shot, 48)) {
+        for (unsigned j = 0; j < 48; j += 4)
+            if (mem_read32(ctx, dst+j) != mem_read32(ctx, visual.shot+j)) return dst;
+        victor_bind(ctx, dst, visual.shot);
+    }
+    if (!visual.published || visual.links[i].dest != dst ||
+        visual.links[i].tick != visual.start || !victor_active(ctx) ||
+        visual.last != victor_now(ctx)) return dst;
+    uint32_t src = visual.links[i].src;
+    return victor_live(ctx, src, 48) ? src : dst;
+}
+
+// DllField can replace the solver output with a scripted camera. Replaying
+// the follow solver alone in that case alternates two unrelated angles.
+void victor_override(Context *ctx, uint32_t output) {
+    if (victor_active(ctx) && visual.output == output) visual.camera.owner = 0;
+}
+
+// DllFieldDemo+8C0 quantizes the playback clock. For a continuous
+// sequence its requests can advance by 1, 0, 1, 2, ... ticks. Keep
+// up to one committed tick in reserve, then release it when the clock
+// repeats. Never pass a later time than the game requested. Leave
+// pauses, larger seeks and the non-clocked path at +1600 alone.
+uint32_t victor_demo_time(Context *ctx, uint32_t demo, uint32_t sequence, uint32_t requested) {
+    if (!visual.demo || !victor_active(ctx) || !victor_live(ctx, demo, 0xb4) ||
+        !victor_live(ctx, sequence, 0x182c) || mem_read32(ctx, demo + 0x14) != sequence ||
+        mem_read32(ctx, demo + 0xac) != requested || !(mem_read32(ctx, demo + 0xb0) & 255u))
+        return requested;
+    uint32_t last = mem_read32(ctx, sequence + 0x1828);
+    float prior = vfp_from_s(mem_read32(ctx, demo + 0xa8));
+    float now = vfp_from_s(mem_read32(ctx, demo + 0xa4));
+    if (!(now >= prior && now - prior <= 2.f) || last >= requested) return requested;
+    if (last == 0 && requested == 1 && prior == 0.f && now == 1.f) return 0;
+    return requested - last == 2 ? last + 1 : requested;
+}
+
+// Sequence cues seek directly to a frame. A paused, newly loaded or
+// discontinuous cue must never inherit the previous sequence's velocity.
+uint32_t victor_key(Context *ctx, uint32_t owner, uint32_t bits, uint32_t entry, uint32_t arg) {
+    unsigned b = visual.bank;
+    float frame = vfp_from_s(bits);
+    if (!victor_active(ctx) || !victor_live(ctx, owner, 0x188) ||
+        !(frame >= 0 && frame < 16777216.f)) return bits;
+    uint32_t type = mem_read32(ctx, owner);
+    if (entry != 0x0037C92Cu && !visual.demo) return bits;
+    if (entry == 0x00397CF0u && (mem_read32(ctx, owner + 0x24) ||
+        !(frame < vfp_from_s(mem_read32(ctx, owner + 0x20))))) return bits;
+    uint32_t binding = 0;
+    if (entry == 0x00451704u) {
+        if (arg >= mem_read32(ctx, owner + 0x178)) return bits;
+        binding = mem_read32(ctx, owner + 0x168);
+    }
+    // Multiple passes may seek the same channel. Only its final position
+    // belongs to the rendered frame. Duplicate bindings consume one slot.
+    unsigned slot = 0;
+    for (; slot < visual.used[b]; ++slot) {
+        VictorKey *k = &visual.keys[b][slot];
+        if (k->owner == owner && k->entry == entry && k->arg == arg) break;
+    }
+    if (slot == 64) return bits;
+    if (slot == visual.used[b]) ++visual.used[b];
+    VictorKey *key = &visual.keys[b][slot];
+    *key = (VictorKey){owner, entry, arg, type, binding, frame, 0};
+    for (unsigned i = 0; i < visual.used[b ^ 1]; ++i) {
+        const VictorKey *prev = &visual.keys[b ^ 1][i];
+        if (prev->owner == owner && prev->entry == entry && prev->arg == arg &&
+            prev->type == type && prev->binding == binding) {
+            float step = frame - prev->frame;
+            if (step > 0.f && step <= 2.f) {
+                // Split a committed seek into two native curve evaluations.
+                // Never read beyond the script time or blend rendered poses.
+                key->split = 1;
+                return vfp_to_s(ctx, frame - 0.5f * step);
+            }
+            break;
+        }
+    }
+    return bits;
+}
+
+void victor_cast(Context *ctx, uint32_t owner) {
+    if (!victor_active(ctx) || !victor_live(ctx, owner, 8)) return;
+    visual.cast = owner;
+    visual.first_actor = mem_read32(ctx, owner + 4);
+}
+
+void victor_scene(Context *ctx, uint32_t scene, uint32_t camera) {
+    // The title and demo renderer issue several passes for the same view.
+    // Only a scene with an explicit camera cue needs an extra traversal.
+    if (!victor_active(ctx) || visual.graph || !visual.used[visual.bank] ||
+        !victor_live(ctx, scene, 0x40) || !victor_live(ctx, camera, 0xb0)) return;
+    uint32_t type = mem_read32(ctx, scene);
+    if (type < 0x100000 || type >= 0x800000 || mem_read32(ctx, type + 8) != 0x0037C014u ||
+        mem_read32(ctx, type + 16) != 0x0037BE74u) return;
+    visual.graph = scene;
+    visual.graph_type = type;
+    visual.lens_owner = camera;
+    visual.lens_type = mem_read32(ctx, camera);
+}
+
+// DllField +2180C/+218C0 address the active camera's zone controller.
+// Its own eased curve can handle a boundary without a one-draw snap.
+int victor_zone(Context *ctx, uint32_t zone) {
+    return visual.camera.owner && zone == visual.camera.owner + 0xacu &&
+           visual.tls == ctx->tls && (visual.epoch >> 24) == 0xD7 &&
+           visual.epoch == mem_read32(ctx, 0x01F00120u) &&
+           mem_read32(ctx, 0x01F0010Cu) == 60;
+}
+
+void victor_camera(Context *ctx, uint32_t entry, uint32_t owner,
+                   uint32_t output, uint32_t world, uint32_t target) {
+    if (!victor_active(ctx) || !victor_live(ctx, owner, 0x140) ||
+        !victor_live(ctx, output, 4) || !victor_live(ctx, world, 0xb10) ||
+        !victor_live(ctx, target, 4)) return;
+    visual.camera = (VictorTarget){owner, entry, mem_read32(ctx, target),
+                                  mem_read32(ctx, world + 0x14)};
+    visual.view = 0;
+    visual.output = output;
+    visual.world = world;
+    visual.target = target;
+}
+
+// Only publish through the same camera object that the normal field pass
+// refreshed. The solver writes eye and target, not the final view matrices.
+void victor_view(Context *ctx, uint32_t output) {
+    if (!victor_active(ctx) || (!visual.camera.owner && !visual.script.active) || visual.output != output ||
+        !victor_live(ctx, output, 0xb0)) return;
+    visual.view = output;
+    visual.lens = mem_read32(ctx, output + 0x94);
+    visual.scene = mem_read32(ctx, output + 0x9c);
+}
+
+void victor_track(Context *ctx, uint32_t owner, uint32_t caller) {
+    if (!victor_active(ctx) || visual.count == 64 || !victor_live(ctx, owner, 0x188)) return;
+    for (unsigned i = 0; i < visual.count; ++i)
+        if (visual.tracks[i].owner == owner) return;
+    visual.tracks[visual.count++] = (VictorTarget){
+        owner, caller == 0x003A91A0u ? 0x003A8E18u : 0x003A7768u,
+        mem_read32(ctx, owner), mem_read32(ctx, owner + 0x44)};
+}
+
+// The two model classes share a skeleton slot but store the actor at
+// different offsets. Keep the publisher that the game actually called.
+static int victor_model_matches(Context *ctx, uint32_t model, uint32_t actor, uint32_t entry) {
+    uint32_t offset;
+    switch (entry) {
+        case 0x00465238u: offset = 0x93c; break;
+        case 0x00468C44u: offset = 0x9e8; break;
+        default: return 0;
+    }
+    return victor_live(ctx, actor, 0x188) && victor_live(ctx, model, offset + 12) &&
+           mem_read32(ctx, model + offset) == actor;
+}
+
+void victor_model(Context *ctx, uint32_t model, uint32_t actor, uint32_t entry) {
+    if (!victor_active(ctx) || visual.models == 64 ||
+        !victor_model_matches(ctx, model, actor, entry)) return;
+    visual.bindings[visual.models++] = (VictorModel){
+        actor, model, mem_read32(ctx, model), mem_read32(ctx, model + 0x6c), entry};
+}
+
+static uint32_t victor_invoke(Context *call, uint32_t entry, uint32_t object,
+                              uint32_t arg, uint32_t second) {
+    Code proc = call->host->lookup(call, entry);
+    if (!proc) return 0;
+    call->r[0] = object;
+    call->r[1] = arg;
+    call->r[2] = second;
+    call->r[3] = 0;
+    call->r[14] = 0x0010E704u;
+    call->r[15] = entry;
+    return proc(call);
+}
+
+static uint32_t victor_publish(Context *call, uint32_t entry, uint32_t object, uint32_t arg) {
+    return victor_invoke(call, entry, object, arg, 0);
+}
+
+// DllField+741D8 enters the scripted eye/target controller. Run the
+// original evaluator against a private copy at the half tick. The normal
+// call still owns transitions, world flags and the integer timer.
+static int victor_script_moving(uint32_t durations, uint32_t transition, uint32_t state) {
+    unsigned count = state >> 16;
+    if (transition >> 24 == 1) return (transition & 65535) > 1;
+    if (((transition >> 16) & 255) == 1) return durations != 0;
+    if ((state & 255) != 1) return count > 1;
+    return count < (durations & 65535) || count < (durations >> 16);
+}
+
+void victor_script(Context *ctx, uint32_t output, uint32_t sp, uint32_t fov, uint32_t base) {
+    if (!victor_active(ctx) || visual.output != output || !visual.camera.owner) return;
+    visual.script.pending = visual.script.active = 0;
+    uint32_t p = output + 0x1a4;
+    if (!victor_live(ctx, p, 0x130) || !victor_script_moving(mem_read32(ctx,p+0x50),
+        mem_read32(ctx,p+0x60), mem_read32(ctx,p+0x64)) || (sp & 7) || sp < 8192 ||
+        !victor_live(ctx, sp-8192, 4096) || !victor_live(ctx, sp-4096, 4096) ||
+        !victor_live(ctx, sp, 0xe8) || mem_read32(ctx, base+0x382c) != 0x004548F4u) return;
+    Code proc = ctx->host->lookup(ctx, 0x004548F4u);
+    if (!proc) return;
+    uint32_t tmp = sp - 0x240, copy = tmp + 0x100;
+    for (unsigned i = 0; i < 0x130; i += 4) mem_write32(ctx, copy+i, mem_read32(ctx,p+i));
+    for (unsigned i = 0; i < 0xe8; i += 4) {
+        uint32_t v = mem_read32(ctx, sp+i);
+        if (i < 24 && i != 8) {
+            if (v < sp+24 || v > sp+0xe4) return;
+            v = tmp + (v-sp);
+        }
+        mem_write32(ctx, tmp+i, v);
+    }
+    Context c = *ctx;
+    uint32_t fp[32] = {fov}, status = *ctx->fpscr;
+    c.vfp = fp; c.fpscr = &status; c.budget = 1000000; c.exclusive = 0;
+    c.r[0] = copy; c.r[1] = tmp+0x88; c.r[2] = tmp+0x80; c.r[3] = tmp+0xdc;
+    c.r[13] = tmp; c.r[14] = 0x0010E704u; c.r[15] = 0x004548F4u;
+    visual.sampling = 3;
+    int ok = proc(&c) == 0x0010E704u && !c.exit && c.r[13] == tmp && c.r[0] == 1;
+    visual.sampling = 0;
+    if (!ok) return;
+    for (unsigned i=0; i<12; ++i) visual.script.matrix[i] = mem_read32(ctx,tmp+0x88+4*i);
+    visual.script.distance = mem_read32(ctx,tmp+0xdc);
+    visual.script.fov = mem_read32(ctx,tmp+0x80);
+    visual.script.pending = sp;
+    visual.script.base = base;
+}
+
+// Swap only the camera outputs. Retain the exact committed endpoint for
+// the next draw, including FOV and target distance.
+void victor_script_commit(Context *ctx, uint32_t output, uint32_t sp) {
+    if (!victor_active(ctx) || visual.output != output || !sp || visual.script.pending != sp) return;
+    for (unsigned i=0; i<14; ++i) {
+        uint32_t addr = sp + (i < 12 ? 0x88+4*i : i == 12 ? 0xdc : 0x80);
+        uint32_t *slot = i < 12 ? &visual.script.matrix[i] :
+                         i == 12 ? &visual.script.distance : &visual.script.fov;
+        uint32_t end = mem_read32(ctx, addr);
+        mem_write32(ctx, addr, *slot);
+        *slot = end;
+    }
+    visual.script.pending = 0;
+    visual.script.active = output;
+}
+
+static int victor_script_end(Context *ctx, uint32_t sp) {
+    uint32_t p = visual.script.active, base = visual.script.base;
+    if (p != visual.view || p != visual.output || !victor_live(ctx,p,0xb0) ||
+        mem_read32(ctx,p+0x94) != visual.lens || mem_read32(ctx,p+0x9c) != visual.scene ||
+        mem_read32(ctx,base+0x382c) != 0x004548F4u) return 1;
+    Context c = *ctx;
+    uint32_t fp[32] = {visual.script.distance}, status = *ctx->fpscr;
+    c.vfp = fp; c.fpscr = &status; c.budget = 1000000; c.exclusive = 0;
+    sp -= 48;
+    c.r[13] = sp;
+    for (unsigned i=0; i<12; ++i) mem_write32(ctx,sp+4*i,visual.script.matrix[i]);
+    if (victor_publish(&c,base+0x807b8,p,sp) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+    fp[0] = visual.script.fov;
+    if (victor_publish(&c,mem_read32(ctx,base+0x9dc),p,0) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+    return victor_publish(&c,0x003609A8u,p,1) == 0x0010E704u && !c.exit && c.r[13] == sp;
+}
+
+// The Vaniville walker has 28 joints and two contact chains. The player
+// uses a different rig and movement slot. Leave unverified rigs alone.
+static int victor_walker(Context *ctx, uint32_t actor) {
+    return victor_live(ctx, actor, 0x1a0) &&
+        (mem_read32(ctx, actor+0x4c) & 0xffff) == 0x021cu &&
+        !(mem_read32(ctx, actor+0x144) & 0x400u);
+}
+
+// A patrol command may set the opposite facing in one tick, without
+// a timed turn. Read the previous heading before 003A9154 replaces it.
+// Only use it on a continuous seven-tick tile walk from the same point.
+static float victor_pivot(Context *ctx, VictorWalk *w) {
+    const uint32_t r = w->route, a = w->actor;
+    uint32_t timer = mem_read32(ctx, r+0x904);
+    if ((timer & 65535) != 7 || (mem_read32(ctx,r+0x920) & 65535) ||
+        (mem_read32(ctx, r+0xc) & 255) == 255 || !victor_walker(ctx,a)) return 0;
+    w->rig = mem_read32(ctx,a+0x44);
+    if (!w->rig) return 0;
+    if (timer != 0x10007) {
+        for (unsigned j = 0; j < visual.previous_walks; ++j) {
+            const VictorWalk *p = &visual.walks[visual.bank ^ 1][j];
+            if (p->actor == a && p->route == r && p->rig == w->rig &&
+                p->timer + 0x10000 == timer) return p->pivot;
+        }
+        return 0;
+    }
+    if (mem_read32(ctx,a+0x188) != mem_read32(ctx,r+0x914) ||
+        mem_read32(ctx,a+0x190) != mem_read32(ctx,r+0x91c)) return 0;
+    float x = vfp_from_s(mem_read32(ctx,r+0x1c));
+    float z = vfp_from_s(mem_read32(ctx,r+0x24));
+    if (!((fabsf(x)==1.f && z==0.f) || (fabsf(z)==1.f && x==0.f))) return 0;
+    float pitch = fabsf(vfp_from_s(mem_read32(ctx,a+0x194)));
+    float yaw = vfp_from_s(mem_read32(ctx,a+0x198));
+    float roll = fabsf(vfp_from_s(mem_read32(ctx,a+0x19c)));
+    if (!(fabsf(pitch-roll)<0.001f && (pitch<0.001f || fabsf(pitch-3.141593f)<0.001f)
+          && fabsf(yaw)<1.571f)) return 0;
+    float sx = sinf(yaw), sz = cosf(yaw) * (pitch > 1.f ? -1.f : 1.f);
+    float dot = sx*x+sz*z, cross = sx*z-sz*x;
+    if (dot < -0.9999f) return 3.14159265f;
+    return fabsf(cross)>0.9999f ? copysignf(1.57079633f,cross) : 0;
+}
+
+// Rotate the pose input at 30 degrees per draw. The route, actor facing,
+// clip time and terrain solver retain their normal gameplay values.
+static void victor_pivot_pose(Context *ctx, const VictorWalk *w, uint32_t rot, int extra) {
+    if (!w->pivot || !w->timer || w->rig != mem_read32(ctx,w->actor+0x44) ||
+        mem_read32(ctx,w->route+0x904) != w->timer) return;
+    unsigned phase = 2*(w->timer >> 16) - 1 + extra;
+    float left = fabsf(w->pivot) - phase*0.523598776f;
+    if (!(left > 0.0001f)) return;
+    float x = vfp_from_s(mem_read32(ctx,w->route+0x1c));
+    float z = vfp_from_s(mem_read32(ctx,w->route+0x24));
+    float yaw = vfp_from_s(mem_read32(ctx,rot+4));
+    float pitch = fabsf(vfp_from_s(mem_read32(ctx,rot)));
+    if (!(fabsf(sinf(yaw)-x)<0.001f &&
+          fabsf(cosf(yaw)*(pitch>1.f?-1.f:1.f)-z)<0.001f)) return;
+    mem_write32(ctx,rot,0);
+    mem_write32(ctx,rot+4,vfp_to_s(ctx,atan2f(x,z)+copysignf(left,w->pivot)));
+    mem_write32(ctx,rot+8,0);
+}
+
+// DllField+6325C resolves the movement record for this field actor.
+// +904 packs duration and elapsed steps. Only sample a committed straight
+// tile move whose start, destination and current world position agree.
+void victor_walk(Context *ctx, uint32_t route, uint32_t actor) {
+    if (!victor_active(ctx) || !victor_live(ctx, route, 0x924) ||
+        !victor_live(ctx, actor, 0x188)) return;
+    uint32_t state = mem_read32(ctx, route + 0x900);
+    if (state < 1 || state > 3) return;
+    unsigned i = 0;
+    while (i < visual.walk_count && visual.walks[visual.bank][i].actor != actor) ++i;
+    if (i == 32) return;
+    VictorWalk *w = &visual.walks[visual.bank][i];
+    if (i == visual.walk_count || w->route != route) {
+        *w = (VictorWalk){.route=route, .actor=actor};
+        if (state == 1 && !visual.demo) w->pivot = victor_pivot(ctx, w);
+    }
+    if (i == visual.walk_count) ++visual.walk_count;
+}
+
+static int victor_follow_position(Context *ctx, uint32_t position, unsigned index) {
+    VictorWalk *w = &visual.walks[visual.bank][index];
+    uint32_t r = w->route, walker = w->actor;
+    if (!victor_live(ctx, r, 0x920) || !victor_live(ctx, walker, 0x188) ||
+        mem_read32(ctx, r + 0x900) - 1u > 1u) return 0;
+    uint32_t timer = mem_read32(ctx, r + 0x904);
+    unsigned duration = timer & 0xffff, elapsed = timer >> 16;
+    if (duration < 2 || duration > 60 || !elapsed || elapsed > duration) return 0;
+
+    for (unsigned i = 0; i < 12; i += 4) {
+        uint32_t word = mem_read32(ctx, position + i);
+        if (word != mem_read32(ctx, r + 0x114 + i) ||
+            word != mem_read32(ctx, walker + 0x154 + i)) return 0;
+    }
+    // A completed tile can stay selected indefinitely. A held timer and
+    // endpoint must not insert the last half-step again on every draw.
+    w->timer = timer;
+    w->x = mem_read32(ctx, position);
+    w->z = mem_read32(ctx, position+8);
+    for (unsigned j = 0; j < visual.previous_walks; ++j) {
+        const VictorWalk *prev = &visual.walks[visual.bank ^ 1][j];
+        if (prev->actor == walker && prev->route == r && prev->timer == timer &&
+            prev->x == w->x && prev->z == w->z) return 0;
+    }
+    int changed = 0;
+    for (unsigned i = 0; i <= 8; i += 8) {
+        float start = vfp_from_s(mem_read32(ctx, r + 0x914 + i));
+        float end = 18.f * vfp_from_s(mem_read32(ctx, r + 0xc0 + i)) + 9.f;
+        float distance = end - start;
+        if (distance != 18.f && distance != -18.f) continue;
+        float step = distance / duration;
+        float error = vfp_from_s(mem_read32(ctx, position+i)) - (start + step * elapsed);
+        if (error > -0.001f && error < 0.001f) {
+            mem_write32(ctx, position+i, vfp_to_s(ctx, start + step * (elapsed - 0.5f)));
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+// The turn command overlays the tile command. +904 is angular distance
+// in radians, +920/+921 are elapsed and total ticks. The direction
+// vectors at +34 and +1c determine which way the game turned, even when
+// the Euler representation flips at a right angle. Only change the
+// evaluator's temporary copy, leaving the authoritative facing intact.
+static void victor_turn(Context *ctx, VictorWalk *walk, uint32_t rotation) {
+    uint32_t route = walk->route;
+    uint32_t clock = mem_read32(ctx, route+0x920);
+    unsigned duration = (clock >> 8) & 255, elapsed = clock & 255;
+    if (duration < 2 || duration > 60 || elapsed == 0 || elapsed > duration) return;
+    float angle = vfp_from_s(mem_read32(ctx, route+0x904));
+    if (!(angle > 0.0001f && angle <= 3.1416f)) return;
+    float ax = vfp_from_s(mem_read32(ctx, route+0x34));
+    float az = vfp_from_s(mem_read32(ctx, route+0x3c));
+    float bx = vfp_from_s(mem_read32(ctx, route+0x1c));
+    float bz = vfp_from_s(mem_read32(ctx, route+0x24));
+    float cross = az*bx - ax*bz;
+    float step = angle / duration;
+    if (elapsed == duration) {
+        // The game overwrites the prior direction when it completes a
+        // turn. Use the sign of the same command's penultimate tick once.
+        unsigned i = 0;
+        for (; i < visual.previous_walks; ++i) {
+            VictorWalk *prev = &visual.walks[visual.bank ^ 1][i];
+            if (prev->actor == walk->actor && prev->route == route &&
+                prev->turn + 1 == (clock & 65535) && fabsf(fabsf(prev->turn_step)-step) < 0.0001f) {
+                cross = prev->turn_step;
+                break;
+            }
+        }
+        if (i == visual.previous_walks) return;
+    } else {
+        if (!(fabsf(cross) > 0.0001f && fabsf(cross) <= 1.001f &&
+              fabsf(ax*bx + az*bz - cosf(step)) < 0.001f)) return;
+        walk->turn = clock & 65535;
+        walk->turn_step = cross > 0 ? step : -step;
+        // A script can pause with the same turn command still selected.
+        // Keep the endpoint until the turn clock actually advances.
+        for (unsigned j = 0; j < visual.previous_walks; ++j) {
+            const VictorWalk *prev = &visual.walks[visual.bank ^ 1][j];
+            if (prev->actor == walk->actor && prev->route == route &&
+                prev->turn == walk->turn && prev->turn_step == walk->turn_step) return;
+        }
+    }
+    float x = fabsf(vfp_from_s(mem_read32(ctx, rotation)));
+    float z = fabsf(vfp_from_s(mem_read32(ctx, rotation+8)));
+    if (!(x < 0.001f && z < 0.001f)) {
+        if (!(fabsf(x-3.141593f) < 0.001f && fabsf(z-3.141593f) < 0.001f)) return;
+        step = -step;
+    }
+    float y = vfp_from_s(mem_read32(ctx, rotation+4));
+    mem_write32(ctx, rotation+4, vfp_to_s(ctx, y - (cross > 0 ? step : -step)*0.5f));
+}
+
+// 00382614 samples a node's own animation. The field advances its
+// clock later in the same tick at 0036B15C. Record the actual evaluator
+// arguments so an extra draw can consume part of that committed advance.
+void victor_effect(Context *ctx, uint32_t curve, uint32_t object, uint32_t binding, uint32_t time) {
+    if (!victor_active(ctx) || visual.demo || visual.effect_count == 32) return;
+    uint32_t slot = binding-8, node = object-0x38;
+    if (!victor_live(ctx,slot,0x3c) || !victor_live(ctx,node,0x17c) ||
+        mem_read32(ctx,slot) != 0x0059B1B0u || mem_read32(ctx,slot+0x10) != node ||
+        mem_read32(ctx,slot+0x2c) != time || mem_read32(ctx,slot+0x30) != 0x3f800000u) return;
+    // A single rigid transform track owns this node. Never replace
+    // a character skin, a compound effect or a hand attachment.
+    if (mem_read32(ctx,node) != 0x0059E724u || mem_read32(ctx,node+0x40) != 1 ||
+        mem_read32(ctx,node+0x178) != 1) return;
+    uint32_t resource = mem_read32(ctx,slot+0x1c);
+    if (!victor_live(ctx,resource,16) || mem_read32(ctx,resource+12) != curve) return;
+    unsigned i = 0;
+    while (i < visual.effect_count && visual.effects[i].slot != slot) ++i;
+    if (i == visual.effect_count) ++visual.effect_count;
+    visual.effects[i].curve = curve;
+    visual.effects[i].node = node;
+    visual.effects[i].slot = slot;
+    visual.effects[i].resource = resource;
+    visual.effects[i].map = mem_read32(ctx,binding);
+    visual.effects[i].time = time;
+}
+
+static int victor_effects(Context *ctx, uint32_t sp) {
+    Context c = *ctx;
+    uint32_t fp[32] = {0}, status = *ctx->fpscr;
+    c.vfp = fp; c.fpscr = &status; c.budget = 1000000; c.exclusive = 0; c.r[13] = sp;
+    for (unsigned i=0; i<visual.effect_count; ++i) {
+        uint32_t p = visual.effects[i].slot, node = visual.effects[i].node;
+        uint32_t resource = visual.effects[i].resource, curve = visual.effects[i].curve;
+        if (!victor_live(ctx,p,0x3c) || !victor_live(ctx,node,0x17c) ||
+            mem_read32(ctx,node+0x178) != 1 || mem_read32(ctx,node) != 0x0059E724u || mem_read32(ctx,node+0x40) != 1 ||
+            !victor_live(ctx,resource,16) || mem_read32(ctx,resource+12) != curve ||
+            mem_read32(ctx,p+0x1c) != resource || mem_read32(ctx,p) != 0x0059B1B0u ||
+            mem_read32(ctx,p+8) != visual.effects[i].map || mem_read32(ctx,p+0x10) != node) continue;
+        float before = vfp_from_s(visual.effects[i].time);
+        float after = vfp_from_s(mem_read32(ctx,p+0x2c));
+        if (!(before >= 0 && after-before == 1.f)) continue;
+        fp[0] = vfp_to_s(ctx,before+0.5f);
+        if (victor_invoke(&c,0x00532DC4u,curve,node+0x38,p+8) != 0x0010E704u ||
+            c.exit || c.r[13] != sp) return 0;
+        if (victor_publish(&c,0x003095F4u,node,0) != 0x0010E704u ||
+            c.exit || c.r[13] != sp) return 0;
+    }
+    return 1;
+}
+
+// 003A8FD0 copies the actor's world position into the evaluator stack.
+// Only adjust that copy, after the logic pose cache has been updated.
+void victor_actor_position(Context *ctx, uint32_t actor, uint32_t position) {
+    int extra = visual.sampling == 1 && visual.tls == ctx->tls;
+    if (!extra && !victor_active(ctx)) return;
+    for (unsigned i = 0; i < visual.walk_count; ++i) {
+        VictorWalk *w = &visual.walks[visual.bank][i];
+        if (actor != w->actor || !victor_live(ctx, w->route, 0x924)) continue;
+        if (extra || victor_follow_position(ctx, position, i))
+            victor_pivot_pose(ctx, w, position+12, extra);
+        else
+            victor_turn(ctx, w, position+12);
+        return;
+    }
+}
+
+// The regular solve uses the committed half-step. Restore the actual
+// target before returning so the second solve and logic see the endpoint.
+void victor_solve(Context *ctx, uint32_t owner, int begin) {
+    if (!begin && owner && owner == visual.solving && visual.tls == ctx->tls) {
+        if (mem_read32(ctx, owner + 0x64) == visual.target)
+            for (unsigned i = 0; i < 3; ++i)
+                mem_write32(ctx, owner + 0x6c + 4*i, visual.target_xyz[i]);
+        visual.solving = 0;
+    } else if (begin && victor_active(ctx) && visual.camera.owner == owner &&
+               visual.walk_count && !visual.solving && mem_read32(ctx, owner+0x64) == visual.target) {
+        for (unsigned i = 0; i < 3; ++i)
+            visual.target_xyz[i] = mem_read32(ctx, owner + 0x6c + 4*i);
+        for (unsigned i = 0; i < visual.walk_count; ++i)
+            if (victor_follow_position(ctx, owner + 0x6c, i)) { visual.solving = owner; break; }
+    }
+}
+
+static int victor_attached(Context *ctx, VictorModel pair) {
+    return pair.skeleton && victor_model_matches(ctx, pair.model, pair.actor, pair.entry) &&
+           mem_read32(ctx, pair.model) == pair.type &&
+           mem_read32(ctx, pair.model + 0x6c) == pair.skeleton;
+}
+
+// DllField+DACF0 attaches a separate scene node to RHand. Its normal
+// update also performs setup. On a visual pass reuse the bound joint
+// and run only the game's node evaluator with its fresh world matrix.
+void victor_hand(Context *ctx, uint32_t link, uint32_t matrix) {
+    if (!victor_active(ctx) || visual.hand_count == 8 || !victor_live(ctx, link, 8) ||
+        !victor_live(ctx, matrix, 48) || mem_read32(ctx, link + 4) != matrix - 0x30) return;
+    uint32_t node = mem_read32(ctx, link);
+    if (!victor_live(ctx, node, 0x148)) return;
+    uint32_t type = mem_read32(ctx, node);
+    if (type < 0x100000 || type >= 0x800000 || mem_read32(ctx, type + 0x38) != 0x003095F4u) return;
+    for (unsigned i = 0; i < visual.hand_count; ++i)
+        if (visual.hands[i].link == link) return;
+    unsigned i = visual.hand_count++;
+    visual.hands[i].link = link;
+    visual.hands[i].node = node;
+    visual.hands[i].matrix = matrix;
+    visual.hands[i].type = type;
+}
+
+uint32_t victor_hand_matrix(uint32_t node, uint32_t original) {
+    return visual.hand_node && visual.hand_node == node ? visual.hand_pose : original;
+}
+
+static int victor_publish_hands(Context *call, uint32_t sp, uint32_t actor) {
+    if (!visual.hand_count) return 1;
+    uint32_t joints = mem_read32(call, actor + 0x44);
+    uint32_t count = mem_read32(call, actor + 0x4c) & 0xff;
+    uint32_t stride = mem_read32(call, actor + 0x50) & 0xffff;
+    if (!joints || stride < 0x60) return 1;
+    for (unsigned i = 0; i < visual.hand_count; ++i) {
+        uint32_t link = visual.hands[i].link, node = visual.hands[i].node;
+        uint32_t matrix = visual.hands[i].matrix;
+        uint32_t delta = matrix - 0x30 - joints;
+        if (delta % stride || delta / stride >= count ||
+            !victor_live(call, link, 8) || mem_read32(call, link) != node ||
+            mem_read32(call, link + 4) != matrix - 0x30 || !victor_live(call, matrix, 48) ||
+            !victor_live(call, node, 0x148) || mem_read32(call, node) != visual.hands[i].type) continue;
+        visual.hand_node = node;
+        visual.hand_pose = matrix;
+        uint32_t result = victor_publish(call, 0x003095F4u, node, 0);
+        visual.hand_node = 0;
+        if (result != 0x0010E704u || call->exit || call->r[13] != sp) return 0;
+    }
+    return 1;
+}
+
+// The field reads joint #1 for the two body shadows and holds separate
+// joint pointers for the feet. Retain floor height and shadow scale.
+void victor_shadow(Context *ctx, uint32_t owner, uint32_t joint, uint32_t feet) {
+    if (!victor_active(ctx) || !victor_live(ctx, joint, 0x60) ||
+        !victor_live(ctx, owner, feet ? 0x18 : 0x210)) return;
+    for (unsigned j = 0; j < (feet ? 1u : 2u) && visual.shadow_count < 32; ++j) {
+        uint32_t slot = owner + (feet ? 8 : 0x208 + 4*j);
+        uint32_t node = mem_read32(ctx, slot);
+        if (!victor_live(ctx, node, 0x148)) continue;
+        unsigned i = visual.shadow_count++;
+        visual.shadows[i].node = node;
+        visual.shadows[i].slot = slot;
+        visual.shadows[i].type = mem_read32(ctx, node);
+        visual.shadows[i].joint = joint;
+        visual.shadows[i].actor = feet ? 0 : owner;
+        visual.shadows[i].foot_actor = feet;
+        visual.shadows[i].ready = 0;
+    }
+}
+
+static void victor_shadow_pose(Context *ctx, uint32_t actor) {
+    uint32_t joints = mem_read32(ctx, actor + 0x44);
+    unsigned count = mem_read32(ctx, actor + 0x4c) & 255;
+    unsigned stride = mem_read32(ctx, actor + 0x50) & 65535;
+    if (!joints || stride < 0x60) return;
+    for (unsigned i = 0; i < visual.shadow_count; ++i) {
+        uint32_t delta = visual.shadows[i].joint - joints;
+        if (delta % stride || delta / stride >= count) continue;
+        if (visual.shadows[i].actor && visual.shadows[i].actor != actor) continue;
+        visual.shadows[i].ready = 1;
+    }
+}
+
+// DllField+E0774 projects the first joint axis onto the ground. When
+// a foot tips through vertical on a stair that projection reverses.
+// Use the perpendicular of the lateral axis for the same heading on
+// both passes. Only change the submitted, level foot-shadow matrix.
+static void victor_foot_axis(Context *ctx, uint32_t joint, uint32_t matrix) {
+    float c = vfp_from_s(mem_read32(ctx,joint+0x34));
+    float s = -vfp_from_s(mem_read32(ctx,joint+0x54));
+    float len2 = c*c+s*s;
+    float m = vfp_from_s(mem_read32(ctx,matrix));
+    float n = vfp_from_s(mem_read32(ctx,matrix+8));
+    float scale2 = m*m+n*n;
+    if (!(len2 > 0.25f && len2 < 2.f && scale2 > 0.f && scale2 < 16.f &&
+          fabsf(vfp_from_s(mem_read32(ctx,matrix+32))+n) < 0.001f &&
+          fabsf(vfp_from_s(mem_read32(ctx,matrix+40))-m) < 0.001f)) return;
+    float scale = sqrtf(scale2/len2);
+    mem_write32(ctx,matrix,vfp_to_s(ctx,c*scale));
+    mem_write32(ctx,matrix+8,vfp_to_s(ctx,s*scale));
+    mem_write32(ctx,matrix+32,vfp_to_s(ctx,-s*scale));
+    mem_write32(ctx,matrix+40,vfp_to_s(ctx,c*scale));
+}
+
+void victor_rigid(Context *ctx, uint32_t object, uint32_t matrix) {
+    int extra = visual.last != visual.start;
+    if (!visual.shadow_count || !victor_active(ctx) ||
+        visual.last != victor_now(ctx) || !victor_live(ctx, matrix, 48)) return;
+    for (unsigned i = 0; i < visual.shadow_count; ++i) {
+        uint32_t node = visual.shadows[i].node, slot = visual.shadows[i].slot;
+        uint32_t joint = visual.shadows[i].joint;
+        if (object != node + 0x38 ||
+            !victor_live(ctx, node, 0x148) || mem_read32(ctx, node) != visual.shadows[i].type ||
+            !victor_live(ctx, slot, 16) || mem_read32(ctx, slot) != node ||
+            (!visual.shadows[i].actor && mem_read32(ctx, slot + 12) != joint) ||
+            !victor_live(ctx, joint, 0x60)) continue;
+        // Keep the same axis when a walk clip stops. DllField+E0688
+        // still supplies the owner of the idle foot joints.
+        uint32_t a = visual.shadows[i].foot_actor;
+        if (a && !visual.demo && victor_walker(ctx, a)) {
+            uint32_t joints = mem_read32(ctx,a+0x44), stride = mem_read32(ctx,a+0x50)&65535;
+            if (joints && stride >= 0x60 && (joint-joints)%stride == 0 &&
+                (joint-joints)/stride < 28) victor_foot_axis(ctx,joint,matrix);
+        }
+        if (!extra || !visual.shadows[i].ready) break;
+        mem_write32(ctx, matrix + 12, mem_read32(ctx, joint + 0x3c));
+        mem_write32(ctx, matrix + 44, mem_read32(ctx, joint + 0x5c));
+        break;
+    }
+}
+
+// Standalone cast members bypass both field-model publishers. Record the
+// actual one- or two-skin invocation, including its secondary mesh.
+void victor_skin(Context *ctx, uint32_t actor, uint32_t arg, uint32_t second, uint32_t entry) {
+    if (!victor_active(ctx) || visual.skin_count == 32 ||
+        !victor_live(ctx, actor, 0x188)) return;
+    uint32_t node = mem_read32(ctx, actor + 0x88);
+    if (!victor_live(ctx, node, 4) || (second && !victor_live(ctx, second, 4))) return;
+    unsigned i = visual.skin_count++;
+    visual.skins[i].actor = actor;
+    visual.skins[i].binding = mem_read32(ctx, actor + 0x44);
+    visual.skins[i].arg = arg;
+    visual.skins[i].node = node;
+    visual.skins[i].type = mem_read32(ctx, node);
+    visual.skins[i].second = second;
+    visual.skins[i].second_type = second ? mem_read32(ctx, second) : 0;
+    visual.skins[i].entry = entry;
+}
+
+static int victor_publish_skin(Context *call, uint32_t sp, uint32_t actor) {
+    for (unsigned i = 0; i < visual.skin_count; ++i) {
+        uint32_t node = visual.skins[i].node, second = visual.skins[i].second;
+        if (visual.skins[i].actor != actor || !victor_live(call, actor, 0x188) ||
+            mem_read32(call, actor + 0x44) != visual.skins[i].binding ||
+            mem_read32(call, actor+0x88) != node ||
+            !victor_live(call, node, 4) || mem_read32(call, node) != visual.skins[i].type ||
+            (second && (!victor_live(call, second, 4) ||
+                        mem_read32(call, second) != visual.skins[i].second_type))) continue;
+        uint32_t entry = visual.skins[i].entry;
+        if (victor_invoke(call, entry, actor, visual.skins[i].arg, second) != 0x0010E704u ||
+            call->exit || call->r[13] != sp) return 0;
+        victor_shadow_pose(call, actor);
+    }
+    return 1;
+}
+
+static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) {
+    uint32_t p = t.owner;
+    if (!victor_live(ctx, p, 0x188)) return 1;
+    if (camera) {
+        if (visual.view != visual.output || mem_read32(ctx, p) || mem_read32(ctx, p + 0x64) != visual.target ||
+            !victor_live(ctx, visual.output, 0xb0) ||
+            mem_read32(ctx, visual.output + 0x94) != visual.lens ||
+            mem_read32(ctx, visual.output + 0x9c) != visual.scene || !victor_live(ctx, visual.world, 0xb10) ||
+            !victor_live(ctx, visual.target, 4) || mem_read32(ctx, visual.target) != t.type ||
+            mem_read32(ctx, visual.world + 0x14) != t.binding) return 1;
+    } else {
+        float rate = vfp_from_s(mem_read32(ctx, p + 0x24));
+        if (mem_read32(ctx, p) != t.type || mem_read32(ctx, p + 0x44) != t.binding ||
+            !(rate > 0.f && rate <= 2.f)) return 1;
+        // Leave clip completion, including callbacks, to a logic tick.
+        if (t.entry == 0x003A8E18u && (mem_read32(ctx, p + 0x144) & 0x20) &&
+            vfp_from_s(mem_read32(ctx, p + 0x18)) + rate >=
+            vfp_from_s(mem_read32(ctx, p + 0x20))) return 1;
+    }
+    Code proc = ctx->host->lookup(ctx, t.entry);
+    if (!proc) return 0;
+    // A nested AOT call uses the unused stack below the current SP. Preserve
+    // the caller's flags, registers and scheduling budget.
+    Context call = *ctx;
+    uint32_t fp[32] = {0}, status = *ctx->fpscr;
+    call.vfp = fp;
+    call.fpscr = &status;
+    call.budget = 1000000;
+    call.exclusive = 0;
+    call.r[0] = p;
+    call.r[1] = camera ? visual.output : 0;
+    call.r[2] = camera ? visual.world : 0;
+    call.r[3] = camera ? visual.target : 0;
+    call.r[13] = sp;
+    call.r[14] = 0x0010E704u;
+    call.r[15] = t.entry;
+    fp[0] = camera ? 0x3D088889u : 0;
+    visual.eye = 0;
+    visual.sampling = camera ? 2 : 1;
+    uint32_t result = proc(&call);
+    if (camera && result == 0x0010E704u && !call.exit && call.r[13] == sp) {
+        result = victor_publish(&call, 0x003609A8u, visual.view, 1);
+    }
+    if (!camera && result == 0x0010E704u && !call.exit && call.r[13] == sp) {
+        int attached = 0;
+        for (unsigned i = 0; i < visual.models; ++i) {
+            VictorModel pair = visual.bindings[i];
+            if (pair.actor != p || !victor_attached(ctx, pair)) continue;
+            attached = 1;
+            result = victor_publish(&call, pair.entry, pair.model, p);
+            if (result == 0x0010E704u && !call.exit && call.r[13] == sp &&
+                !victor_publish_hands(&call, sp, p)) result = 0;
+            if (result == 0x0010E704u) victor_shadow_pose(ctx, p);
+            break;
+        }
+        if (!attached && t.entry == 0x003A8E18u && !victor_publish_skin(&call, sp, p)) result = 0;
+    }
+    visual.sampling = 0;
+    return result == 0x0010E704u && !call.exit && call.r[13] == sp;
+}
+
+// Cameras without explicit lens seeks can use an automatically advancing
+// track. Follow the same bindings as 37C92C -> 363C08 -> 38945C. The
+// graph consumes +38 and clears +58. The previous time is already in +3c.
+static uint32_t victor_lens_clock(Context *ctx, uint32_t lens) {
+    if (!victor_live(ctx, lens, 0x90)) return 0;
+    uint32_t slots = mem_read32(ctx, lens+0x8c);
+    if (!victor_live(ctx, slots, 16) || !mem_read32(ctx,slots+8)) return 0;
+    uint32_t slot = mem_read32(ctx,slots+12);
+    if (!victor_live(ctx,slot,20) || (mem_read32(ctx,slot+4) >> 16) != 1) return 0;
+    uint32_t group = mem_read32(ctx,slot+16);
+    if (!victor_live(ctx,group,0x2c) || mem_read32(ctx,group) != 0x0059B128u ||
+        mem_read32(ctx,group+0x24) != 1) return 0;
+    uint32_t binding = mem_read32(ctx,group+0x28);
+    if (!victor_live(ctx,binding,12)) return 0;
+    uint32_t child = mem_read32(ctx,binding+8);
+    if (!victor_live(ctx,child,0x34) || mem_read32(ctx,child) != 0x0059B7DCu ||
+        ((mem_read32(ctx,child+0x1c) >> 8) & 255) != 2) return 0;
+    uint32_t track = mem_read32(ctx,child+0x30);
+    return victor_live(ctx,track,0x5c) ? track : 0;
+}
+
+// Sample original assets at a fractional timeline position. Script start,
+// end, sound and dialogue commands are deliberately never dispatched here.
+static int victor_sequence(Context *ctx, uint32_t sp) {
+    unsigned b = visual.bank;
+    if (!visual.used[b] || !victor_live(ctx, visual.graph, 0x40) ||
+        !victor_live(ctx, visual.lens_owner, 0xb0) ||
+        mem_read32(ctx, visual.graph) != visual.graph_type ||
+        mem_read32(ctx, visual.lens_owner) != visual.lens_type) return 1;
+    if (visual.cast && (!victor_live(ctx, visual.cast, 8) ||
+        mem_read32(ctx, visual.cast + 4) != visual.first_actor)) return 1;
+    int changed = 0, explicit_lens = 0;
+    uint32_t fp[32] = {0}, status = *ctx->fpscr;
+    Context c = *ctx;
+    c.vfp = fp;
+    c.fpscr = &status;
+    c.r[13] = sp;
+    c.exclusive = 0;
+    c.budget = 1000000;
+    // DllFieldDemo seeks scene models and actor clips independently.
+    // Seek the lens last so that the graph sees a single timeline time.
+    const uint32_t order[] = {0x00451704u, 0x00397CF0u, 0x0037C92Cu};
+    int demo = visual.demo && VICTOR_FIELD_DEMO && visual.models;
+    for (unsigned pass = demo ? 0 : 2; pass < 3; ++pass) {
+        for (unsigned i = 0; i < visual.used[b]; ++i) {
+            const VictorKey *k = &visual.keys[b][i];
+            uint32_t p = k->owner;
+            if (pass == 2 && k->entry == order[2] && p == visual.lens_owner) explicit_lens = 1;
+            if (!k->split || k->entry != order[pass] || !victor_live(ctx, p, 0x188) ||
+                mem_read32(ctx, p) != k->type) continue;
+            if (pass == 0 && (mem_read32(ctx, p + 0x168) != k->binding ||
+                k->arg >= mem_read32(ctx, p + 0x178))) continue;
+            if (pass == 1) {
+                if (mem_read32(ctx, p + 0x24) ||
+                    !(k->frame < vfp_from_s(mem_read32(ctx, p + 0x20)))) continue;
+                unsigned j = 0;
+                for (; j < visual.models; ++j)
+                    if (visual.bindings[j].actor == p && victor_attached(ctx, visual.bindings[j])) break;
+                if (j == visual.models) continue;
+            }
+            if (pass == 2 && p != visual.lens_owner) continue;
+            float frame = k->frame;
+            memcpy(fp, &frame, sizeof(frame));
+            if (victor_publish(&c, k->entry, p, k->arg) != 0x0010E704u || c.exit || c.r[13] != sp) return 0;
+            changed = 1;
+            if (pass == 0) visual.model_seek = 1;
+            if (pass == 1 && (victor_publish(&c, 0x003A8E18u, p, 0) != 0x0010E704u ||
+                c.exit || c.r[13] != sp)) return 0;
+        }
+    }
+    uint32_t clock = visual.demo && !explicit_lens ? victor_lens_clock(ctx,visual.lens_owner) : 0;
+    uint32_t end = 0, flags = 0;
+    if (clock) {
+        end = mem_read32(ctx,clock+0x38);
+        flags = mem_read32(ctx,clock+0x58);
+        float next = vfp_from_s(end), old = vfp_from_s(mem_read32(ctx,clock+0x3c));
+        if (old >= 0 && next > old && next-old <= 2.f && (flags & 255) == 1) {
+            mem_write32(ctx,clock+0x38,vfp_to_s(ctx,old + (next-old)*0.5f));
+            changed = 1;
+        } else clock = 0;
+    }
+    if (!changed) return 1;
+    int ok = victor_publish(&c, 0x0037C014u, visual.graph, 0) == 0x0010E704u && !c.exit && c.r[13] == sp;
+    if (clock) {
+        mem_write32(ctx,clock+0x38,end);
+        mem_write32(ctx,clock+0x58,flags);
+    }
+    if (!ok) return 0;
+    // The graph rebuilds local model matrices. Restore the attached
+    // skeletons in world space afterwards, including stationary actors.
+    if (demo) {
+        for (unsigned i = 0; i < visual.models; ++i) {
+            VictorModel pair = visual.bindings[i];
+            if (!victor_attached(ctx, pair)) continue;
+            if (victor_publish(&c, pair.entry, pair.model, pair.actor) != 0x0010E704u ||
+                c.exit || c.r[13] != sp) return 0;
+        }
+        // A field NPC can publish directly into its own skin node without
+        // either of the clothing/model wrappers above.
+        for (unsigned i = 0; i < visual.skin_count; ++i) {
+            uint32_t actor = visual.skins[i].actor;
+            unsigned j = 0;
+            while (j < visual.models && visual.bindings[j].actor != actor) ++j;
+            if (j < visual.models) continue;
+            for (j = 0; j < i && visual.skins[j].actor != actor; ++j) {}
+            if (j == i && !victor_publish_skin(&c, sp, actor)) return 0;
+        }
+    }
+    visual.published = victor_publish(&c, 0x003609A8u, visual.lens_owner, 1) == 0x0010E704u &&
+                       !c.exit && c.r[13] == sp;
+    return visual.published;
+}
+
+void victor_render(Context *ctx, uint32_t sp) {
+    if (!victor_active(ctx) || sp < 8192 || (sp & 7) ||
+        !ctx->write_pages[(sp-1) >> 12] || !ctx->write_pages[(sp-4096) >> 12] ||
+        !ctx->write_pages[(sp-8192) >> 12]) return;
+    uint64_t now = victor_now(ctx);
+    if (now <= visual.last || visual.last != visual.start ||
+        now - visual.start > 268111856ull / 12 || (mem_read32(ctx, 0x01F00110u) & 1u)) return;
+    visual.last = now;
+    for (unsigned i = 0; i < visual.count; ++i)
+        if (!victor_sample(ctx, sp, visual.tracks[i], 0)) { visual.epoch = 0; return; }
+    if (visual.effect_count) {
+        visual.sampling = 1;
+        int ok = victor_effects(ctx, sp);
+        visual.sampling = 0;
+        if (!ok) { visual.epoch = 0; return; }
+    }
+    if (visual.used[visual.bank]) {
+        visual.sampling = 1;
+        int ok = victor_sequence(ctx, sp);
+        visual.sampling = 0;
+        if (!ok) { visual.epoch = 0; return; }
+    }
+    if (visual.script.active) {
+        visual.sampling = 2;
+        visual.published = victor_script_end(ctx, sp);
+        visual.sampling = 0;
+        if (!visual.published) visual.epoch = 0;
+    }
+    if (visual.camera.owner && !victor_sample(ctx, sp, visual.camera, 1)) visual.epoch = 0;
+}
+#endif

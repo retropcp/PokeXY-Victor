@@ -1,0 +1,31 @@
+Match frame to the number printed in the game overlay. The dump ends on the last
+completed emulator step before F7. Rows include skipped steps. Menus and pauses
+do not advance the step number, so intervals can include time spent paused.
+
+frames.csv
+Host times in microseconds use the first saved step as zero. present_at is
+the start of the presentation call. A submitted frame means the presenter
+returned success. The display can still drop or repeat it. The GPU busy counter
+is the runtime's reported duration. Deltas are blank without a previous value.
+dt_ms is the simulation delta. The guest clock uses 268111856 cycles per second.
+Mask bit 0 schedules logic, bit 1 schedules a draw. Compare logic_due with
+the observed logic and secondary calls in evaluators.csv. Swaps count top-screen
+buffer changes. Buttons are the emulated pad mask in hex. Touch -1 means up.
+Blank native fields mean that the loaded code has no compatible trace export.
+
+transforms.csv
+Object and source are hexadecimal guest addresses. Compare the same object and
+kind within the same module epoch. Each row holds the first 3x4 matrix sampled
+for that object on that step. Calls counts all visits, including repeated draws.
+View and world are the renderer's camera and model matrices. Skin and rigid
+are the first submitted joints of each palette branch, not necessarily the root.
+To check for flicker compare frames N-1, N and N+1 while the camera is steady.
+A large jump on N which reverses on N+1 can identify alternating poses.
+
+evaluators.csv
+Clip value and step give the incoming frame and the scaled advancement. Cue
+and lens values give absolute timeline positions. Follow step is in seconds.
+Logic, secondary, override and model rows count observed calls. Extra pass
+is 1 for a visual-only evaluation. Native records are limited to 384 unique
+kind/object pairs per step. Check dropped_records before inferring missing work.
+No screenshots, audio, desktop keys, save data or full memory dumps are stored.
