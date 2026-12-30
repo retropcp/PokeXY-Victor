@@ -1,0 +1,328 @@
+Pokemon X/Y 30 Hz vs 60 Hz Gameplay Verification Findings
+Date: 2026-12-30
+Workspace: c:\Users\Admin\Apps\Projects\PokeXY-Victor
+
+======================================================================
+1. GIT STATUS & BUILD PROVENANCE
+======================================================================
+Branch: dev-main
+HEAD: 81a6ac163867720b1fd2405e7c941e358c1b7c09
+      "Ship a compact Windows Zig bundle for native builds and on-demand compilation"
+Remote parity: dev-main...origin/dev-main = 0 ahead / 0 behind (already up-to-date; no push needed).
+
+Pre-existing uncommitted files (preserved, not committed/pushed):
+  - .gitignore (adds PokeXY-Victor-built)
+  - PERFORMANCE.md (untracked)
+  - tools/profile_frames.py (untracked)
+  - Baseline hair/female-shadow edits in src/native/scene.h, src/native/scene.rs, tools/test-motion.c
+
+Modified files for the fixes in this session (uncommitted):
+  - src/native/scene.h (added victor_hair_save, updated victor_hair_pose, added victor_note_wrap and victor_wrap_before_advance, TLS fields)
+  - src/native/scene.rs (added HOOKS[56] at 003A7768 and HOOKS[57] at 003A9190, plus victor_note_wrap call inside ADVANCE hook; indices 0..55 unchanged)
+  - tools/test-motion.c (added read_pages stub, extended test_hair_pose, added test_loop_wrap_defer)
+
+DLL versions observed:
+  - PokeXY-Victor-built/extracted/0004000000055D00.dll (713,200,128 bytes, Dec 28 21:37)
+    Older than X-v15-hair-opt.dll. NOT overwritten in this session.
+  - target/native/X-v15-hair-opt.dll (714,351,104 bytes, Dec 28 21:59)
+    Baseline tested before fixes (had 003A78D4 hair hook, stripped symbols).
+  - target/native/X-v15-fixed.dll (714,723,328 bytes, Dec 30 08:14)
+    Newly built test DLL with both fixes + end > 1.f hold-clip guard.
+    Rebuilt via scratch/build_fixed_dll.py (rebuilds target/native/gen-fixed.exe, regenerates 24 patched C files, compiles code003.c at -O2 and others at -O0, links with cached target/v15/quick/ objects in 12.6s).
+  NOTE: Rebuild/copy X-v15-fixed.dll into PokeXY-Victor-built/extracted/0004000000055D00.dll
+  (or rebuild the launcher package) before testing the fixes in the packaged GUI build.
+
+======================================================================
+2. VERIFICATION METHODOLOGY
+======================================================================
+- Headless frame-accurate paired captures via target/latest/target/debug/zakuro.exe
+  comparing VICTOR_TEST_HZ=30 (N frames) vs VICTOR_TEST_HZ=60 (2N frames) from the
+  same saved starting state and replay input file.
+- Per-frame CSV diagnostics (frames.csv, evaluators.csv, transforms.csv) plus exact
+  consecutive-frame PNG captures (without mid-run state reload) and RGB diff heatmaps.
+- Unit tests:
+    * rustc --test src\native\scene.rs -> 2 passed, 0 failed.
+    * tools/test-motion.c (compiled with PokeXY-Victor-built/zig/zig.exe cc -c
+      -fno-sanitize=undefined, linked as DLL via lld-link, invoked via ctypes)
+      -> main() returned: 0 (includes extended test_hair_pose and test_loop_wrap_defer).
+- Note on 2 game instances: Headless paired 30 Hz vs 60 Hz captures were used instead
+  of 2 interactive GUI windows so every frame (logic_due=1 vs extra draw logic_due=0)
+  could be diffed deterministically at 1x real elapsed clock time.
+
+======================================================================
+3. BASELINE LIVE FRAME DUMPS (tools/profile_frames.py)
+======================================================================
+Command: python tools\profile_frames.py PokeXY-Victor-built\frame-dumps
+
+- frames-1798474286209-10498.zip (frames 9899-10498, old DLL):
+    Game step med/p95/p99/max: 7.32 / 9.39 / 10.22 / 12.71 ms
+    Over budget: 0/600 | Missed swaps: 0/599 | interp/fallback/drop: 0/0/0
+    Repeated clip on extra draw: 003A7B6C (259 records)
+- frames-1798474323542-12738.zip (frames 12139-12738, old DLL):
+    Game step med/p95/p99/max: 7.30 / 9.36 / 10.16 / 11.23 ms
+    Over budget: 0/600 | Missed swaps: 0/599 | interp/fallback/drop: 0/0/0
+    Repeated clip on extra draw: 003A7B6C (274 records)
+- frames-1798474401138-17377.zip (frames 16778-17377, old DLL):
+    Game step med/p95/p99/max: 9.49 / 12.13 / 14.09 / 16.03 ms
+    Over budget: 0/600 | Missed swaps: 1/599 (frame 16793) | interp/fallback/drop: 0/0/0
+    Repeated clip on extra draw: 003A7B6C (242 records)
+- frames-1798475709535-2445.zip (frames 1846-2445, X-v15-hair-opt.dll):
+    Game step med/p95/p99/max: 6.57 / 8.53 / 9.24 / 10.02 ms
+    Over budget: 0/600 | Missed swaps: 0/599 | interp/fallback/drop: 0/0/0
+    Repeated clip on extra draw: none
+
+======================================================================
+4. BUGS FOUND AND FIXED
+======================================================================
+
+BUG #1: 1-frame full-body pose freeze & stretched loop period at looping clip wraps (60 Hz, male & female)
+----------------------------------------------------------------------
+Symptoms (on baseline X-v15-hair-opt.dll):
+  - Whenever a looping animation (walk/run, e.g., end=14.0 or 16.0) wrapped on an
+    extra draw (E=1), the body froze for 1 full 60 Hz frame and stretched the loop
+    period from 28/32 half-frames to 29/33 half-frames.
+  - Visually confirmed in baseline fem_turn_60 diff heatmap (f141_E -> f142_L):
+    hair/body ROI dropped from avg_d=19.46 (6134 px) to avg_d=6.01 (3540 px) with
+    the character's entire body pitch-black/frozen on the wrap frame.
+
+Root cause:
+  - On E=1, f_003A91B0 skipped the vtable[+0x18] wrap callback, and f_0034EE7C did
+    not run to wrap cur >= end back to 0.0.
+  - So E rendered frame end (identical pose to 0.0), then the next L tick entered at
+    cur=end, added 0.5, rendered end again (freeze), and only then ran vtable[+0x18]
+    to reset cur to 0.0 (discarding the 0.5 advance).
+  - Note: vtable[+0x18] also flips state flags (e.g., 0x20001 -> 0x40001), so it must
+    still run on L.
+
+Fix (src/native/scene.h, src/native/scene.rs):
+  - Added victor_note_wrap() called from the ADVANCE hook when reg14_ == 0x003A91A0u
+    on sampling == 1 for looping clips (!(flags & 0x220u)) with end > 1.f that satisfy
+    cur < end && cur + step >= end.
+  - Added victor_wrap_before_advance() hooked at 003A9190 (HOOKS[57]) in f_003A8E18
+    to invoke vtable[+0x18](actor, actor[+0x4e] & 0xffff) at the start of the next L
+    tick before f_003977D8 advances the clip, so L advances cleanly 0.0 -> 0.5.
+  - Crucial guard: end > 1.f excludes length-1.0 hold clips such as player idle
+    (f20=1.0, f144=0x0400 with no 0x20 bit). Without end > 1.f, male_stop_60 and
+    male_dressed_bed_60 stopped idle early at 0.5 instead of 6.5 (7 ticks).
+  - Cleared visual.wrap_count in victor_begin (on epoch/tls/time reset) and victor_render.
+  - Verified vtable pointer bounds via ctx->read_pages, ctx->host->lookup, and 8-byte
+    aligned stack check before nested invocation.
+
+BUG #2: Female hair spring +0xC8 clobbered on extra draws + early idle stop (60 Hz, female)
+----------------------------------------------------------------------
+Symptoms (on baseline X-v15-player-shadows.dll and X-v15-hair-opt.dll):
+  - Female player idle stopped early at v=6.5 (f18=7.0) on 60 Hz instead of settling
+    over 13..17 ticks as on 30 Hz (male naturally stops at 6.0/6.5 on both 30 & 60 Hz).
+  - Hair spring previous-tick state (+0xC8) was clobbered on every E=1 extra draw.
+
+Root cause:
+  - Binary search of FCRAM isolated a single 4-byte float culprit: 0x084d0da0
+    (hair child 0x084d0868 + 0x538 = bone 3 Bhair2 +0xC8 + 0x0C: 8415.168 -> 8415.1963).
+    Restoring just that float let f60_58 resume advancing (act18=10.00).
+  - In f_003A7768 (code139.c), when child+0xC9 == 0 at 003A7820, execution jumps to
+    L_003A7940 and falls directly into L_003A7954 (bone_count = 9 > 1), overwriting
+    bone[1..8]+0xC8 with +0x30 (and 003A7780..003A7804 overwrites bone[0]+0xC8)
+    BEFORE reaching the existing 003A78D4 hook.
+
+Fix (src/native/scene.h, src/native/scene.rs):
+  - Added victor_hair_save() hooked at 003A7768 (HOOKS[56]) to snapshot all 9 bones'
+    +0xC8 (previous spring state) and +0x30 (latest solved pose) when sampling == 1
+    and victor_hair_parent(ctx, child) matches the verified 9-bone female hair child.
+  - Updated victor_hair_pose() at 003A78D4 to restore all 9 bones' +0xC8 from
+    visual.hair_saved and transform from visual.hair_prev30 (retaining fallback to
+    +0xC8 if victor_hair_save was not called).
+
+Unit test verification:
+  - scene.rs Rust tests: 2 passed, 0 failed.
+  - tools/test-motion.c: main() returned: 0 (verifies hair +0xC8 preservation +
+    saved30 transform, one-shot/hold-clip exclusion, E deferral, and L callback).
+
+======================================================================
+5. VERIFICATION RESULTS ON X-v15-fixed.dll (30 Hz vs 60 Hz)
+======================================================================
+
+5A. Wrap & Idle Fix Suite (8 cases, verify_fixes.py + audit_fixed_runs.py)
+All 60 Hz runs: bad_alt=0, consec_dups=[], swaps = frames - 1, wraps_at_max=[].
+(Note: 30 Hz wraps hit integer max 13.0/15.0 -> 0.0; 60 Hz steps 0.5 and wraps
+cleanly from 13.5/15.5 -> 0.0 with zero duplicate end/0.0 freeze frames.)
+
+Case               Object     30Hz n / sum / mx / last       60Hz n / sum / mx / last         30Hz vs 60Hz periods
+-------------------------------------------------------------------------------------------------------------------
+fem_stop           0848FE48    37 /  37.0 / 15.0 / (37,15.0)  74 /  37.0 / 15.5 / (75,15.5)   single wrap 13->0 / 13.5->0
+fem_bed_hair       0828AF20   285 / 285.0 / 15.0 / (285,12)  564 / 282.0 / 15.5 / (565,13.5)  14,16,23,34 / 22..34,68 (3t diff/10s)
+fem_dressed_bed    0828AF20   117 / 117.0 / 16.0 / (117,16)  230 / 115.0 / 15.5 / (231,14.5)  16,20 / 32,40 (exact 2x)
+fem_outdoor_dpad   0848FE48   196 / 196.0 / 14.0 / (260,13)  389 / 194.5 / 13.5 / (520,13.0)  14,15,46,52 / 28,92,106
+fem_outdoor_run    0848FE48   176 / 176.0 / 15.0 / (179,15)  348 / 174.0 / 15.5 / (355,14.5)  16,34 / 32,68 (exact 2x)
+male_stop          0848FE48    31 /  31.0 / 13.0 / (31,6.0)   62 /  31.0 / 13.5 / (63,6.5)    single wrap 13->0 / 13.5->0 (exact)
+male_dressed_bed   0828AF20   102 / 102.0 / 15.0 / (108,6.0) 204 / 102.0 / 15.5 / (215,6.5)   16,28 / 32,56 (exact 2x)
+male_walk_short    0848FE48   280 / 280.0 / 13.0 / (280,10)  559 / 279.5 / 13.5 / (560,10.0)  [14] / [28] (19/19 wraps exact!)
+
+5B. Aligned-Input Open-Space 1x Speed Tests (input transitions at multiples of 4)
+All runs: drops=0, interp=0, fall=0, elapsed clock 30Hz vs 60Hz within 1 frame (16.7 ms).
+
+Case               Clk 30s/60s     Player clip sum    Player start -> end (30Hz vs 60Hz)        End PNG mean
+------------------------------------------------------------------------------------------------------------
+aligned_male_dpad  5.9667/5.9833   all 3 match <=0.01 matched (max view diff 3.1670)            0.295 (0x18300000)
+aligned_male_run   4.9667/4.9833   0848FE48: 137/137  (8451,10935)->(8415,10935) exact 0.00     1.691 (NPC RNG; see 7)
+aligned_fem_dpad   5.9667/5.9833   all 3 match <=0.01 matched (max view diff 15.0400*)          0.192 (0x18300000)
+aligned_fem_run    4.9667/4.9833   0848FE48: 112/109  (8415,10755)->(8451,10755) exact 0.00     0.126 (0x18300000)
+* 0824EA4C is a periodic L-only culling/probe camera updated every 10-14 frames; main camera matches.
+
+5C. Cutscene / Menu / Area Transition Regression Suite (11 cases, X-v15-fixed.dll)
+All runs: drops=0, interp=0, fall=0, elapsed clock within 1 frame (16.7 ms).
+
+Case                  30s/60s       Clip parity              Pos parity                 End PNG diff mean
+---------------------------------------------------------------------------------------------------------
+male_mom_cutscene     8.967/8.983   1/1 match <=0.01         view 15166274 d=21.92      0.000 (max 1) / 0.027
+male_cafe_cutscene    8.633/8.650   5 diffs (see Sec. 7)     skin 1515C0C8 d=1.57       2.747 / 2.805 (A-spam timing)
+male_friends_stairs   5.300/5.317   (no clips)               78/78 <=0.05 (max 0.0367)  0.061 / 0.062
+male_route1_cam       3.967/3.983   1/1 match <=0.01         64/64 <=0.05 (max 0.0255)  0.041 / 0.000 (max 0)
+male_door_exit        3.300/3.317   heap actor addr diff     view 0824A8AC d=1.05       0.000 / 0.000 (black fade)
+male_starter_select   4.967/4.983   3/3 match <=0.01         skin 14C5DD58 d=0.0684     1.018 / 1.264
+male_bed_pajamas      3.967/3.983   1/1 match <=0.01         view 0824A8AC d=1.74       0.083 / 0.083
+male_serena_meeting   3.967/3.983   (no clips)               86/86 <=0.05 (max 0.0071)  0.000 (max 0) / 0.039
+fem_vaniville_cut     5.300/5.317   1/1 match <=0.01         86/86 <=0.05 (max 0.0343)  0.003 / 0.007
+fem_down_indoor       3.967/3.983   1/1 match <=0.01         view 0824A8AC d=4.55       0.009 (0x18346600)
+fem_gate_cutscene     3.300/3.317   2/2 match <=0.01         view 0824EA4C d=1.31       0.167 / 0.194
+
+======================================================================
+6. CONSECUTIVE-FRAME BURST & VISUAL HEATMAP VERIFICATION (X-v15-fixed.dll)
+======================================================================
+Artifacts saved under conversation scratch/bursts_fixed/:
+- fem_turn_60 (f139_E..f144_L):
+    Consecutive full-frame changed_px: 58320, 59791, 61294, 62371, 63795
+    avg_d: 20.05, 20.31, 20.44, 20.60, 21.35.
+    Visual check (f141_E.png, f142_L.png, diffs/fem_turn_60_f141_E_f142_L.png):
+    Old pitch-black frozen body on wrap frame is COMPLETELY GONE. Legs, feet, arm,
+    pajamas, hair, and circular shadow all animate smoothly across f140->f141->f142.
+- fem_hair_60 (f40_L..f44_L):
+    changed_px: 68742, 69097, 68790, 68623 | avg_d: 20.96, 22.47, 22.09, 22.13.
+    Diff heatmap confirms smooth hair, arm, leg, and shadow motion on E and L frames.
+- fem_outdoor_wrap_60 (f27_E..f32_L across wrap f29_E 13.5 -> f30_L 0.0):
+    changed_px: 65367, 65638, 66076, 65982, 66265 | avg_d: 14.21, 14.15, 14.59, 14.53, 14.66.
+    Visual check (f29_E.png, f30_L.png, diffs/fem_outdoor_wrap_60_f29_E_f30_L.png):
+    Hat, sunglasses, pink bag, red skirt, legs, feet, hair, and shadow intact and smooth.
+- fem_run_start_60 (f1_E..f5_E) & fem_run_turn_60 (f258_L..f263_E):
+    f258..f262 had changed_px=0 because the player was stopped flush against the stone
+    wall facing right until frame 260 input turned her down; f262_L->f263_E turns cleanly
+    toward camera (43850 px) with intact hair/hat/bag/skirt/shadow.
+- male_walk_wrap_60 (f34_L..f39_E across wrap f35_E 13.5 -> f36_L 0.0):
+    changed_px: 78542, 78260, 78541, 78457, 78864 | avg_d: 21.31, 21.28, 21.24, 21.29, 21.13.
+    Player, NPC, and shadows all move uniformly across the wrap.
+- male_walk_feet_60 (f132_L..f136_L):
+    changed_px: 75780, 76220, 76576, 76662 | avg_d: 18.13, 17.93, 18.34, 18.19.
+
+======================================================================
+7. REMAINING MINOR / NON-BLOCKING OBSERVATIONS
+======================================================================
+1. Female idle skin bone 151482B4 (src=084CD2C0, y=153.025, waist/skirt height):
+   After stopping (fem_stop_60 f56..f65; also 36 reversals in aligned_fem_run, and
+   similar 15234D34 in fem_dressed_bed_60), z alternates 10809.220 (L) <-> 10809.065 (E)
+   (delta=0.155 world units, rot delta=0.0023). On 30 Hz it settles steadily at 10809.220
+   at f28. Visually inspected in d56_57.png and d57_58.png: difference is sub-pixel/1-px
+   noise comparable to the 0.0593 camera drift; not visible in gameplay. Male does not
+   exhibit this. Left untouched (outside 084D0868 hair child; likely skirt/bag bone).
+2. male_cafe_cutscene:
+   Length-1.0 hold clips 0848F53C, 0848F840, 0848FB44, 0848FE48 oscillate 0.5 <-> 0.0 on
+   60 Hz (harmless for static hold pose). Looping clip 15CD4ED4 wrapped 3 times at 35.5
+   on 60 Hz vs running straight 0..120 on 30 Hz (diff -10.5) because cafe2.txt uses
+   unaligned 5-frame A-presses that dismiss dialogue slightly differently across 30/60 Hz.
+3. aligned_male_run NPC divergence:
+   Player position (8415.0, 10935.0) and player clip sum (137.0) match identically.
+   NPC 14FD1B5C (clip 0848EC30: 16.0 vs 58.0) picked a different random tile-walk
+   direction (-X vs -Z) at f30/f60 (RNG divergence, not 60 Hz speed bug).
+4. L-only root/helper nodes:
+   rigid 086E77B0, 086EB7C8, 086EEA0C, 086EF368 and world 086E6534..086ED9D4 step only on
+   L while all rendered skin meshes and foot shadows (14FD0E60, 14FD01F0) interpolate
+   smoothly on both L and E.
+5. Periodic view nodes (0824A8AC, 0824EA4C..08258344):
+   Update every 10-14 frames on L (likely culling/shadow/probe views). In fem_down_indoor_60,
+   view 0824A8AC showed a 1-step ~1.86 overshoot on L=0 (f29, f39, f51) before returning to
+   the parked coordinate on L; end-frame PNG diff on 0x18346600 was mean=0.009.
+6. False-positive reversal reports:
+   - fem_outdoor_run_60 view 15070B90 (4278.97) and 15084564 (2487.456): verified smooth
+     monotonic view progression (-8257 -> -8273 -> -8288...); jump came from pool pointer reuse.
+   - rigid 14FD0E60 / 14FD01F0 (player foot shadows) and 150BE7F4 / 150BF464: stride-cycle
+     foot-plant reversals and idle->walk blend jumps that match 30 Hz timing and shape.
+7. Intro / FieldDemo:
+   Not re-tested in this pass (no matching starting state saved in target/native/ for
+   intro30.txt / DllFieldDemo).
+
+======================================================================
+8. NEXT RECOMMENDED ACTIONS
+======================================================================
+- Copy/rebuild X-v15-fixed.dll changes into PokeXY-Victor-built/extracted/0004000000055D00.dll
+  and do a quick live windowed 60 Hz playthrough (male + female) for audio/feel sanity check.
+- Optionally investigate 084CD2C0 (female waist/skirt 0.155 L/E alternation on idle) if
+  ever visible at close camera zoom (e.g., boutique/Amie/battle intro).
+- Test DllIntro / DllFieldDemo with a saved boot state if desired.
+- Commit/push working-tree changes only when ready and after reviewing the pre-existing
+  uncommitted edits (.gitignore, PERFORMANCE.md, tools/profile_frames.py).
+
+======================================================================
+9. USER-REPORTED MIRROR HAIR, BED EXIT, BAG CLIPPING & CAMERA JITTER
+======================================================================
+Log confirmation (PokeXY-Victor-built/logs/xy-victor.log, Dec 30 08:30):
+  - The user's Play-X-v1.5-60fps.cmd session ran target/native/X-v15-hair-opt.dll
+    (Dec 28 21:59), Vulkan mailbox mode at 8x internal resolution.
+  - Launching PokeXY-Victor.exe directly instead runs the older
+    PokeXY-Victor-built/extracted/0004000000055D00.dll (Dec 28 21:37).
+  - Neither contains the fixes in target/native/X-v15-fixed.dll.
+
+9A. Mirror clothes-change twisted hair (CONFIRMED & FIXED in X-v15-fixed.dll):
+  - Reproduced cleanly from pure pajama start (target/native/femStart.state)
+    with zero 60 Hz intermediate states (scratch/mirror_fresh/, scratch/mirror_bed_bag/):
+      * change_30_vanilla.png / post_mirror_30_van.png: clean normal hair.
+      * change_60_hair_opt.png / post_mirror_60_hair_opt.png: EXACT match to
+        the user's screenshot — hair violently swung sideways to the left,
+        covering the reflection's face.
+      * change_60_fixed.png / post_mirror_60_fix.png: clean normal hair,
+        matching 30 Hz vanilla!
+      * stand_60_hair_opt.png stayed stuck twisted left; stand_60_fixed.png
+        remained clean.
+  - Cause: Same +0xC8 clobber bug (#2) in X-v15-hair-opt.dll (003A78D4 hook ran
+    after f_003A7768/L_003A7954 already overwrote bone +0xC8). Fixed by
+    victor_hair_save at 003A7768 in X-v15-fixed.dll.
+
+9B. Bed-exit hair jitter:
+  - Packaged 0004000000055D00.dll (bed_60_packaged.png) differs visibly in hair
+    swing from 30 Hz (bed_30_fixed.png) and dropped 14 ticks in room_60_packaged
+    (clip 0828AF20: 251.0 vs 265.0 on room_60_fixed). X-v15-fixed.dll matches
+    30 Hz on both bed_60_fixed.png and bed_early_60_fix.png.
+
+9C. Handbag clipping through hair:
+  - Verified on pure 30 Hz vanilla (post_mirror_30_van.png, bag_turn_30_van.png):
+    the ponytail tip naturally overlaps the pink bag / strap in vanilla X/Y
+    (no hair-to-bag collision in the 3DS model).
+  - X-v15-hair-opt.dll exaggerated overlap by swinging the hair violently
+    sideways. X-v15-fixed.dll restores normal 30 Hz hair alignment.
+
+9D. Random room camera jitter at 60 presents/s / 60 top swaps/s:
+  - Headless bedroom D-pad walk (room_60_fixed, 560 frames): main camera
+    14EF7D18 had 0 step spikes and 0 single-frame stalls.
+  - Headless Circle Pad + diagonal running + wall bumps (diag_run_60_fix,
+    f=720..1030): only 1 step spike (f=926: 2.15 -> 0.86 -> 0.05), 5 frames
+    after a 180-degree input flip ((-1,-1) -> (+1,+1)), caused by the normal
+    spring-damped follow camera reversing direction. No E-stalls or reversals.
+  - Live bedroom F7 dump (2445.zip, 600 frames): bad_alt=0, e_stalls=0,
+    zero_L_mv_E=0, revs=0, spikes=0, behind=0, waits=0, present_interval max
+    18.42 ms.
+  - Likely causes visible to the eye in the user's live session:
+      1. X-v15-hair-opt.dll 1-frame player wrap freeze every 28/32 half-frames
+         against a moving camera (looks like stutter/jitter). Fixed in X-v15-fixed.dll.
+      2. Vulkan mailbox mode + 8x internal resolution (3200x1920) causing rare
+         step spikes (xy-victor.log line at 440.965s logged 48.9 presents/s,
+         game max 35.3 ms). Mailboxed replacements/missed vblanks can still
+         look uneven even when the average counter reads 60/s.
+      3. Periodic L-only view 0824A8AC jumps every ~14-16 frames (~18-45 units)
+         on both 30 Hz and 60 Hz (likely culling/shadow/probe view, not main cam).
+  - If random jitter still occurs on X-v15-fixed.dll (try lower resolution
+    such as 3x/4x too), press F7 immediately after seeing it to capture the
+    exact 600-frame trace.
+
+9E. Later-story testing (speed hack / encounter skip / auto-win battles):
+  - Not yet done. Current verification covers only up to Vaniville Town,
+    Route 1, and Aquacorde Town (starter select + cafe) using existing states.
+  - Testing further story areas would require a separate test-only harness
+    (not shipped in the game build) to hook encounter/battle state and boost
+    movement speed safely.

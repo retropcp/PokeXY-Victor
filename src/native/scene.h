@@ -21,6 +21,10 @@ void victor_camera(Context *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 void victor_model(Context *, uint32_t, uint32_t, uint32_t);
 void victor_view(Context *, uint32_t);
 void victor_track(Context *, uint32_t, uint32_t);
+void victor_hair_save(Context *, uint32_t);
+void victor_hair_pose(Context *, uint32_t);
+void victor_note_wrap(Context *, uint32_t, uint32_t, uint32_t);
+void victor_wrap_before_advance(Context *, uint32_t, uint32_t);
 void victor_hand(Context *, uint32_t, uint32_t);
 uint32_t victor_hand_matrix(uint32_t, uint32_t);
 int victor_zone(Context *, uint32_t);
@@ -65,6 +69,9 @@ static _Thread_local struct {
     struct { uint32_t link, node, matrix, type; } hands[8];
     unsigned hand_count;
     uint32_t hand_node, hand_pose;
+    uint32_t hair_child, hair_bones, hair_saved[9][12], hair_prev30[9][12];
+    uint32_t wrapped[32];
+    unsigned wrap_count;
     struct { uint32_t actor, joint, node, slot, type, ready, foot_actor; } shadows[32];
     struct { uint32_t actor, binding, node, type, arg, second, second_type, entry; } skins[32];
     struct { uint32_t curve, node, slot, map, resource, time; } effects[32];
@@ -98,8 +105,10 @@ void victor_begin(Context *ctx) {
     visual.epoch = mem_read32(ctx, 0x01F00114u) == 0x58594454u && mem_read32(ctx,0x01F0010Cu) == 60u ?
                    mem_read32(ctx, 0x01F00120u) : 0;
     int demo = VICTOR_FIELD_DEMO != 0;
-    if (previous != visual.epoch || visual.tls != ctx->tls || victor_now(ctx) < visual.start)
+    if (previous != visual.epoch || visual.tls != ctx->tls || victor_now(ctx) < visual.start) {
         visual.logic_tick = 0;
+        visual.wrap_count = 0;
+    }
     visual.logic_tick += 2;
     visual.previous_walks = visual.walk_count;
     if (demo != visual.demo || previous != visual.epoch || visual.tls != ctx->tls ||
@@ -118,7 +127,7 @@ void victor_begin(Context *ctx) {
     visual.start = visual.last = victor_now(ctx);
     visual.effect_count = 0;
     visual.shadow_count = visual.skin_count = visual.walk_count = visual.shot = visual.solving = 0;
-    visual.hand_count = visual.hand_node = 0;
+    visual.hand_count = visual.hand_node = visual.hair_child = 0;
     visual.models = visual.count = visual.camera.owner = visual.view = 0;
 }
 
@@ -790,7 +799,7 @@ static void victor_foot_axis(Context *ctx, uint32_t joint, uint32_t matrix) {
     mem_write32(ctx,matrix+40,vfp_to_s(ctx,c*scale));
 }
 
-// The player's 42-joint skeleton uses the same shadow projection as
+// The player's 41- and 42-joint skeletons use the same shadow projection as
 // the patrol rig, but its movement and facing are controlled separately.
 static int victor_foot_joint(Context *ctx, uint32_t actor, uint32_t joint) {
     if (!victor_live(ctx, actor, 0x1a0)) return 0;
@@ -799,7 +808,8 @@ static int victor_foot_joint(Context *ctx, uint32_t actor, uint32_t joint) {
     if (!joints || joint < joints || stride < 0x60 || (joint-joints)%stride) return 0;
     uint32_t index = (joint-joints)/stride;
     if (victor_walker(ctx, actor)) return index < 28;
-    return (mem_read32(ctx, actor+0x4c) & 65535) == 0x022au &&
+    uint32_t rig = mem_read32(ctx, actor+0x4c) & 65535;
+    return (rig == 0x0229u || rig == 0x022au) &&
            (mem_read32(ctx, actor+0x144) & 0x400u) && (index == 5 || index == 9);
 }
 
@@ -862,6 +872,140 @@ static int victor_publish_skin(Context *call, uint32_t sp, uint32_t actor) {
     return 1;
 }
 
+// The field player's Head, Bhair1..3, Lhair1..2 and Rhair1..2 attachment.
+// Only accept the observed binding and solver layout, never an arbitrary
+// child with the same number of joints.
+static uint32_t victor_hair_parent(Context *ctx, uint32_t child) {
+    if (!victor_live(ctx, child, 0xcc) ||
+        (mem_read32(ctx, child+0x4c) & 65535) != 9 ||
+        (mem_read32(ctx, child+0x50) & 65535) != 0x120 ||
+        mem_read32(ctx, child+0x5c) != 4 || !(mem_read32(ctx, child+0xc8) & 255)) return 0;
+    uint32_t parent = mem_read32(ctx, child+0xc0), bones = mem_read32(ctx, child+0x44);
+    if (!victor_live(ctx, parent, 0x14c) || !victor_live(ctx, bones, 9*0x120) ||
+        mem_read32(ctx, parent+0xe4) != child ||
+        (mem_read32(ctx, parent+0x4c) & 65535) != 0x0229 ||
+        !(mem_read32(ctx, parent+0x144) & 0x400) ||
+        !(mem_read32(ctx, parent+0x148) & 1)) return 0;
+    uint32_t root = mem_read32(ctx, parent+0x44);
+    return victor_live(ctx, root, 25*0x120) &&
+           mem_read32(ctx, bones+0xb4) == root+24*0x120 ? parent : 0;
+}
+
+// Save both +C8 (previous-tick pose checked by field idle logic and spring)
+// and +30 (latest solved pose) before 003A7768/003A7954 clobber +C8.
+void victor_hair_save(Context *ctx, uint32_t child) {
+    visual.hair_child = 0;
+    if (visual.sampling != 1 || visual.tls != ctx->tls || !victor_hair_parent(ctx, child)) return;
+    uint32_t bones = mem_read32(ctx, child + 0x44);
+    visual.hair_child = child;
+    visual.hair_bones = bones;
+    for (unsigned n = 0; n < 9; ++n) {
+        uint32_t b = bones + n * 0x120;
+        for (unsigned i = 0; i < 12; ++i) {
+            visual.hair_saved[n][i] = mem_read32(ctx, b + 0xc8 + 4 * i);
+            visual.hair_prev30[n][i] = mem_read32(ctx, b + 0x30 + 4 * i);
+        }
+    }
+}
+
+// 003A7954 saves each joint at +C8 before rebuilding its base pose at +30.
+// Keep the solved shape in head space on the extra draw, and restore +C8 so
+// the next logic tick sees the untouched prior spring pose and delta.
+void victor_hair_pose(Context *ctx, uint32_t child) {
+    if (visual.sampling != 1 || visual.tls != ctx->tls || !victor_hair_parent(ctx, child)) {
+        visual.hair_child = 0;
+        return;
+    }
+    uint32_t bones = mem_read32(ctx, child + 0x44);
+    uint32_t head = bones + 0x120;
+    int saved = visual.hair_child == child && visual.hair_bones == bones;
+    if (saved) {
+        for (unsigned n = 0; n < 9; ++n)
+            for (unsigned i = 0; i < 12; ++i)
+                mem_write32(ctx, bones + n * 0x120 + 0xc8 + 4 * i, visual.hair_saved[n][i]);
+    }
+    visual.hair_child = 0;
+    float old[12], now[12], basis[9], delta[9];
+    for (unsigned i=0; i<12; ++i) {
+        old[i] = vfp_from_s(saved ? visual.hair_prev30[1][i] : mem_read32(ctx, head+0xc8+4*i));
+        now[i] = vfp_from_s(mem_read32(ctx, head+0x30+4*i));
+    }
+    // Clip blending slightly scales the head axes. Use the actual inverse,
+    // since treating them as orthonormal breaks the pose during turns.
+    for (unsigned i=0; i<3; ++i) {
+        const float *a = old + 4*((i+1)%3), *b = old + 4*((i+2)%3);
+        basis[3*i]   = a[1]*b[2] - a[2]*b[1];
+        basis[3*i+1] = a[2]*b[0] - a[0]*b[2];
+        basis[3*i+2] = a[0]*b[1] - a[1]*b[0];
+    }
+    float det = old[0]*basis[0] + old[1]*basis[1] + old[2]*basis[2];
+    if (!(det > 0.9f && det < 1.1f)) return;
+    for (unsigned i=0; i<3; ++i) {
+        float length2 = 0;
+        for (unsigned j=0; j<3; ++j) {
+            float dot = 0;
+            for (unsigned k=0; k<3; ++k) dot += now[4*i+k]*basis[3*j+k];
+            delta[3*i+j] = dot/det;
+            length2 += delta[3*i+j]*delta[3*i+j];
+        }
+        if (!(length2 > 0.9f && length2 < 1.1f)) return;
+    }
+    for (unsigned n=1; n<=7; ++n) {
+        uint32_t joint = head + n*0x120;
+        for (unsigned col=0; col<4; ++col) {
+            float v[3];
+            for (unsigned k=0; k<3; ++k) {
+                uint32_t src = saved ? visual.hair_prev30[n + 1][4 * k + col]
+                                     : mem_read32(ctx, joint + 0xc8 + 4 * (4 * k + col));
+                v[k] = vfp_from_s(src) - (col == 3 ? old[4*k+3] : 0.f);
+            }
+            for (unsigned i=0; i<3; ++i) {
+                float value = col == 3 ? now[4*i+3] : 0.f;
+                for (unsigned k=0; k<3; ++k) value += delta[3*i+k]*v[k];
+                mem_write32(ctx, joint+0x30+4*(4*i+col), vfp_to_s(ctx, value));
+            }
+        }
+    }
+}
+
+// When an extra draw lands on a looping clip's end frame, the caller's wrap
+// callback did not run. Defer that callback to the start of the next logic
+// advance so the loop advances straight to +step instead of repeating frame 0.
+void victor_note_wrap(Context *ctx, uint32_t actor, uint32_t cur_bits, uint32_t step_bits) {
+    if (visual.sampling != 1 || visual.tls != ctx->tls || visual.wrap_count >= 32 ||
+        !victor_live(ctx, actor, 0x148) || (mem_read32(ctx, actor + 0x144) & 0x220u)) return;
+    float cur = vfp_from_s(cur_bits), step = vfp_from_s(step_bits);
+    float end = vfp_from_s(mem_read32(ctx, actor + 0x20));
+    if (!(end > 1.f && step > 0.f && cur < end && cur + step >= end)) return;
+    for (unsigned i = 0; i < visual.wrap_count; ++i)
+        if (visual.wrapped[i] == actor) return;
+    visual.wrapped[visual.wrap_count++] = actor;
+}
+
+void victor_wrap_before_advance(Context *ctx, uint32_t actor, uint32_t sp) {
+    if (!visual.wrap_count || !victor_active(ctx)) return;
+    unsigned i = 0;
+    while (i < visual.wrap_count && visual.wrapped[i] != actor) ++i;
+    if (i == visual.wrap_count) return;
+    visual.wrapped[i] = visual.wrapped[--visual.wrap_count];
+    if (!victor_live(ctx, actor, 0x148) || (mem_read32(ctx, actor + 0x144) & 0x220u) ||
+        (sp & 7) || sp < 8192 || !victor_live(ctx, sp - 8192, 4096) ||
+        !victor_live(ctx, sp - 4096, 4096)) return;
+    float cur = vfp_from_s(mem_read32(ctx, actor + 0x18));
+    float end = vfp_from_s(mem_read32(ctx, actor + 0x20));
+    if (!(end > 1.f && cur >= end && cur <= end + 2.f)) return;
+    uint32_t vt = mem_read32(ctx, actor);
+    if (vt < 0x100000u || vt >= 0x800000u ||
+        !ctx->read_pages[vt >> 12] || !ctx->read_pages[(vt + 0x1bu) >> 12]) return;
+    uint32_t cb = mem_read32(ctx, vt + 0x18);
+    if (!cb || !ctx->host->lookup(ctx, cb)) return;
+    Context call = *ctx;
+    uint32_t fp[32] = {0}, status = *ctx->fpscr;
+    call.vfp = fp; call.fpscr = &status; call.budget = 1000000;
+    call.exclusive = 0; call.r[13] = sp;
+    victor_invoke(&call, cb, actor, mem_read32(ctx, actor + 0x4e) & 0xffffu, 0);
+}
+
 static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) {
     uint32_t p = t.owner;
     if (!victor_live(ctx, p, 0x188)) return 1;
@@ -876,6 +1020,17 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
         float rate = vfp_from_s(mem_read32(ctx, p + 0x24));
         if (mem_read32(ctx, p) != t.type || mem_read32(ctx, p + 0x44) != t.binding ||
             !(rate > 0.f && rate <= 2.f)) return 1;
+        // 003AA750 visits the child inside the parent solve. An earlier
+        // standalone solve would overwrite the spring pose in +C8.
+        if (t.entry == 0x003A7768u) {
+            uint32_t parent = victor_hair_parent(ctx, p);
+            for (unsigned i=0; parent && i<visual.count; ++i) {
+                VictorTarget a = visual.tracks[i];
+                if (a.owner == parent && a.entry == 0x003A8E18u &&
+                    a.type == mem_read32(ctx, parent) &&
+                    a.binding == mem_read32(ctx, parent+0x44)) return 1;
+            }
+        }
         // Leave clip completion, including callbacks, to a logic tick.
         if (t.entry == 0x003A8E18u && (mem_read32(ctx, p + 0x144) & 0x20) &&
             vfp_from_s(mem_read32(ctx, p + 0x18)) + rate >=
@@ -1044,6 +1199,7 @@ void victor_render(Context *ctx, uint32_t sp) {
     if (now <= visual.last || visual.last != visual.start ||
         now - visual.start > 268111856ull / 12 || (mem_read32(ctx, 0x01F00110u) & 1u)) return;
     visual.last = now;
+    visual.wrap_count = 0;
     for (unsigned i = 0; i < visual.count; ++i)
         if (!victor_sample(ctx, sp, visual.tracks[i], 0)) { visual.epoch = 0; return; }
     if (visual.effect_count) {

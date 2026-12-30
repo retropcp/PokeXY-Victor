@@ -41,10 +41,11 @@ pub fn xy_native(
             step *= victor_motion(ctx, reg0_);
         uint32_t bits;
         memcpy(&bits, &step, 4);
+        if (reg14_ == 0x003A91A0u) victor_note_wrap(ctx, reg0_, vfp1_, bits);
         victor_event(5, reg0_, reg14_, vfp1_, bits, !!victor_sampling());
         vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp1_) + step);
     }"#),
-        ("/* 003A78D4 E5D800C8 */", "if (victor_sampling()) goto L_003A7B64;"),
+        ("/* 003A78D4 E5D800C8 */", "if (victor_sampling()) { victor_hair_pose(ctx, reg8_); goto L_003A7B64; }"),
         ("/* 003A8E34 0A000065 */", "if (victor_sampling()) goto L_003A8FD0;"),
         ("/* 003A91B0 8A000007 */", "if (victor_sampling()) goto L_003A91D4;"),
         ("/* 003609A8 E92D47F0 */", "if (reg1_ == 1) victor_view(ctx, reg0_);"),
@@ -105,6 +106,8 @@ pub fn xy_native(
         ("/* 003AC260 EE020A01 */", "if (victor_head_step(ctx, reg4_ + 0x13c) == 0.5f) vfp2_ = vfp_to_s(ctx, victor_half_gain(vfp_from_s(vfp2_)));"),
         ("/* 003AC2A4 EE410A00 */", "if (victor_head_step(ctx, reg4_ + 0x130) == 0.5f) vfp0_ = vfp_to_s(ctx, victor_half_gain(vfp_from_s(vfp0_)));"),
         ("/* 00086D6C EEF40AE8 */", "if (!reg5_ && vfp1_ == 0x3A83126Fu && victor_zone(ctx, reg4_)) vfp1_ = vfp_to_s(ctx, 0.1f);"),
+        ("/* 003A7768 E92D4FF0 */", "victor_hair_save(ctx, reg0_);"),
+        ("/* 003A9190 E5950144 */", "victor_wrap_before_advance(ctx, reg5_, reg13_);"),
     ];
     let zone = format!("m{field:03}_f_00086C78");
     let body_shadow = format!("m{field:03}_f_0008B728");
@@ -358,12 +361,12 @@ pub fn xy_native(
         ),
         (
             "f_003A7768",
-            &[4],
+            &[4, 56],
             &["L_003A7B64:", "/* 003A7B68 EBFFBF1A */"],
         ),
         (
             "f_003A8E18",
-            &[5, 6, 27, 41],
+            &[5, 6, 27, 41, 57],
             &[
                 "/* 003A8FD0 E2850F55 */",
                 "/* 003A9154 E884000E */",

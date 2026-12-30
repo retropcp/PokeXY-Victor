@@ -10,7 +10,7 @@ typedef struct { Code (*lookup)(Context *, uint32_t); } TestHost;
 struct Context {
     TestHost *host;
     uint32_t r[16], *vfp, *fpscr, budget, exclusive, exit;
-    uint8_t **write_pages;
+    uint8_t **read_pages, **write_pages;
     uint32_t tls, epoch, mask, hz;
     uint64_t now;
     uint8_t mem[0x3000];
@@ -19,6 +19,7 @@ struct Context {
 
 static uint32_t mem_read32(Context *ctx, uint32_t address) {
     if (address == 0x00100038) return 0x003095F4;
+    if (address == 0x00200018) return 0x00400100;
     if (address >= 0x08000000) address -= 0x08000000;
     switch (address) {
         case 0x01F00118: return (uint32_t)ctx->now;
@@ -323,7 +324,7 @@ static void test_lens_binding(void) {
     assert(!victor_lens_clock(&ctx, lens));
 }
 
-static void test_player_shadow(void) {
+static void test_player_shadow(uint32_t rig) {
     static uint8_t *pages[0x8001];
     Context ctx = {.epoch=0xD7000051, .hz=60, .write_pages=pages};
     const uint32_t actor=0x08000000, joints=actor+0x300, node=actor+0xe00;
@@ -333,9 +334,11 @@ static void test_player_shadow(void) {
     tick(&ctx, 2);
     victor_begin(&ctx);
     mem_write32(&ctx, actor+0x44, joints);
-    mem_write32(&ctx, actor+0x4c, 0x4022a);
+    mem_write32(&ctx, actor+0x4c, 0x50228);
     mem_write32(&ctx, actor+0x50, stride);
     mem_write32(&ctx, actor+0x144, 0x400);
+    assert(!victor_foot_joint(&ctx, actor, left));
+    mem_write32(&ctx, actor+0x4c, rig);
     assert(victor_foot_joint(&ctx, actor, left));
     assert(victor_foot_joint(&ctx, actor, right));
     assert(!victor_foot_joint(&ctx, actor, left+4));
@@ -361,6 +364,122 @@ static void test_player_shadow(void) {
     assert(mem_read32(&ctx, matrix+28) == 42);
     mem_write32(&ctx, actor+0x144, 0);
     assert(!victor_foot_joint(&ctx, actor, right));
+}
+
+static void test_hair_pose(void) {
+    static uint8_t *pages[0x8003];
+    Context ctx = {.epoch=0xD7000052, .hz=60, .write_pages=pages};
+    const uint32_t actor=0x08000000, child=actor+0x200, root=actor+0x400;
+    const uint32_t bones=actor+0x2100, head=bones+0x120, tip=bones+8*0x120;
+    for (unsigned i=0; i<3; ++i) pages[(actor>>12)+i] = ctx.mem+i*4096;
+    tick(&ctx, 2);
+    victor_begin(&ctx);
+    mem_write32(&ctx, actor+0x44, root);
+    mem_write32(&ctx, actor+0x4c, 0x50229);
+    mem_write32(&ctx, actor+0xe4, child);
+    mem_write32(&ctx, actor+0x144, 0x400);
+    mem_write32(&ctx, actor+0x148, 1);
+    mem_write32(&ctx, child+0x44, bones);
+    mem_write32(&ctx, child+0x4c, 0x20009);
+    mem_write32(&ctx, child+0x50, 0x1c0120);
+    mem_write32(&ctx, child+0x5c, 4);
+    mem_write32(&ctx, child+0xc0, actor);
+    mem_write32(&ctx, child+0xc8, 1);
+    mem_write32(&ctx, bones+0xb4, root+24*0x120);
+    // A small scale change during a turn must not discard the spring pose.
+    XYTransform before=pose(3,0), after=pose(8,1.57079633f), strand=pose(4.996f,0);
+    before.v[0] = strand.v[0] = 0.998f;
+    memcpy(ctx.mem+(head-actor)+0xc8, &before, 48);
+    memcpy(ctx.mem+(head-actor)+0x30, &after, 48);
+    memcpy(ctx.mem+(tip-actor)+0xc8, &strand, 48);
+    victor_hair_pose(&ctx, child);
+    assert(!mem_read32(&ctx, tip+0x3c));
+    visual.sampling=1;
+    mem_write32(&ctx, actor+0xe4, 0);
+    victor_hair_pose(&ctx, child);
+    assert(!mem_read32(&ctx, tip+0x3c));
+    mem_write32(&ctx, actor+0xe4, child);
+    mem_write32(&ctx, head+0xc8, 0);
+    victor_hair_pose(&ctx, child);
+    assert(!mem_read32(&ctx, tip+0x3c));
+    mem_write32(&ctx, head+0xc8, vfp_to_s(&ctx, before.v[0]));
+    victor_hair_pose(&ctx, child);
+    assert(fabsf(vfp_from_s(mem_read32(&ctx, tip+0x3c))-8.f)<0.0001f);
+    assert(fabsf(vfp_from_s(mem_read32(&ctx, tip+0x5c))+2.f)<0.0001f);
+    assert(fabsf(vfp_from_s(mem_read32(&ctx, tip+0x38))-1.f)<0.0001f);
+    assert(!memcmp(ctx.mem+(head-actor)+0x30, &after, 48));
+    assert(!memcmp(ctx.mem+(tip-actor)+0xc8, &strand, 48));
+    mem_write32(&ctx, tip+0x3c, 0);
+    // Saving at f_003A7768 entry must restore clobbered +c8 and transform from +30.
+    XYTransform prior30=pose(4,0), tip30=pose(6.5f,0);
+    memcpy(ctx.mem+(head-actor)+0x30, &prior30, 48);
+    memcpy(ctx.mem+(tip-actor)+0x30, &tip30, 48);
+    victor_hair_save(&ctx, child);
+    memcpy(ctx.mem+(head-actor)+0xc8, &after, 48);
+    memcpy(ctx.mem+(tip-actor)+0xc8, &after, 48);
+    memcpy(ctx.mem+(head-actor)+0x30, &after, 48);
+    victor_hair_pose(&ctx, child);
+    assert(!memcmp(ctx.mem+(head-actor)+0xc8, &before, 48));
+    assert(!memcmp(ctx.mem+(tip-actor)+0xc8, &strand, 48));
+    assert(fabsf(vfp_from_s(mem_read32(&ctx, tip+0x3c))-8.f)<0.0001f);
+    assert(fabsf(vfp_from_s(mem_read32(&ctx, tip+0x5c))+2.5f)<0.0001f);
+    visual.sampling=0;
+}
+
+static uint32_t wrap_calls, wrap_arg, wrap_actor;
+static uint32_t record_wrap_cb(Context *ctx) {
+    ++wrap_calls;
+    wrap_actor = ctx->r[0];
+    wrap_arg = ctx->r[1];
+    mem_write32(ctx, ctx->r[0] + 0x18, 0);
+    return ctx->r[14];
+}
+static Code wrap_lookup(Context *ctx, uint32_t entry) {
+    (void)ctx;
+    return entry == 0x00400100u ? record_wrap_cb : 0;
+}
+static void test_loop_wrap_defer(void) {
+    static uint8_t *pages[0x8003], *rpages[0x8001];
+    TestHost host = {wrap_lookup};
+    uint32_t status = 0;
+    Context ctx = {.host=&host, .fpscr=&status, .epoch=0xD7000053, .hz=60,
+                   .read_pages=rpages, .write_pages=pages};
+    const uint32_t actor=0x08000000, vt=0x00200000;
+    pages[actor >> 12] = ctx.mem;
+    pages[(actor >> 12) + 1] = ctx.mem + 0x1000;
+    pages[(actor >> 12) + 2] = ctx.mem + 0x2000;
+    rpages[vt >> 12] = ctx.mem + 0x2000;
+    mem_write32(&ctx, actor, vt);
+    mem_write32(&ctx, actor + 0x4e, 3);
+    mem_write32(&ctx, actor + 0x20, vfp_to_s(&ctx, 14.f));
+    mem_write32(&ctx, actor + 0x144, 0x400);
+    // Write vt[+0x18] directly inside backing memory for read_pages check.
+    uint32_t cb = 0x00400100u;
+    memcpy(ctx.mem + 0x2018, &cb, 4);
+    tick(&ctx, 2);
+    victor_begin(&ctx);
+    visual.sampling = 1;
+    // One-shot clip (0x20) and length-1 hold clip must never be deferred.
+    mem_write32(&ctx, actor + 0x144, 0x420);
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
+    assert(!visual.wrap_count);
+    mem_write32(&ctx, actor + 0x144, 0x400);
+    mem_write32(&ctx, actor + 0x20, vfp_to_s(&ctx, 1.f));
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 0.5f), vfp_to_s(&ctx, 0.5f));
+    assert(!visual.wrap_count);
+    mem_write32(&ctx, actor + 0x20, vfp_to_s(&ctx, 14.f));
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
+    assert(visual.wrap_count == 1);
+    visual.sampling = 0;
+    tick(&ctx, 4);
+    victor_begin(&ctx);
+    mem_write32(&ctx, actor + 0x18, vfp_to_s(&ctx, 14.f));
+    wrap_calls = 0;
+    wrap_actor = 0;
+    wrap_arg = 0;
+    victor_wrap_before_advance(&ctx, actor, 0x08002800u);
+    assert(wrap_calls == 1 && wrap_actor == actor && wrap_arg == 3);
+    assert(!visual.wrap_count);
 }
 
 static void test_shadow_draw(void) {
@@ -688,7 +807,10 @@ int main(void) {
     test_script_camera();
     test_lens_binding();
     test_shadow_draw();
-    test_player_shadow();
+    test_player_shadow(0x4022a);
+    test_player_shadow(0x50229);
+    test_hair_pose();
+    test_loop_wrap_defer();
     test_demo_clock();
     test_demo_order(0x00465238, 0x93c);
     test_demo_order(0x00468C44, 0x9e8);
