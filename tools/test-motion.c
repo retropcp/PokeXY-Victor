@@ -166,7 +166,9 @@ static uint32_t vfp_to_s(Context *ctx, float value) {
 }
 
 static unsigned demo_base;
+static uint32_t field_base;
 #define VICTOR_FIELD_DEMO demo_base
+#define VICTOR_FIELD field_base
 #define VICTOR_VISUAL_IMPL
 #include "../src/native/scene.h"
 #define RECOMP_EXPORT
@@ -468,18 +470,76 @@ static void test_loop_wrap_defer(void) {
     victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 0.5f), vfp_to_s(&ctx, 0.5f));
     assert(!visual.wrap_count);
     mem_write32(&ctx, actor + 0x20, vfp_to_s(&ctx, 14.f));
+    // Non-0034EE7C callers (e.g. battle 0042BD48, 004494A0) must never defer wrap.
+    victor_wrap_caller(&ctx, actor, 0x0042BD48u);
+    victor_wrap_caller(&ctx, actor, 0x004494A0u);
+    visual.sampling = 1;
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
+    assert(!visual.wrap_count);
+    visual.sampling = 0;
+    // Record f_0034EDD8 (0034EE7C) as the actor's logic caller.
+    victor_wrap_caller(&ctx, actor, 0x0034EE7Cu);
+    visual.sampling = 1;
+    // One-shot clip (0x20) and length-1 hold clip must never be deferred.
+    mem_write32(&ctx, actor + 0x144, 0x420);
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
+    assert(!visual.wrap_count);
+    mem_write32(&ctx, actor + 0x144, 0x400);
+    mem_write32(&ctx, actor + 0x20, vfp_to_s(&ctx, 1.f));
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 0.5f), vfp_to_s(&ctx, 0.5f));
+    assert(!visual.wrap_count);
+    mem_write32(&ctx, actor + 0x20, vfp_to_s(&ctx, 14.f));
     victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
     assert(visual.wrap_count == 1);
     visual.sampling = 0;
+    // If the actor's caller is no longer 0034EE7C on the next logic tick, drop it.
     tick(&ctx, 4);
     victor_begin(&ctx);
     mem_write32(&ctx, actor + 0x18, vfp_to_s(&ctx, 14.f));
     wrap_calls = 0;
     wrap_actor = 0;
     wrap_arg = 0;
+    victor_wrap_caller(&ctx, actor, 0x0042BD48u);
+    victor_wrap_before_advance(&ctx, actor, 0x08002800u);
+    assert(wrap_calls == 0 && !visual.wrap_count);
+    // With 0034EE7C still calling on the next logic tick, invoke vt[+0x18].
+    visual.sampling = 1;
+    victor_wrap_caller(&ctx, actor, 0x0034EE7Cu);
+    visual.sampling = 0;
+    victor_wrap_caller(&ctx, actor, 0x0034EE7Cu);
+    visual.sampling = 1;
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
+    assert(visual.wrap_count == 1);
+    visual.sampling = 0;
+    tick(&ctx, 6);
+    victor_begin(&ctx);
+    victor_wrap_caller(&ctx, actor, 0x0034EE7Cu);
     victor_wrap_before_advance(&ctx, actor, 0x08002800u);
     assert(wrap_calls == 1 && wrap_actor == actor && wrap_arg == 3);
     assert(!visual.wrap_count);
+    // DllField+0x7BB80 wraps only when field_seen is set (never in battle).
+    tick(&ctx, 8);
+    victor_begin(&ctx);
+    field_base = 0x006A9000u;
+    visual.field_seen = 0;
+    victor_wrap_caller(&ctx, actor, 0x006A9000u + 0x7BB80u);
+    visual.sampling = 1;
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
+    assert(!visual.wrap_count);
+    visual.sampling = 0;
+    visual.field_seen = 1;
+    victor_wrap_caller(&ctx, actor, 0x006A9000u + 0x7BB80u);
+    visual.sampling = 1;
+    victor_note_wrap(&ctx, actor, vfp_to_s(&ctx, 13.5f), vfp_to_s(&ctx, 0.5f));
+    assert(visual.wrap_count == 1);
+    visual.sampling = 0;
+    tick(&ctx, 10);
+    victor_begin(&ctx);
+    victor_wrap_caller(&ctx, actor, 0x006A9000u + 0x7BB80u);
+    wrap_calls = 0;
+    victor_wrap_before_advance(&ctx, actor, 0x08002800u);
+    assert(wrap_calls == 1 && !visual.wrap_count);
+    field_base = 0;
 }
 
 static void test_shadow_draw(void) {
@@ -520,12 +580,98 @@ static void test_shadow_draw(void) {
     assert(vfp_from_s(mem_read32(&ctx,matrix+8)) == 0.6f);
     assert(vfp_from_s(mem_read32(&ctx,matrix+32)) == -0.6f);
     assert(mem_read32(&ctx,matrix+28) == 42);
+    // D6: on the tick where the clip was seeked (180-degree turn), keep
+    // the game's own foot-shadow axis instead of snapping to the new one.
+    tick(&ctx, 2);
+    victor_begin(&ctx);
+    mem_write32(&ctx, link+8, node);
+    mem_write32(&ctx, link+0x14, joint);
+    victor_shadow(&ctx, link, joint, actor);
+    victor_note_seek(&ctx, actor, vfp_to_s(&ctx, 3.5f));
+    victor_note_seek(&ctx, actor, vfp_to_s(&ctx, 8.f));
+    assert(visual.seek_count == 1 && visual.seeked[0] == actor);
+    mem_write32(&ctx, matrix, vfp_to_s(&ctx,0.6f));
+    mem_write32(&ctx, matrix+8, vfp_to_s(&ctx,0.f));
+    mem_write32(&ctx, matrix+32, vfp_to_s(&ctx,0.f));
+    mem_write32(&ctx, matrix+40, vfp_to_s(&ctx,0.6f));
+    victor_rigid(&ctx, node+0x38, matrix);
+    assert(vfp_from_s(mem_read32(&ctx,matrix+8)) == 0.f);
+    // Next tick the seek mark is gone and the correction applies again.
+    tick(&ctx, 4);
+    victor_begin(&ctx);
+    mem_write32(&ctx, link+8, node);
+    mem_write32(&ctx, link+0x14, joint);
+    victor_shadow(&ctx, link, joint, actor);
+    assert(!visual.seek_count);
+    mem_write32(&ctx, matrix+8, vfp_to_s(&ctx,0.f));
+    mem_write32(&ctx, matrix+32, vfp_to_s(&ctx,0.f));
+    victor_rigid(&ctx, node+0x38, matrix);
+    assert(vfp_from_s(mem_read32(&ctx,matrix+8)) == 0.6f);
     tick(&ctx, 3);
     visual.last = ctx.now;
     mem_write32(&ctx, link+0x14, 0);
     mem_write32(&ctx, joint+0x3c, 99);
     victor_rigid(&ctx, node+0x38, matrix);
     assert(mem_read32(&ctx, matrix+12) == 101);
+}
+
+static void test_skin_shadow(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000051, .hz=60, .write_pages=pages};
+    uint32_t actor=0x08000000, joint=actor+0x300, node=actor+0x600;
+    uint32_t link=actor+0x800, matrix=actor+0xB00;
+    pages[actor >> 12] = ctx.mem;
+    tick(&ctx, 2);
+    victor_begin(&ctx);
+    mem_write32(&ctx, actor+0x44, joint);
+    mem_write32(&ctx, actor+0x4c, 1);
+    mem_write32(&ctx, actor+0x50, 0x120);
+    mem_write32(&ctx, node, 0x00100000);
+    mem_write32(&ctx, link+8, node);
+    mem_write32(&ctx, link+0x14, joint);
+    for (unsigned i = 0; i < 12; ++i) {
+        mem_write32(&ctx, joint+0x30+4*i, 200+i);
+        mem_write32(&ctx, matrix+4*i, 0x800+i);
+    }
+    victor_shadow(&ctx, link, joint, actor);
+    assert(visual.shadow_count == 1 && visual.shadows[0].foot_actor == actor);
+    // A logic-tick draw keeps the game's own shadow palette matrix.
+    victor_shadow_pose(&ctx, actor);
+    victor_shadow_skin(&ctx, node+0x38, matrix);
+    for (unsigned i = 0; i < 12; ++i) assert(mem_read32(&ctx, matrix+4*i) == 0x800+i);
+    // An extra draw updates the skinned foot-shadow palette from the live joint.
+    tick(&ctx, 3);
+    visual.last = victor_now(&ctx);
+    victor_shadow_skin(&ctx, node+0x38, matrix);
+    for (unsigned i = 0; i < 12; ++i) assert(mem_read32(&ctx, matrix+4*i) == 200+i);
+    // Other skinned objects keep their own source matrix.
+    for (unsigned i = 0; i < 12; ++i) mem_write32(&ctx, matrix+4*i, 0x900+i);
+    victor_shadow_skin(&ctx, node+0x50, matrix);
+    for (unsigned i = 0; i < 12; ++i) assert(mem_read32(&ctx, matrix+4*i) == 0x900+i);
+    // A shadow whose actor pose has not been resampled stays on the logic pose.
+    tick(&ctx, 4);
+    victor_begin(&ctx);
+    mem_write32(&ctx, link+8, node);
+    mem_write32(&ctx, link+0x14, joint);
+    victor_shadow(&ctx, link, joint, actor);
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    for (unsigned i = 0; i < 12; ++i) mem_write32(&ctx, matrix+4*i, 0x900+i);
+    victor_shadow_skin(&ctx, node+0x38, matrix);
+    for (unsigned i = 0; i < 12; ++i) assert(mem_read32(&ctx, matrix+4*i) == 0x900+i);
+    // At 30 Hz both draw paths are disabled.
+    ctx.hz = 30;
+    tick(&ctx, 6);
+    victor_begin(&ctx);
+    mem_write32(&ctx, link+8, node);
+    mem_write32(&ctx, link+0x14, joint);
+    victor_shadow(&ctx, link, joint, actor);
+    victor_shadow_pose(&ctx, actor);
+    tick(&ctx, 7);
+    visual.last = victor_now(&ctx);
+    for (unsigned i = 0; i < 12; ++i) mem_write32(&ctx, matrix+4*i, 0x900+i);
+    victor_shadow_skin(&ctx, node+0x38, matrix);
+    for (unsigned i = 0; i < 12; ++i) assert(mem_read32(&ctx, matrix+4*i) == 0x900+i);
 }
 
 static uint32_t scene_calls[4];
@@ -634,6 +780,17 @@ static void test_demo_order(uint32_t publisher, uint32_t actor_slot) {
     assert(scene_count == 1 && scene_calls[0] == 0x003A7F50 && ctx.r[1] == node);
     mem_write32(&ctx, actor+0x44, joint);
     assert(victor_publish_skin(&ctx, 0, actor) && scene_count == 1);
+    // D5: with the model detached, sampling falls back to the skin
+    // publisher; the RHand node must still evaluate on the extra pass.
+    mem_write32(&ctx, link+4, joint);
+    victor_skin(&ctx, actor, node, 0, 0x003A7F50);
+    visual.count = 0;
+    victor_track(&ctx, actor, 0x003A91A0);
+    assert(visual.count == 1);
+    scene_count = 0;
+    assert(victor_sample(&ctx, 8192, visual.tracks[0], 0));
+    assert(scene_count == 3 && scene_calls[0] == 0x003A8E18 &&
+           scene_calls[1] == 0x003A7F50 && scene_calls[2] == 0x003095F4);
     ctx.hz = 30;
     victor_begin(&ctx);
     victor_model(&ctx, model, actor, publisher);
@@ -807,6 +964,7 @@ int main(void) {
     test_script_camera();
     test_lens_binding();
     test_shadow_draw();
+    test_skin_shadow();
     test_player_shadow(0x4022a);
     test_player_shadow(0x50229);
     test_hair_pose();

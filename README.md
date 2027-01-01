@@ -95,9 +95,9 @@ The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided a
 
 ### Frame dumps
 
-Press **F7** during play to save the last 600 emulator steps to a ZIP in `frame-dumps` next to the executable (or under your selected data folder). That covers about ten seconds at 60 Hz or twenty at 30 Hz. You can press F7 while paused. Starting another game or loading a save state clears the history.
+Press **F7** during play to save the last 300 emulator steps to a ZIP in `frame-dumps` next to the executable (or under your selected data folder). That covers about five seconds at 60 Hz or ten at 30 Hz. You can press F7 while paused. Starting another game or loading a save state clears the history.
 
-Turn on **Show display rate** for a frame number you can match to screenshots. The ZIP includes per-step timing, presentation results, top-screen swaps, rendering counters, guest clock and gamepad input in `frames.csv`. Compatible recompiled games also provide camera, model and first joint matrices in `transforms.csv` and update calls and animation steps in `evaluators.csv`. See `about.txt` inside for field definitions and limits. The dump stays local and contains no screenshots or audio.
+Turn on **Show display rate** for a frame number you can match to the collages. The ZIP includes per-step timing, presentation results, top-screen swaps, rendering counters, guest clock and gamepad input in `frames.csv`. Compatible recompiled games also provide camera, model and first joint matrices in `transforms.csv` and update calls and animation steps in `evaluators.csv`. Top-screen thumbnails of every saved step are packed into labelled contact-sheet PNGs under `collages/`, 30 frames per collage in chronological order. See `about.txt` inside for field definitions and limits. The dump stays local and contains no audio.
 
 ### Better Textures
 

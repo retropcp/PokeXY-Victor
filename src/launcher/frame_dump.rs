@@ -1,5 +1,7 @@
-//! F7 snapshots the last 600 emulator steps. All timings are host timings.
-//! No screen readback, input hooks, filesystem writes or sleeps in record().
+//! F7 snapshots the last 300 emulator steps. All timings are host timings.
+//! Each step also keeps a 200x120 top-screen thumbnail, written as labelled
+//! 30-frame collage PNGs alongside the CSVs. No input hooks, filesystem writes
+//! or sleeps happen in record(); only the top-screen readback and downscale do.
 use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
@@ -9,9 +11,15 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use zakuro_common::Screen;
 use zakuro_core::{services::hid::InputState, System};
-const LIMIT: usize = 600;
+const LIMIT: usize = 300;
 const WORDS: usize = 1 + 384 * 16;
+const TILE_WIDTH: usize = 200;
+const TILE_HEIGHT: usize = 120;
+const COLLAGE_COLS: usize = 10;
+const COLLAGE_ROWS: usize = 3;
+const FRAMES_PER_COLLAGE: usize = COLLAGE_COLS * COLLAGE_ROWS;
 
 pub struct Timing {
     start: Instant,
@@ -59,17 +67,24 @@ struct Frame {
     trace: Option<Box<[u32]>>,
 }
 
+struct Shot {
+    frame: u64,
+    top: Box<[u8]>,
+}
+
 #[derive(Default)]
 pub struct History {
     frames: VecDeque<Arc<Frame>>,
+    shots: VecDeque<Arc<Shot>>,
     job: Option<JoinHandle<io::Result<PathBuf>>>,
 }
 
 impl History {
     pub fn reset(&mut self) {
         self.frames.clear();
+        self.shots.clear();
     }
-    pub fn record(&mut self, id: u64, sys: &System, timing: Timing) {
+    pub fn record(&mut self, id: u64, sys: &mut System, timing: Timing) {
         let gpu = &sys.gpu;
         let a = &gpu.framebuffers[0];
         let b = &gpu.framebuffers[1];
@@ -133,6 +148,14 @@ impl History {
             self.frames.pop_front();
         }
         self.frames.push_back(Arc::new(frame));
+        let shot = Shot {
+            frame: id,
+            top: capture_top(sys),
+        };
+        if self.shots.len() == LIMIT {
+            self.shots.pop_front();
+        }
+        self.shots.push_back(Arc::new(shot));
     }
     pub fn save(&mut self, root: &Path) -> String {
         if self.job.is_some() {
@@ -144,9 +167,10 @@ impl History {
         let id = last.id;
         let path = root.join("frame-dumps");
         let snapshot = self.frames.clone();
+        let shots = self.shots.clone();
         match std::thread::Builder::new()
             .name("frame-dump".into())
-            .spawn(move || write_dump(&path, &snapshot))
+            .spawn(move || write_dump(&path, &snapshot, &shots))
         {
             Ok(job) => {
                 self.job = Some(job);
@@ -187,7 +211,203 @@ impl Drop for History {
     }
 }
 
-fn write_dump(dir: &Path, frames: &VecDeque<Arc<Frame>>) -> io::Result<PathBuf> {
+/// Read the top screen and box-filter it down to the collage tile size.
+fn capture_top(sys: &mut System) -> Box<[u8]> {
+    let screen = Screen::Top;
+    let (width, height) = (screen.width() as usize, screen.height() as usize);
+    let source = sys.read_screen(screen);
+    let mut out = vec![0u8; TILE_WIDTH * TILE_HEIGHT * 4];
+    if source.len() != width * height * 4 {
+        return out.into_boxed_slice();
+    }
+    if width == TILE_WIDTH * 2 && height == TILE_HEIGHT * 2 {
+        for y in 0..TILE_HEIGHT {
+            for x in 0..TILE_WIDTH {
+                let mut sum = [0u32; 4];
+                for dy in 0..2 {
+                    let row = (y * 2 + dy) * width;
+                    for dx in 0..2 {
+                        let at = (row + x * 2 + dx) * 4;
+                        for (c, s) in sum.iter_mut().enumerate() {
+                            *s += source[at + c] as u32;
+                        }
+                    }
+                }
+                let at = (y * TILE_WIDTH + x) * 4;
+                for (c, s) in sum.iter().enumerate() {
+                    out[at + c] = ((s + 2) / 4) as u8;
+                }
+            }
+        }
+    } else {
+        for y in 0..TILE_HEIGHT {
+            let sy = y * height / TILE_HEIGHT;
+            for x in 0..TILE_WIDTH {
+                let sx = x * width / TILE_WIDTH;
+                let src = (sy * width + sx) * 4;
+                let dst = (y * TILE_WIDTH + x) * 4;
+                out[dst..dst + 4].copy_from_slice(&source[src..src + 4]);
+            }
+        }
+    }
+    out.into_boxed_slice()
+}
+
+fn glyph(c: char) -> [u8; 7] {
+    match c {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        _ => [0; 7],
+    }
+}
+
+fn draw_label(tile: &mut [u8], label: &str) {
+    const SCALE: usize = 2;
+    const PAD: usize = 2;
+    let glyph_w = 5 * SCALE;
+    let gap = SCALE;
+    let count = label.chars().count();
+    let text_w = count * glyph_w + count.saturating_sub(1) * gap;
+    let text_h = 7 * SCALE;
+    let box_w = (text_w + PAD * 2).min(TILE_WIDTH);
+    let box_h = (text_h + PAD * 2).min(TILE_HEIGHT);
+    for y in 0..box_h {
+        for x in 0..box_w {
+            let at = (y * TILE_WIDTH + x) * 4;
+            tile[at..at + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+    for (i, c) in label.chars().enumerate() {
+        let base_x = PAD + i * (glyph_w + gap);
+        if base_x >= TILE_WIDTH {
+            break;
+        }
+        for (ry, bits) in glyph(c).iter().enumerate() {
+            for rx in 0..5 {
+                if bits & (1 << (4 - rx)) == 0 {
+                    continue;
+                }
+                for sy in 0..SCALE {
+                    let y = PAD + ry * SCALE + sy;
+                    if y >= TILE_HEIGHT {
+                        continue;
+                    }
+                    for sx in 0..SCALE {
+                        let x = base_x + rx * SCALE + sx;
+                        if x >= TILE_WIDTH {
+                            continue;
+                        }
+                        let at = (y * TILE_WIDTH + x) * 4;
+                        tile[at..at + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn make_collage(shots: &[&Arc<Shot>]) -> Vec<u8> {
+    let rows = shots.len().div_ceil(COLLAGE_COLS).max(1);
+    let width = COLLAGE_COLS * TILE_WIDTH;
+    let height = rows * TILE_HEIGHT;
+    let mut sheet = vec![0u8; width * height * 4];
+    for pixel in sheet.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    for (i, shot) in shots.iter().enumerate() {
+        let mut tile = shot.top.to_vec();
+        draw_label(&mut tile, &format!("#{}", shot.frame));
+        let cx = i % COLLAGE_COLS;
+        let cy = i / COLLAGE_COLS;
+        for y in 0..TILE_HEIGHT {
+            let src = y * TILE_WIDTH * 4;
+            let dst = ((cy * TILE_HEIGHT + y) * width + cx * TILE_WIDTH) * 4;
+            sheet[dst..dst + TILE_WIDTH * 4].copy_from_slice(&tile[src..src + TILE_WIDTH * 4]);
+        }
+    }
+    sheet
+}
+
+/// minimal PNG (8-bit RGBA, stored DEFLATE blocks; the zip layer compresses)
+fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for (i, entry) in table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+            *entry = c;
+        }
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let at = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[at..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    let mut raw = Vec::with_capacity((width * 4 + 1) as usize * height as usize);
+    let row = (width * 4) as usize;
+    for y in 0..height as usize {
+        raw.push(0); // filter: none
+        raw.extend_from_slice(&rgba[y * row..(y + 1) * row]);
+    }
+    let mut idat = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 6);
+    idat.extend_from_slice(&[0x78, 0x01]); // zlib, fastest/no compression hint
+    let mut blocks = raw.chunks(65535).peekable();
+    loop {
+        let block = blocks.next().unwrap_or(&[]);
+        let last = blocks.peek().is_none();
+        idat.push(if last { 1 } else { 0 });
+        let len = block.len() as u16;
+        idat.extend_from_slice(&len.to_le_bytes());
+        idat.extend_from_slice(&(!len).to_le_bytes());
+        idat.extend_from_slice(block);
+        if last {
+            break;
+        }
+    }
+    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn write_dump(
+    dir: &Path,
+    frames: &VecDeque<Arc<Frame>>,
+    shots: &VecDeque<Arc<Shot>>,
+) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let first = frames
         .front()
@@ -350,17 +570,36 @@ fn write_dump(dir: &Path, frames: &VecDeque<Arc<Frame>>) -> io::Result<PathBuf> 
             )?;
         }
     }
+    let collage_count = shots.len().div_ceil(FRAMES_PER_COLLAGE);
     z.start_file("about.txt", opt)?;
     writeln!(
         z,
-        "PokeXY-Victor frame dump v1\nGame {:016X}\nBuild {}\n{} frames, #{} through #{}\n",
+        "PokeXY-Victor frame dump v1\nGame {:016X}\nBuild {}\n{} frames, #{} through #{}\n{} collages under collages/ ({} top-screen thumbnails, {FRAMES_PER_COLLAGE} per collage)\n",
         last.program,
         zakuro_core::recompiled::BUILD_STAMP,
         frames.len(),
         first.id,
-        last.id
+        last.id,
+        collage_count,
+        shots.len(),
     )?;
     z.write_all(include_bytes!("frame_format.txt"))?;
+    let shot_slice: Vec<&Arc<Shot>> = shots.iter().collect();
+    for page in shot_slice.chunks(FRAMES_PER_COLLAGE) {
+        let first = page.first().unwrap().frame;
+        let last = page.last().unwrap().frame;
+        let rows = page.len().div_ceil(COLLAGE_COLS).max(1);
+        let rgba = make_collage(page);
+        z.start_file(
+            format!("collages/frames-{first:06}-{last:06}.png"),
+            opt,
+        )?;
+        z.write_all(&png_rgba(
+            (COLLAGE_COLS * TILE_WIDTH) as u32,
+            (rows * TILE_HEIGHT) as u32,
+            &rgba,
+        ))?;
+    }
     z.finish()?.flush()?;
     drop(z);
     fs::rename(tmp, &path)?;
@@ -375,7 +614,7 @@ mod tests {
     #[test]
     fn frame_dump_retains_only_completed_steps_and_writes_the_snapshot() {
         let mut h = History::default();
-        let sys = System::new(Default::default());
+        let mut sys = System::new(Default::default());
         let root = std::env::temp_dir().join(format!("victor-frame-test-{}", std::process::id()));
         let start = Instant::now();
         for i in 1..=605 {
@@ -384,22 +623,38 @@ mod tests {
                 t.present = "submitted";
                 t.present_at = Some(t.start + Duration::from_millis(5));
             }
-            h.record(i, &sys, t);
+            h.record(i, &mut sys, t);
         }
-        assert_eq!(h.frames.len(), 600);
-        assert_eq!(h.frames.front().unwrap().id, 6);
-        let path = write_dump(&root, &h.frames).unwrap();
+        assert_eq!(h.frames.len(), 300);
+        assert_eq!(h.shots.len(), 300);
+        assert_eq!(h.frames.front().unwrap().id, 306);
+        let path = write_dump(&root, &h.frames, &h.shots).unwrap();
         h.reset();
         assert!(h.frames.is_empty());
+        assert!(h.shots.is_empty());
         {
             let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-            assert_eq!(zip.len(), 4);
+            assert_eq!(zip.len(), 14);
+            let mut names = Vec::new();
+            for i in 0..zip.len() {
+                names.push(zip.by_index(i).unwrap().name().to_string());
+            }
+            assert!(names.contains(&"collages/frames-000306-000335.png".to_string()));
+            assert!(names.contains(&"collages/frames-000576-000605.png".to_string()));
+            let mut png = Vec::new();
+            zip.by_name("collages/frames-000306-000335.png")
+                .unwrap()
+                .read_to_end(&mut png)
+                .unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2000);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 360);
             let mut csv = String::new();
             zip.by_name("frames.csv")
                 .unwrap()
                 .read_to_string(&mut csv)
                 .unwrap();
-            assert_eq!(csv.lines().count(), 601);
+            assert_eq!(csv.lines().count(), 301);
             let columns = csv.lines().next().unwrap().split(',').count();
             assert!(csv.lines().all(|line| line.split(',').count() == columns));
             assert_eq!(csv.lines().nth(3).unwrap().split(',').nth(8), Some("32000"));

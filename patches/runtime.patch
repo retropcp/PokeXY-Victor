@@ -6555,3 +6555,35 @@ index 5199c13..d8ea8af 100644
          .arg(if xz { "-xJf" } else { "-xf" })
          .arg(archive)
          .arg("-C")
+diff --git a/crates/zakuro-gpu/src/backend/vulkan.rs b/crates/zakuro-gpu/src/backend/vulkan.rs
+--- a/crates/zakuro-gpu/src/backend/vulkan.rs
++++ b/crates/zakuro-gpu/src/backend/vulkan.rs
+@@ -831,6 +831,13 @@
+             self.defer(overlay);
+             return Ok(());
+         }
++        if top.is_empty() && bottom.is_empty() && right.is_empty() {
++            // The guest submitted no draws this frame (60 Hz pacing can
++            // run ahead of the presented tick); presenting would blank
++            // the window for one frame. Hold the previous image.
++            self.defer(overlay);
++            return Ok(());
++        }
+ 
+         let frame = self.frame;
+         let fence = self.in_flight[frame];
+diff --git a/crates/zakuro-gpu/src/backend/gl.rs b/crates/zakuro-gpu/src/backend/gl.rs
+--- a/crates/zakuro-gpu/src/backend/gl.rs
++++ b/crates/zakuro-gpu/src/backend/gl.rs
+@@ -323,6 +323,11 @@
+         right: ScreenImage<'_>,
+         overlay: &Overlay,
+     ) -> Result<(), PresentError> {
++        if top.is_empty() && bottom.is_empty() && right.is_empty() {
++            // No draws this frame; leave the backbuffer untouched so the
++            // caller's swap holds the previous frame instead of a clear.
++            return Ok(());
++        }
+         if !top.is_empty() {
+             self.upload(0, &top);
+         }

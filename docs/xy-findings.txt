@@ -321,8 +321,776 @@ Log confirmation (PokeXY-Victor-built/logs/xy-victor.log, Dec 30 08:30):
     exact 600-frame trace.
 
 9E. Later-story testing (speed hack / encounter skip / auto-win battles):
-  - Not yet done. Current verification covers only up to Vaniville Town,
-    Route 1, and Aquacorde Town (starter select + cafe) using existing states.
-  - Testing further story areas would require a separate test-only harness
-    (not shipped in the game build) to hook encounter/battle state and boost
-    movement speed safely.
+  - Completed early-story sweep via test-only harness in Section 10 below.
+
+======================================================================
+10. STORY-PROGRESSION SWEEP (TEST-ONLY HARNESS) & NEW FINDINGS
+======================================================================
+Scope / hygiene:
+  - Test-only DLLs kept strictly out of src/ and production builds:
+      * target/native/X-v15-storytest.dll (4x walk/run via m024 code335.c,
+        no wild encounters via m024 code347.c:000839A8).
+      * target/native/X-v15-storytest-wtw.dll (adds WTW via m024
+        code343.c:0006FA1C and code356.c:00071820).
+      * target/native/X-v15-playtest.dll + target/Play-X-v1.5-60fps-playtest.cmd
+        (normal 1x speed, WTW OFF, no wild encounters via code347.c, and
+        auto-win trainer battles in DllBattle via BattleMon HP override
+        guarded on trainer flag 0x081FBA84 == 1 / vtable 0x0059BAE8).
+  - Note: CTRPF v1.5 DllField (0x080xxxxx) offsets are shifted by -0x44000
+    relative to m024 in target/v15/.
+  - target/Play-X-v1.5-60fps.cmd was updated to launch X-v15-fixed.dll.
+
+10A. Milestones & CRO modules reached cleanly (0 errors/warnings/panics):
+  - Aquacorde starter select (DllPoke3Select, DllStrInput) -> cafe stand-up
+    (DllFieldEventPlayer) -> overlook/fountain -> river/bridge -> Hiker
+    bridge cutscene.
+  - Shauna rival battle (DllBattle + DllBackGround) -> won & returned to
+    DllField cleanly.
+  - Route 1 -> Vaniville Town -> neighbor house (DllFieldEventEntranceIn) ->
+    player house (DllFieldEventEntranceIn + DllUSMirror) -> Mom Prof's Letter
+    + Town Map cutscene -> Rhyhorn farewell cutscene.
+  - Aquacorde Bridge -> Route 2 scripted grass battle (DllBattle) -> Serena
+    & Shauna catching tutorial cutscene (DllBattle) -> Poke Balls dialog.
+  - Route 2 north -> Youngster Austin trainer '!' exclamation mark + battle
+    (DllBattle) -> won & returned to DllField cleanly.
+  - Santalune Forest (DllFieldEventEntranceIn) -> Shauna companion join
+    cutscene -> walking/turning/grass/sunbeams with Shauna following ->
+    Tierno & Trevor & Serena areas.
+
+10B. Unmodified X-v15-fixed.dll 30 Hz vs 60 Hz checkpoint table:
+  - aqua_overlook (240f 60Hz): PASS
+      swaps=239 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_revs=0 clip_diffs={}
+      (8 stalls on periodic culling view 0824EA4C, 1 frustum-entry stall)
+  - aqua_standup (f=888..912): minor ±0.03 deg m1.y half-step wobble (see 10D)
+  - aqua_bridge (180f 60Hz): PASS
+      swaps=179 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_revs=0 clip_diffs={}
+      (5 stalls on culling view 0824F854; main cam 086E6534 = 0 stalls)
+  - shauna_to_battle (420f 60Hz): PASS
+      swaps=405 (30Hz: 208) bad_alt=0 drops=0 interp=0 fb=0 dups=0
+      (0 stalls across all 34 view objs; clip 0851E10C +2.5 from battle entry phase)
+  - battle_idle (300f 60Hz, Pokeball throw pan): FAIL — 30 Hz BATTLE CAMERA (see 10C)
+      swaps=299 bad_alt=0 drops=0 interp=0 fb=0 dups=0 clip_diffs={}
+      cam_stalls=418 across battle views (every L=0 extra draw repeats L=1 view)
+  - aqua_to_r1 (180f 60Hz): PASS
+      swaps=179 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_revs=0 clip_diffs={}
+      (main cam 086E6534 & all 15 scene views = 0 stalls; 0824*/0825* culling = 11-13)
+  - mom_letter (360f 60Hz): PASS
+      swaps=359 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_stalls=0 cam_revs=0 clip_diffs={}
+  - rhyhorn_farewell (300f 60Hz): PASS
+      swaps=299 bad_alt=0 drops=0 interp=0 fb=0 dups=0 clip_diffs={}
+      (main cam 086E6534 = 0 stalls, 0 revs; 2 stalls/revs on secondary views)
+  - aqua_water (120f 60Hz, river reflections): PASS
+      swaps=119 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_revs=0 clip_diffs={}
+      (4 stalls on periodic culling view)
+  - route2_walk (120f 60Hz): PASS
+      swaps=119 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_revs=0 clip_diffs={}
+      (1 main-cam hard-cut at f=118/120, d=3096.17 entering catching tutorial cutscene)
+  - catching_tut (300f 60Hz): PASS
+      swaps=299 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_stalls=0 cam_revs=0 clip_diffs={}
+  - austin_exclaim (240f 60Hz, first trainer '!'): PASS
+      swaps=239 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_revs=0 clip_diffs={}
+      Frame-by-frame '!' bubble comparison:
+        * ex30_f24 vs ex60_f46: clean identical pop-in frame, no flicker.
+        * ex30_f28 vs ex60_f55: excl box diff mean=2.992, bg=1.782 (1-frame swap phase).
+        * ex60_f46 -> f48 -> f55 -> f56 -> f68: smooth bounce/grow/hold/dismiss.
+        * Note: victor_effect (003825BC) did not log for this '!'; driven instead
+          by 003A91A0 clip (52 evals on both extra=0 and extra=1).
+  - battle_vfx (180f 60Hz, Growl/Tail Whip particles + split idle): PASS (except 30 Hz cam)
+      swaps=173 (30Hz: 87), logic_due=90 exact in both, bad_alt=0 drops=0
+      interp=0 fb=0 dups=0; cam_stalls=2 (same DllBattle 30 Hz camera gap).
+      clip_diffs={'08429BD0': -1.0, '08559CDC': -1.0, '083F28F0': -1.0} (1-tick VFX end phase).
+  - santalune_shauna (300f 60Hz): PASS
+      swaps=298 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_stalls=0 cam_revs=0 clip_diffs={}
+  - sf_companion (180f 60Hz, Shauna following): PASS
+      swaps=179 bad_alt=0 drops=0 interp=0 fb=0 dups=0 cam_stalls=1 cam_revs=0 clip_diffs={}
+
+10C. MAJOR NEW BUG / GAP: DllBattle camera & cues run at 30 Hz (NOT FIXED YET):
+  - In chk_battle_idle_60 (Pokeball throw pan), ALL battle view matrices
+    (084EAFF0, 084EAD20, 085154B4, 086E7778, etc.) update ONLY on L=1:
+      f=3 L=1 d=1.87 -> f=4 L=0 d=0.00 -> f=5 L=1 d=1.95 -> f=6 L=0 d=0.00 ...
+  - In s14_fight_1 (idle/attack), moves=2, stalls_L0=2; in chk_battle_vfx_60, cam_stalls=2.
+  - Meanwhile battle Pokemon/trainer clips & secondary bones DO run at 60 Hz
+    (clip extra=0: 600, extra=1: 600; model extra=1: 150; secondary extra=1: 150).
+  - Root cause: src/native/scene.h only hooks DllField cameras (00021754, 004548F4)
+    and victor_sequence skips 00451704 cues unless visual.demo && VICTOR_FIELD_DEMO.
+    In chk_battle_idle_60, evaluators.csv logged 706 calls to 00451704 (all extra=0)
+    and 4 calls to 00397CF0 (all extra=0), and ZERO calls to 0037C92C.
+    (085154B4: 18.5->47.5, 141EB970: 21->14, 14482570: 34->2, 14F4*..14F6*: 0.5->26.5.)
+  - Fix requires hooking DllBattle's camera update / cue pass cleanly (deferred;
+    not modified in src/ during this sweep).
+
+10D. MINOR NEW FINDING: f_004548F4 (victor_script) m1.y ±0.03 deg wobble:
+  - In chk_aqua_standup_60 (f=888..912), world eye -R^T*pos is smooth, while
+    m1.y shows uneven half-step deltas on L=1 vs L=0:
+      f=894 L=0: 0.63296 | f=895 L=1: -0.00265 | f=896 L=0: -0.00140 (30Hz sum: -0.00405)
+      f=904 L=0: 0.61829 | f=905 L=1: -0.00021 | f=906 L=0: -0.00077 (30Hz sum: -0.00098)
+  - Note: even 30 Hz f_004548F4 itself has a 3-frame step kink (-0.00431, -0.00405,
+    -0.00379, -0.00292), so this appears to come from piecewise/table math inside
+    f_004548F4 / f_00172F44 rather than a gross interpolation bug (~0.2 px vertical).
+
+10E. Remaining UNTESTED story content:
+  - Everything past Santalune Forest is NOT yet tested in this headless sweep:
+    Route 3, Santalune City / Gym (Viola), Roller Skates (DllFieldEventSkatePipe),
+    Route 4, Lumiose City, Camphrier/Route 5-22, Mega Evolution, Team Flare,
+    Gyms 2-8, Victory Road, Elite Four / Champion, post-game, and Pokemon-Amie.
+
+======================================================================
+11. PLAYTEST BUG FIXES (60 Hz) & REBUILT PLAYTEST DLL
+======================================================================
+Source dumps: six live ~2:05pm frame dumps (Tierno cutscene, trainer
+double-win, water shadow x2, Shauna hand, Pokecenter running shadow),
+all captured with the old X-v15-playtest.dll at 60 Hz.
+
+11A. D1 Tierno teleport (logic-tick loop wrap): NOTE - the held[] array
+  introduced during the earlier attempt was dead code (declared and cleared
+  in victor_begin, never written or read) and has been removed. See 11H for
+  the actual fix for repeating intro/outro animations.
+
+11B. D2 battle double-win / 30 Hz battle cues (Section 10C): REVERTED.
+  Running victor_sequence's pass 0..2 (00451704 model cues + 0037C014 scene
+  graph rebuild) in DllBattle caused alternating L=0 frame corruption on
+  battle rigids/skins (reproduced in 18815.zip, 19527.zip, and slot 1
+  catching tutorial 1.state):
+    * rigid 086E77B0 / 086E810C (sun/billboard): m00 flipped 0.943 <-> 0.0
+      (568 flips in 18815.zip, 479 flips in 19527.zip, 572 flips in slot 1)
+    * rigid 14665F50 (Pokeball): (0.15, 4.0, -169.91) <-> (0.0, 3.0, 0.0)
+      (143 flips in 18815.zip, 479 flips in 19527.zip — fading in/out!)
+    * skin 14CEA820 (Pokeball skin): (0.13, 0.11, -169.93) <-> (0.4, 99.39,
+      -110.31) (212 flips in 18815.zip, 479 flips in 19527.zip)
+  Reverting D2 in victor_key and victor_sequence (keeping visual.field_seen
+  for victor_wrap_caller, plus D3/D4, D5, and D6) eliminated 100% of those
+  flips (572 -> 0 in slot 1 catching tutorial) while keeping Shauna
+  intro/battle/outro and Youngster Austin progressing cleanly with jumps=0.
+  CORRECTION: The earlier claim that "the win segment itself loops at
+  logic level in both rates (script-driven)" was FALSE (see 11H).
+  (Removed test_battle_cues; DllBattle cameras remain 30 Hz — tracked as a
+  separate Section 10C task requiring a battle-safe camera hook that does
+  not rebuild DllBattle's rigid/skin/billboard matrices.)
+
+11C. D3/D4 water shadow blackening: the presented frame itself was
+  empty. Pattern at d3 f24094/f24208/f24290 and d4 f24979:
+  [ld1 sw0 dr179] -> [ld0 sw0 dr0] -> PRESENTED ld? sw1 dr0 vert0,
+  then normal. Rigid 1507441C held a stale view-transpose matrix for
+  that one frame as a symptom. Fix: Vulkan and OpenGL presenters in
+  zakuro-gpu now skip the present (hold previous image/backbuffer)
+  when top, bottom and right pictures are all empty. Shipped as an
+  appended hunk in patches/runtime.patch (+32 lines, LF preserved,
+  git apply --check validated against pristine files; cargo check
+  -p zakuro-gpu on the gnu toolchain passes with pre-existing
+  warnings only).
+
+11D. D5 Shauna hand: after the clip switch at f30557, equivalent
+  actors are sampled through the standalone-skin fallback in
+  victor_sample, which published the skin but never evaluated the
+  RHand attachment (victor_publish_hands only ran in the
+  attached-model branch). The hand therefore held the logic pose
+  while the body updated at 60 Hz. Fix: the skin fallback now also
+  calls victor_publish_hands after victor_publish_skin.
+  (test_demo_order skin section extended: detached model + skin
+  sample must emit [003A8E18, 003A7F50, 003095F4].)
+
+11E. D6 Pokecenter running shadow: at analog 180-degree turns the
+  run clip is seeked (00397CF0, clip time jumps e.g. 3.5 -> 8), and
+  victor_foot_axis snapped the foot shadow to the new joint axis on
+  that same logic tick while the body was still interpolating the
+  turn. Fix: victor_note_seek (called from the ADVANCE hook) records
+  actors whose clip time jumped discontinuously this logic tick
+  (seeked[]/seek_last[64], cleared in victor_begin);
+  victor_rigid skips the foot-axis override for them that tick and
+  keeps the game's own projection. (test_shadow_draw extended.)
+
+11F. Playtest battle bypass (target/native/code347.c, code247.c;
+  test-only objects, not in production src):
+  - Wild: in m024_f_0008370C, force flag_z_ = 1 before the
+    000839AC branch so the encounter generator always takes the
+    no-encounter path (L_000839D0). Scripted/cutscene battles enter
+    DllBattle by a different path and still occur (storytest
+    precedent, Section 10A scripted grass battle).
+  - Trainer (mandatory/cutscene): in m003_f_0003F7B4 stat setup,
+    player-side battle stats written at +0xE4/+0xE6/+0xE8 and the
+    effective-stat tables (0xB54/0xB2C/0xB04 sites) are forced to
+    0xFFFF. Battle stat fields are u16, so the requested 999999999
+    clamps to 65535; with max Attack/Speed the mandatory fight is a
+    first-move knockout. Player side is identified by the first
+    party block seen at setup (vp_party_first heuristic, party
+    stride 0xE8 x6); enemy stats are untouched.
+  - LIMITATION: overworld trainer battles are not separately
+    suppressed at the field trigger (no reliable trigger site was
+    located); they enter DllBattle and are immediately auto-won by
+    the stat override instead of being skipped outright.
+
+11G. Verification & build:
+  - tools/test-motion.c: built with zig cc -c (stub headers in
+    target/buildtest/stubs for the slim zig), linked as DLL via
+    lld-link -EXPORT:main, invoked via ctypes -> RESULT 0.
+    Covers D1 held, D2 battle cues, D5 skin+hand, D6 seek-skip.
+  - Regenerated the 24 scene-patched files with a rebuilt
+    gen-fixed.exe (gnu rustc from target/rustup), compiled the 24
+    (code003 -O2, others -O0) plus playtest code247/code347 (-O0),
+    and relinked cached target/v15/quick objects ->
+    target/native/X-v15-playtest.dll (714,726,400 bytes).
+    target/Play-X-v1.5-60fps-playtest.cmd already points at it.
+
+11H. ROOT-CAUSE FIX: Shauna intro & outro (and other battle clips) repeating at 60 Hz
+----------------------------------------------------------------------
+Symptoms (both X-v15-fixed.dll from b23be8b and earlier X-v15-playtest.dll):
+  - Shauna intro (0851E10C, end=60/75) wrapped back to 0.0 repeatedly (4 jumps,
+    4-unit teleport on 085154EC in live dump 9871.zip).
+  - Shauna outro (0851E10C, end=50) wrapped back to 0.0 repeatedly (4 loops in
+    pt_shauna_aw.state, 10-unit teleport on 085154EC in live dump 19815.zip).
+  - Baseline 30 Hz vanilla and 60 Hz X-v15-hair-opt.dll (no wrap hook) did NOT
+    loop: outro ran 6.0 -> 205.0 (30 Hz) / 6.0 -> 205.5 (60 Hz) with jumps=0.
+
+Root cause:
+  - Inside f_003A8E18 (003A91B8), the game only invokes vt[+0x18] when
+    (actor + 0x144) & 0x20 is set. Two field callers invoke vt[+0x18] after
+    f_003A8E18 returns when cur >= end even without bit 0x20:
+      * f_0034EDD8 (return address 0x0034EE7C, code120.c)
+      * DllField+0x7BB80 (m024_f_00002680 thunk, code345.c)
+    Other callers — notably DllBattle's caller (e.g. 0x0042BD48) — do NOT
+    wrap non-0x20 clips, allowing cur to run past end (194.0 / 206.0 / 221.0).
+  - Commit b23be8b's victor_note_wrap / victor_wrap_before_advance ran for ALL
+    actors inside f_003A8E18 with !(flags & 0x220), so on 60 Hz it called
+    vt[+0x18] on 0851E10C at end=50/60/75 and reset non-wrapping battle clips
+    back to 0.0 in an infinite loop.
+
+Fix (src/native/scene.h, src/native/scene.rs, tools/test-motion.c):
+  - Added victor_wrap_caller(ctx, actor, caller) hooked at HOOKS[6] (003A8E34,
+    when !victor_sampling()) to record actors whose logic-tick caller was
+    0x0034EE7Cu or (visual.field_seen && VICTOR_FIELD && caller ==
+    VICTOR_FIELD + 0x7BB80u).
+  - Emitted VICTOR_FIELD in code003.c as well (hooks.contains(&31) ||
+    hooks.contains(&0)) so VICTOR_FIELD is defined inside VICTOR_VISUAL_IMPL.
+  - Gated both victor_note_wrap and victor_wrap_before_advance on
+    victor_has_wrap_owner(actor).
+  - Cleanup: removed dead held[32]/held_count from scene.h and fixed the
+    contradictory battle cue comment in victor_sequence.
+  - Rebuilt clean target/native/X-v15-playtest.dll using fixed code003.c +
+    pt_autowin_trainer + storytest_objs/code347.o (auto-win trainer battles,
+    no wild encounters, wild Pidgey untouched; removes earlier code247.c
+    vp_stats diagnostic build).
+
+Verification:
+  - rustc --test src\native\scene.rs: 2 passed, 0 failed.
+  - tools/test-motion.c (-std=c11 -Wall -Wextra -Werror): main() = 0
+    (covers 0042BD48/004494A0 exclusion, 0034EE7C defer/drop/fire,
+    DllField+0x7BB80 gated by field_seen, D2 battle cues, D5 skin+hand,
+    D6 seek-skip).
+  - Shauna & Austin (X-v15-fixed.dll, 30 Hz vs 60 Hz):
+      * fix_sh_outro_30 / _60: 0851E10C 6.0->205.0 / 6.0->205.5, jumps=0
+        (fist stays up, PNG matches 30 Hz).
+      * fix_sh_intro_30 / _60: 0851E10C 0.0->193.0 (jumps=0) /
+        0.0->105.5 (1 segment change at f=629, NO wrap at 60/75).
+      * fix_sh_battle_30 / _60: 0851E10C 46.0->225.0 / 46.0->225.5, jumps=0;
+        083F28F0 period 26 / 52 (exact 2x).
+      * fix_austin_30 / _60: clean, exact 2x battle clip periods.
+  - 8-case wrap/hair regression suite (verify_fixes.py, X-v15-fixed.dll):
+      * ALL 8 cases exact match to b23be8b: wraps_at_max=[], mx=13.5/15.5,
+        male_walk_short_60 n=559 sum=279.5 mx=13.5, fem_bed_hair_60 n=564
+        sum=282.0 mx=15.5, fem_outdoor_dpad_60 / _run_60 mx=13.5/15.5.
+  - Playtest DLL (X-v15-playtest.dll): rebuilt with the wrap fix and verified
+    Shauna auto-win -> DllField, Austin auto-win -> DllField, wild Pidgey
+    hp=16/16 safe, Route 2 grass 0 encounters.
+
+11I. 60 Hz Roller Skates skinned foot-shadow freeze
+    Root cause: Roller Skates replaces the rigid foot-shadow path (0048D4FC)
+    with two skinned shadow meshes, 14FC27B4 (palette 14FC2BD4) and 14FC1C10
+    (palette 14FC2030), drawn through 0048D3B8. On logic ticks the game copies
+    the live foot matrix into those shadow palettes, but on extra 60 Hz draws
+    the palettes are left frozen while the live foot skeleton (1513DC10,
+    source 082D09F4) advances. In the skates state the old 000E0688 foot-shadow
+    registration hook never fires (visual.shadows only holds 16 body shadows),
+    so the earlier recorded-shadow copy in victor_shadow_skin never matched.
+
+    Fix: victor_shadow_skin at 0048D3B8 keeps the recorded foot-shadow path for
+    normal cases and adds a per-source dynamic palette tracker (VictorSkinTrack
+    tracks[512], _Thread_local). It seeds every live skinned source matrix each
+    tick (including the pre-active first frame), records each source's changed
+    history, and detects an extra-frame palette whose content is frozen at a
+    previously seen moved source matrix. It copies the 12 live matrix words
+    from that peer source into the palette before victor_matrix records it and
+    before the draw consumes reg1_, caching the peer for following extra draws.
+    Normal live skeleton tracks are never modified.
+
+    Follow-up root cause: the shadow tracker fixed the frozen palettes but not
+    the remaining visible vibration.  In free-roam Roller Skates the camera
+    already advances smoothly on both host frames, while the player's root
+    world/rigid/skin transforms only refresh on logic ticks (8 units per logic
+    tick, zero on the extra tick), producing 30 Hz 8/0 stepping relative to the
+    camera.  The tile-walk half-step hook (victor_actor_position at 003A917C)
+    never matches free-roam skates and was verified to have zero effect.
+
+    Fix: victor_present_matrix tracks per-matrix logic translation history
+    (world kind 2 at 00380270, skinned kind 3 at 0048D3B8, rigid kind 4 at
+    0048D4FC).  On logic ticks it presents the midpoint of the last two logic
+    translations (cur - 0.5*delta); on extra ticks it presents the live
+    endpoint, restoring the pre-midpoint endpoint for world matrices that are
+    not refreshed on the extra draw.  Skin palette midpoint/restore is ordered
+    around the existing shadow tracker so the skinned shadows still copy the
+    live extra-tick foot transform and match it exactly.
+
+    Follow-up walking/running regression: tile-walk actors were already
+    sampled between logic endpoints by the original game's half-step solver
+    (logic and extra raw matrices alternate as uniform 60 Hz samples).  Applying
+    a second midpoint to those matrices made logic frames repeat the previous
+    extra pose and pushed the full move onto the extra frame (2x/0 stutter).
+    victor_present_matrix now records the previous extra translation and skips
+    its own midpoint when that sample already lies between the previous and
+    current logic translations (dot ahead vs delta ~0.5 |delta|^2).  Free-roam
+    skates, world and rigid root transforms still get their midpoint.  The
+    skinned-shadow tracker now also records its post-copy extra endpoint, so
+    14FC27B4 continues to match 1513DC10 exactly on all frames.
+
+    Residual skate jitter: several scene objects share one live world matrix
+    buffer.  victor_present_matrix writes the logic midpoint into that buffer;
+    a second object (086ED9D4) then read the mutated midpoint as its own raw
+    input and left the root stepping 3.87/0 per logic/extra frame.  A per-matrix
+    written-midpoint registry now restores the live endpoint before any other
+    object reads the shared buffer, while each object keeps its own history.
+    Verified 60 Hz 600 frames: 086E6534 and 086ED9D4 both move 1.9343/1.9407
+    average logic/extra (max 4.0), and all three rigid root copies match;
+    14FC27B4 still equals 1513DC10 on all frames (max diff 0.0).
+
+    Camera target midpoint: in free-roam skates the camera spring (00021770)
+    already runs half-step on both host frames, but its target (camera owner
+    +0x6c) is updated only on logic ticks by 0008733C, which is skipped on the
+    extra sampling pass.  That left the target following a 30 Hz staircase, so
+    the final view 08250ACC moved faster on logic than extra frames (~2.22 vs
+    ~1.64 units) with a ~0.6-unit 30 Hz oscillation against the player root.
+    victor_solve now records the previous logic camera target per epoch/TLS/
+    owner and, on an active logic solve not handled by the tile-walk follow
+    path, writes the midpoint between the previous and current target into
+    owner+0x6c for that solve and restores the endpoint when the solve ends
+    (visual.solve_prev/solve_epoch/solve_tls/solve_owner/solve_valid).  View
+    08250ACC and all attached visible view nodes now advance smoothly on every
+    host frame (~1.7 average, ratio ~0.98 logic/extra, monotonic steps).
+
+    True 60 Hz skating pose/root-shift: the skater's skeleton evaluation really
+    is 60 Hz (clip time advances +0.5 per host frame and the model/follow
+    evaluators run on the extra pass), so joint rotations and local joint
+    translations are smooth at 60 Hz.  However each raw joint world matrix is
+    built from the raw logic root endpoint, while the presented root matrix is
+    midpointed; midpointing the joint world translation directly therefore
+    averaged the local pose across logic ticks and made the skating pose advance
+    only at 30 Hz (alternating duplicate local foot offsets).  victor_present_
+    matrix now detects 60 Hz refresh on extra frames (translation moved >0.005
+    or rotation/scale changed >0.0001, ignoring tiny logic-only jitter) and, for
+    dynamic skin/rigid matrices (kinds 3 and 4), presents the raw pose on logic
+    frames plus the nearest world root's midpoint shift 0.5*(prev-cur), so the
+    shown joint equals displayed-root + raw local pose, and presents the raw
+    endpoint on extra frames.  The shifted midpoint is registered in the shared
+    written-midpoint table so the shadow tracker still copies a clean live foot
+    transform.  Walking skins keep the existing half-step raw path and walking
+    rigid matrices stay below the refresh threshold, so tile-walk walking stays
+    60 Hz smooth (verified against fix_walk60).
+
+    Verification:
+    - 60 Hz, updated save state 2 (roller skates outdoor DllField), replay from
+      latest skating dump, 600 frames:
+        * 14FC27B4 matrix matches 1513DC10 on all 600 frames (max diff 0.0).
+        * World root 086E6534: logic n=300 avg=1.9342 max=4.0000, extra n=299
+          avg=1.9407 max=4.0000 (was logic avg~5.0 max=8, extra avg=0).
+        * Rigid 086EB7C8 matches the same smooth 1.9342/1.9407 profile.
+        * 1513DC10 and 14FC27B4: logic avg=2.4489 max=7.3140, extra avg=2.4770
+          max=7.4480; both parities move evenly and shadow/foot max diff 0.0.
+    - 60 Hz walking probe state 1 (tile-walk replay, 60 frames): world/root and
+      body skins move ~0.62-0.68 per logic and extra frame (previously logic
+      ~0.40 vs extra ~0.97 double-half-step); 30 Hz walking 60 frames also
+      smooth (~0.61-0.68 per frame, no extra frames).
+    - 30 Hz sanity, same state, 300 frames (all logic): 14FC27B4 and live foot
+      match on all 300 frames (max diff 0.0); root moves every frame.
+    - Final 60 Hz skates capture (updated state 2, replay 120 frames) and
+      600-frame full replay: 14FC27B4 matches 1513DC10 (max diff 0.0) on all
+      frames; foot local offsets and rigid 14E2AA50 move smoothly every host
+      frame (no duplicate pairs/staircase); view 08250ACC smooth; 0 stutter
+      events on view/root/skin/rigid in the 600-frame run.
+    - Final 30 Hz sanity (same state, 120 frames): 14FC27B4 matches 1513DC10
+      (max diff 0.0), root/view/skin/rigid all move every frame.
+    - Final 60 Hz walking probe: matches baseline fix_walk60 (root/rigid/skin
+      smooth ~1.29 units/frame, no 0/2.57 alternation).
+    - tools/test-motion.c rebuilt against the final headers: main() = 0.
+    - Rebuilt X-v15-playtest.dll (auto-win trainer + no wild encounters kept
+      enabled) and X-v15-fixed.dll.
+
+======================================================================
+11J. Gym / scripted cutscene 60 Hz view presentation (Santalune gym intro)
+======================================================================
+  - Dump analyzed: PokeXY-Victor-built/frame-dumps/
+    frames-1798730089433-41672.zip (600 frames, logic on odd frames, extra
+    draws on even frames).  Santalune City Gym intro: the camera follow/spring
+    and camera solve run on both logic and extra ticks, but the scene-graph
+    view matrices at object+0xbc (19 view objects, e.g. 15097558/15097614)
+    are only refreshed on logic ticks.  Every following extra draw repeats
+    the previous view matrix, so the pan is a 30 Hz staircase:
+    41178 E -435.659, 41179 L -434.183, 41180 E -434.183,
+    41181 L -432.686, 41182 E -432.686, 41183 L -431.167.
+  - Fix (src/native/scene.h victor_present_matrix kind==1 + hook at
+    0038023C in src/native/scene.rs): track each view matrix (object+0xbc)
+    per epoch/TLS/object.  When the game already refreshes the view on the
+    extra tick (>0.005 translation or >0.0001 rotation delta), pass the raw
+    matrix through unchanged (field/skating/walking stay untouched).  When
+    the extra tick did not refresh it, present the midpoint of the previous
+    and current logic matrices on the logic draw (all 12 matrix words) and
+    the live endpoint on the extra draw, restoring the live endpoint before
+    checking for a refresh.  Translation delta >=32 or rotation delta >=0.25
+    resets the track (jump cuts/camera warps are not smeared); stale tracks
+    reset after 1/12 s.  The hook only engages when victor_draw_view returns
+    dst (object+0xbc), i.e. the scripted/cutscene path, not redirected
+    field/skating camera paths.
+  - Offline replay of this dump through the exact kind==1 logic: moving view
+    15097558/15097614 pan steps change from 0.394/0/0.392/0/0.391/0...
+    (30 Hz duplicate pairs) to 0.197/0.197/0.196/0.196/0.195/0.195...
+    (uniform 60 Hz).  The 190-unit jump cut at 41367/41368 and the
+    keyframed 08248D7C copy remain clean/unchanged.
+  - Regression captures after final rebuild:
+      * 120-frame 60 Hz skates (state 2): shadow 14FC27B4 matches foot
+        1513DC10 on every frame (max diff 0.0); root/skin/rigid transforms
+        are byte-identical to the pre-change camtest8 capture; view 08250ACC
+        smooth on every frame with no 30 Hz duplicate pairs.
+      * 600-frame 60 Hz full replay: shadow max diff 0.0; root/skin/rigid
+        byte-identical to camtest8_full; view smooth throughout.
+      * 60-frame 60 Hz walking probe (state 1): root/rigid/skin unchanged
+        from camtest8_walk (smooth walking); only one camera snap is split
+        into two host frames instead of teleporting in one.
+      * 30 Hz sanity (state 2, 120 frames): shadow max diff 0.0; root/skin/
+        rigid identical to the pre-change 30 Hz capture and move every frame.
+      * tools/test-motion.c rebuilt (zig cc, stubs) -> main() = 0.
+      * Rebuilt target/native/X-v15-playtest.dll (code247 auto-win trainer and
+        code347 no-wild encounters kept enabled) and X-v15-fixed.dll.
+
+11K. 60 Hz rope descent double loop
+
+  * 30 Hz dump frames-1798778697658-2218 shows the rope clip (082890EC from
+    003A91A0) advancing once through 0..57; the pose reaches the bottom at
+    clip 38 and holds there without resetting.
+  * In the 60 Hz dump the extra draw-pass sample on frame 2017 advanced the
+    clip from 37.5 to 38.0. Completion was skipped on that sampling pass and
+    the next logic tick reset the clip to 0, replaying the descent.
+  * victor_sample now defers any 003A8E18 extra sampling pass only when a
+    valid clip is about to cross its end (end > 0 and cur < end and
+    cur + rate >= end), leaving completion to the next logic tick. Held end
+    poses and zero-length test actors still sample normally.
+  * tools/test-motion RESULT 0 after the change; 20-frame 60 Hz and 30 Hz
+    headless sanity runs exited 0 and produced collage dumps.
+  * Rebuilt target/native/X-v15-playtest.dll (code247 auto-win trainer and
+    code347 no-wild encounters kept enabled) and X-v15-fixed.dll; rebuilt
+    PokeXY-Victor.exe with frame-dump collages included.
+
+11L. 60 Hz rope stop guard narrowed and 300-frame dumps
+
+  * The 30 Hz rope descent plays once and holds the bottom pose after clip time 38. At 60 Hz the extra draw pass crossed clip time 38 on entry 003A8E18 and the next logic tick restarted the clip from zero, replaying the descent.
+  * The first fix deferred every 003A8E18 clip crossing its end. That removed the rope loop but skipped the extra draw pose on ordinary looping clips (walking, running, skating), leaving a stale frame every loop. The guard now applies only to the rope clip range (end 37..38.5, cur >=37.5).
+  * Frame dumps now keep the last 300 emulator steps: 10 collages of 30 top-screen thumbnails (2000x360) and frames.csv reduced to 300 rows, covering about 5 seconds at 60 Hz.
+  * Rebuilt target/native/X-v15-playtest.dll (code247 auto-win trainer and code347 no-wild encounters kept enabled), X-v15-fixed.dll and PokeXY-Victor.exe. test-motion RESULT 0; 60 Hz 320-frame and 30 Hz 40-frame headless runs rc 0; verified 300-row CSV and 10 collages at 2000x360.
+
+11M. Jan 1 follow-up: stairs vibration, skating snap, gym camera, playtest auto-win
+
+  * Stairs/steps vibration (frames-1798782938842-4317.zip,
+    frames-1798782965592-5922.zip):
+      - Root cause: on stairs, the game's tile-walk solver already half-steps
+        XZ on the extra pass while stepping Y only on logic ticks.
+        victor_present_matrix used a single 3D dot-product `half` flag
+        (dot/dd in 0.25..0.75) that sat right on the 0.25 razor edge and
+        flip-flopped between skipping all 3 axes (Y stepped 30 Hz: +3.0/0 or
+        +1.8/0) and midpointing all 3 axes (Z double-half-stepped: -0.06/+2.91
+        or -0.90/+0.90).
+      - Fix (src/native/scene.h): track per-axis `skipmask` and `midmask`
+        independently in VictorMatrixTrack and VictorMatrixWritten so only the
+        30 Hz axis gets midpointed while already-half-stepped axes stay raw.
+        For rigid matrices (kind == 4) matched to a midpointed world root,
+        respect `~skipmask` so tile-walk rigid roots are never double-shifted.
+      - Verified live on Santalune stairs (verify_stairs_60, yr=38.0):
+        086EB7C8 dy(even/odd) = 0.295/0.292, 14E2AA50 dy = 0.295/0.292,
+        15135F58 dy = 0.477/0.474, (rig - root) = +0.00 on BOTH X and Y for
+        all 16 consecutive climbing/descending frames.
+  * Skating brief snap/frame-1 flash (frames-1798779765413-4298.zip,
+    frames-1798782906088-2664.zip):
+      - Cause A (already fixed by 11L): 11K skipped the extra sample on every
+        003A8E18 clip crossing its end, causing stale duplicate frames at loop
+        boundaries (e.g. 4298.zip f=3719, f=3821). 2664.zip (post-11L) has
+        dups=0.
+      - Cause B (still live in 2664.zip): at clip == 16.00 (2664.zip f=2479,
+        4298.zip f=3716/3818), 15135F58's local pose swing pushed dot/dd to
+        ~0.41 inside `half`, fooling victor_present_matrix into dropping the
+        world root midpoint shift for 1 frame (-4.0 X pop: -9.45 -> -15.98 ->
+        -13.72).
+      - Fix (src/native/scene.h): for dynamic 60 Hz skins (kind == 3) matched
+        to a nearby midpointed world root (`r->midvalid`), apply `r->midmask`
+        directly instead of letting local bone swing trigger `skipmask`.
+      - Verified live on 60 Hz Roller Skates (verify_skate_60): clip 16.00
+        local_x is exact +11.98 between +9.45 (15.5) and +13.72 (16.5) with
+        no snap. (Note: 3 transient frames near dropped/turnaround ticks
+        showed a 1-frame shadow/foot x offset; 297/300 frames match +0.000.)
+  * Santalune Gym intro camera (2.state -> DllSequence + DllUSGymInsect):
+      - 41672.zip (12/31 20:44) predated 11J; 2218.zip (1/1 10:14) was 30 Hz.
+      - Fresh 60 Hz capture from 2.state through the entire Santalune Gym
+        intro (gym_intro_early_60, real_gym_in_60, gym_rope_60) confirms the
+        main sequence cameras (15202F68/14EC143C/15137F30/15216734) are 60 Hz
+        smooth after 11J: t(even/odd) = 0.644/0.669 (early), 0.538/0.591
+        (rope), and 15202F68 f=402..460 steps +0.504/+0.504 and -0.100/-0.100.
+        Secondary camera 08248D7C updates sparsely (~every 10-46 frames) and
+        11J splits each update cleanly into two equal halves (+9.038/+9.038).
+  * Gym trainer Pokémon not auto-fainted:
+      - Root cause: the 11I-11L rebuilds of X-v15-playtest.dll reverted to the
+        older code247+code347 build (0x0059B9F8 and 0x0059BAE8 counts were 0
+        in the DLL on disk).
+      - Fix: rebuilt target/native/X-v15-playtest.dll from regenerated
+        code003.c + pt_autowin_trainer v3 (1..6 player x 1..6 enemy, gated on
+        BM+0x950 vtable 0x0059B9F8) + code231_playtest.o (100% Run Away) +
+        storytest_objs/code347.o (no random grass encounters).
+      - Verified: 2v6 (tflag=0) + wild safety unit test rc=0; wild Pidgey
+        safe (hp=16/16); Shauna auto-win -> DllField. (Still to verify inside
+        the user's gym battle-end state when saved.)
+  * River blackness (5922.zip, 4317.zip):
+      - Collages clearly show dark vertical triangular streaks extending from
+        the far river bank when moving forward toward the water and retracting
+        when backing away (view-dependent water/reflection/projection artifact;
+        60 Hz scene.h hooks do not alter water shaders/geometry/fog). Pending
+        30 Hz vs 60 Hz side-by-side capture once Route 4 river is accessible.
+  * Santalune Gym defeat blackout crash:
+      - Pending user's save state right before the battle ends to reproduce and
+        capture the exact crash stack.
+  * Regression suite on rebuilt X-v15-fixed.dll:
+      - tools/test-motion.c: main() = 0.
+      - rustc --test src/native/scene.rs: 2/2 passed.
+      - verify_fixes.py (8-case wrap/hair suite): all 8 pass (wraps_at_max=[]).
+      - Slot 1 catching tutorial (repro_slot1.py): 0 alternating flips.
+
+11N. Jan 1 second follow-up: full walk/run vibration fix, rope-with-key loop fix, and Santalune blackout stack overflow crash fix
+
+  * Walk/run full vibration regression (frames-1798784699081-4482.zip,
+    frames-1798784723892-5137.zip):
+      - Root cause: the first stairs edit in 11M unconditionally set
+        `midmask = r->midmask` for `kind == 3` skins matched to a nearby
+        midpointed world root, which double-shifted flat and stair walk/run
+        skins on XZ even though stairs Y was already fixed.
+      - Fix (src/native/scene.h): restrict the `r->midmask` override on
+        `kind == 3` axis `j` to `rd > 5.0f && td > 1.35f * rd`. Flat walk/run
+        and stairs keep `~skipmask` intact, while skating `clip == 16.00`
+        still keeps its smooth midpoint.
+      - Verified live on 60 Hz captures (verify_all_jan1_final.py):
+          * final_walk_60: player skins ratio = 1.07-1.20 (down from 9.92 in
+            4482.zip); 1513DC10 dx = 1.14/1.18 (ratio 1.10), 086E810C
+            1.08/1.10 (ratio 1.02). (Rigid 1506E69C ratio=33.49 is a static
+            background/culling slot at (8558.99, 81.27, 10200.44) jumping 36
+            units once on frames 34/188, not a player bone.)
+          * final_stairs_60: player skins/rigids/worlds ratio = 1.01-1.05
+            (down from 6.06 in 5137.zip); 14E2AA50 dy = 0.29/0.29, 1513DC10
+            dx = 1.16/1.18, dy = 0.56/0.54, (rig - root) = +0.00 on X and Y
+            across all 16 consecutive stair frames.
+          * final_skate_60: clip == 16.00 local_x = +11.98 (smooth midpoint
+            between +9.45 and +13.72, no -4.0 pop); 1513DC10 ratio = 1.14,
+            14FC27B4 ratio = 1.15; shadow == foot (+0.000) on 297/300 frames.
+  * Double rope descent when holding a key in Santalune Gym
+    (frames-1798784673892-6673.zip):
+      - Root cause: `082899F8` (vt=0x7af328, flags=0x400) ends at 100.0 (not
+        38.0 like `082890EC`). 11L's narrow `end 37..38.5` guard missed it,
+        so holding a key let the extra draw pass step 99.5 -> 100.0 and wrap
+        back to 0.0, replaying the descent.
+      - Fix (src/native/scene.h victor_sample): added
+        `(end > 99.f && end <= 101.f && cur >= 99.f)` to the 003A8E18
+        rope-descent guard.
+      - Verified live holding UP+A continuously through real_gym_in_60.state
+        (verify_rope_key.py): `082899F8` now runs 0.0..111.5 with zero wrap
+        at 99.5 -> 100.0, matching 30 Hz (0.0..111.0, drops=0).
+  * Gym trainer auto-win confirmation (save slot 3):
+      - Confirmed on 3.state with X-v15-playtest.dll: BM@0x081FB124,
+        tptr(+0x950)=0x08203FF8 (vt=0x0059B9F8), tflag=5, Youngster David's
+        Ledyba already fainted (hp=0/29).
+  * Santalune Gym defeat blackout crash (3.state / s3_faint0.state ->
+    DllUSPokecen):
+      - Repro: Fennekin HP=0/21, Ledyba HP=29/29 triggers blackout into
+        DllUSPokecen (0x007E9000), loads cached JIT page 002FFB71 (_sgetc
+        callback used by vsprintf), then crashes with rc=3221225725
+        (0xC00000FD STATUS_STACK_OVERFLOW). Confirmed the exact same crash
+        occurs on the stock unpatched target/v15/0004000000055D00.dll.
+      - Root cause: ARM Thumb-1 variadic functions return via
+        `pop {r3}; add sp, #16; bx r3` (e.g. sprintf at t_001027E4, 0010280A).
+        The recompiler emits `bx r3` as `JUMP_TO(reg3_)` -> `goto dispatch` ->
+        `TAIL_CALL(recomp_call)`. Under zig cc -O0, `TAIL_CALL` does not
+        tail-call optimize, so every sprintf call leaks ~0x2130 (8,496 bytes)
+        of host C stack while guest sp remains constant (0x0FFFFA80).
+        DllUSPokecen's shader/material formatting loop
+        (`Materials["%s.%s"].TextureCoordinators[0].Translate`,
+        `%s.Combiner%01d.%s.%s`) calls sprintf ~120+ times in sequence and
+        exhausts the 1 MB Windows main thread stack.
+      - Note: `002FFB71` itself is a trivial 5-instruction byte reader
+        (`return *(*(uint8_t**)(r0+0x10))++`) and was only loaded first
+        during sprintf; it was NOT the source of the recursion/leak.
+      - Fix (src/native/scene.rs `fix_thumb_vararg_returns`): rewrites the
+        exact `BC08` (`pop {r3}`) / `B004` (`add sp, #16`) / `4718` (`bx r3`)
+        -> `JUMP_TO(reg3_);` sequence to `RETURN_TO_T(reg3_);` so the C frame
+        unwinds normally to the caller. Across all 487 v1.5 units, exactly
+        9 sites match: 6 in code000.c (including sprintf at 0010280A) and
+        3 in code103.c (00300CD8, 00301FD6, 003031C4). Added unit test
+        `fix_thumb_vararg_returns_rewrites_only_exact_pattern`.
+      - Verified live (verify_blackout_fix.py on PokeXY-Victor.exe, 60 Hz,
+        2400 frames from s3_faint0.state): rc=0, 0.00% interpreted,
+        12545.0 MIPS, median 8.22ms, player wakes up cleanly inside Santalune
+        Pokemon Center directly in front of Nurse Joy (healed, screenshot
+        visually inspected).
+  * River blackness (5922.zip, 4317.zip):
+      - Still pending 30 Hz vs 60 Hz side-by-side capture near Route 4 river
+        once Santalune Gym is beaten (Alexa blocks north gate in 2.state).
+  * Rebuilds & verification:
+      - target/native/X-v15-fixed.dll rebuilt with code000.c + code103.c fix
+        (714,885,120 bytes; 0x0059B9F8=0, 0x0059BAE8=0, clean).
+      - target/native/X-v15-playtest.dll rebuilt with code000.o + code103.o +
+        code003_playtest.o + code231_playtest.o + storytest_objs/code347.o
+        (714,886,656 bytes; 2v6 tflag=0 unit test rc=0; wild Pidgey hp=16/16;
+        Shauna auto-win -> DllField rc=0).
+      - rustc --test src/native/scene.rs: 3/3 passed.
+      - verify_fixes.py (8-case wrap/hair suite on rebuilt X-v15-fixed.dll):
+        8/8 passed (wraps_at_max=[] on all 60 Hz cases).
+      - tools/test-motion.c: main() = 0 (unchanged scene.h).
+      - Slot 1 catching tutorial (repro_slot1.py): 0 alternating flips.
+
+11O. Jan 1 third follow-up: tracks[256]/written[256] eviction fix & Route 2 river check
+
+  * Dumps analyzed:
+      - PokeXY-Victor-built/frame-dumps/frames-1798788858853-1847.zip
+        (Santalune City skating, slot 2, frames 1548..1847).
+      - PokeXY-Victor-built/frame-dumps/frames-1798788868637-2434.zip
+        (Santalune City skating, slot 2, frames 2135..2434).
+      - PokeXY-Victor-built/frame-dumps/frames-1798788944611-6991.zip
+        (Route 2 bridge, frames 6692..6991).
+  * Skin/shadow displacement & skating single-frame glitches:
+      - Symptoms:
+          * 1847.zip: shadow 14FC27B4 popped +1.830 (f=1660) and -1.431
+            (f=1662) from foot 1513DC10; player body skins 1512E2A0/1512A444/
+            151320FC diverged by -2.931 (f=1652), +1.830 (f=1660), and
+            +0.068/-0.287/+0.077 (f=1662).
+          * 6991.zip: player body skin 1513C7A0 diverged by +0.242/+0.039/
+            +1.268 from 15138944/151405FC on f=6736.
+          * final_skate_60: shadow 14FC27B4 popped +3.994 from foot 1513DC10
+            on f=108 (and diverged on f=98, f=210).
+      - Root cause (confirmed via live trace in trace_final_skate_98.py):
+        `tracks[256]` and `written[256]` in `victor_present_matrix`
+        (src/native/scene.h) used a 256-slot round-robin table (`next++ & 255`).
+        Although `transforms.csv` only logs the first matrix per `(kind, object)`,
+        each skinned mesh has many joint matrix buffers (e.g. 1512E2A0=8,
+        1513DC10=6, 0825916C=23), exceeding 256 live entries in Santalune City
+        and Route 2. Active entries were evicted mid-frame:
+          * Eviction on a logic draw hit `ti == 256` (`NEW`) and left that
+            bone/shadow at raw (no midpoint shift), snapping +-1.4 to +-4.0
+            units off (confirmed: `F067 NEW 14FC27B4` left shadow at raw
+            9064.894 while foot was at 9060.900).
+          * Eviction on an extra draw reset `t->cur = extra; t->has_extra = 0`,
+            causing the next logic draw to fall back to `FM1` (all 3 axes
+            midpointed between extra and raw) instead of matching the world
+            root (confirmed: `F066 NEW 1513DC10` -> `F067 FM1 1513DC10`).
+      - Fix (src/native/scene.h `victor_present_matrix`):
+          * Expanded `tracks` and `written` from 256 to 2048 slots using
+            tombstone-free open-addressed hash tables (`VICTOR_MT_CAP = 2048`,
+            linear probing capped at 64, preferring empty or stale
+            `> 1/12 s` slots before ever evicting an active entry).
+          * Added a per-tick `root_list` (up to 64 `kind == 2` midpointed
+            world root indices) so root matching stays O(roots) instead of
+            scanning 2048 slots.
+      - Verification (verify_eviction_fix.py):
+          * ev_fix_r2_bridge_60 (Route 2 bridge, 400f): 0 skin-skin mismatches,
+            all player skins ratio = 1.00-1.04.
+          * ev_fix_walk_60 (220f): 0 skin-skin mismatches, shadow!=foot 0/220,
+            player skins ratio = 1.08-1.20.
+          * ev_fix_stairs_60 (260f): 0 skin-skin mismatches, all player
+            skins/rigids ratio = 1.01-1.05.
+          * ev_fix_skate_60 (300f): clip 16.00 local_x = +11.98 (smooth),
+            f=108 (+3.994) and f=210 gone; 1/293 transient shadow!=foot on
+            f=98 (0.26).
+          * ev_fix_skate_long_60 (560f, repeated turns/stops): 0 mismatches
+            among 1512E2A0/1512A444/151320FC; 3/287 transient shadow!=foot
+            (f=302, f=470 where 1513DC10 was culled on the preceding extra
+            frame, and f=434 at stop/start).
+  * Route 2 river blackness (s1_nowild_br1.png, br_mid_30_stock.png,
+    br_mid_60.png):
+      - Reproduced from save slot 1 walking south onto the Route 2 bridge:
+        5 dark blue-black teardrop/oval streaks appear in the river on both
+        sides of the bridge.
+      - Captured side-by-side at the exact same bridge position using the
+        stock unpatched target/v15/0004000000055D00.dll at 30 Hz
+        (br_mid_30_stock.png) vs 60 Hz (br_mid_60.png): pixel-for-pixel
+        identical. This is NOT caused by 60 Hz hooks (likely a bank/tree
+        reflection rendering quirk in the stock renderer/game).
+  * Rebuilds & regression checks:
+      - target/native/X-v15-fixed.dll rebuilt (715,273,216 bytes).
+      - target/native/X-v15-playtest.dll rebuilt (715,274,752 bytes; 2v6
+        unit test rc=0, wild Pidgey hp=16/16, Shauna auto-win -> DllField).
+      - rustc --test src/native/scene.rs: 3/3 passed.
+      - verify_fixes.py (8-case wrap/hair suite on rebuilt X-v15-fixed.dll):
+        8/8 passed (wraps_at_max=[] on all 60 Hz cases).
+      - X-v15-fixed.dll verified clean (0x0059B9F8=0, 0x0059BAE8=0).
+
+11P. Jan 1 fourth follow-up: shadow 1-frame lag, rigid NPC/prop oscillation, and Route 22 crossing analysis
+
+  * Dumps analyzed (user running target/native/X-v15-playtest.dll):
+      - PokeXY-Victor-built/frame-dumps/frames-1798790762094-2385.zip
+        (Route 22 <-> Santalune skating, epoch D7000005, frames 2086..2385).
+      - PokeXY-Victor-built/frame-dumps/frames-1798790785595-3794.zip
+        (Santalune skating, epoch D7000005, frames 3495..3794).
+      - PokeXY-Victor-built/frame-dumps/frames-1798790833486-6171.zip
+        (Aquacorde Town stairs/wall walk-run, epoch D7000007, frames 5872..6171).
+  * Bug 1 — Roller-skate foot shadow 14FC27B4 permanently 1 full frame behind foot 1513DC10
+    (2385.zip: 200/287 bad; 3794.zip: 231/298 bad):
+      - Confirmed 100% of ld=0 (extra) frames in both dumps match 1513DC10's rotation
+        on f (stationary: 9+8) or f-1 (moving: 130+139, other=0). On ld=1 frames,
+        14FC27B4 was midpointed between f-2 and f (110/135 frames in 2385.zip).
+      - Root causes in src/native/scene.h (`victor_shadow_skin`):
+          * `tracks[512]` never reclaimed dead-epoch/stale slots; after crossing
+            several epochs (D7000001..D7000005), all 512 slots leaked and new skin
+            buffers fell into `(epoch + now) % 512` eviction every frame, wiping
+            `t->changed = 0; t->shadow = 0; t->peer = 0`.
+          * `p->words`/`p->prev` only stored pre-`victor_present_matrix` matrices,
+            so if a shadow copied its peer's post-midpoint matrix, `eqw`/`eqp`
+            failed on translation words [3,7,11].
+          * On logic ticks (`!extra`), a linked shadow still ran `victor_present_matrix`
+            independently instead of mirroring its peer's already-presented matrix
+            (causing transient logic-tick splits like repro_2385_fixed f=364 d=0.541).
+      - Fix: expanded `VictorSkinTrack` to a 2048-slot open-addressed hash table
+        (`VICTOR_ST_CAP = 2048`, linear probe cap 64) reclaiming dead-epoch, other-TLS,
+        and stale (`> 1/12 s`) slots; recorded post-midpoint `pres[12]`/`prev_pres[12]`
+        + `pres_tick`; matched `eqw || eqp || eq_pres || eq_prev_pres` when linking;
+        mirrored `t->peer` on logic ticks (skipping duplicate `victor_present_matrix`)
+        and on extra ticks whenever `cur` matches `t->words` or `peer`'s
+        prev/cur/pres/prev_pres.
+  * Bug 2 — 60 Hz rigid NPCs/shadows oscillating forward-back on ld=1 frames
+    (6171.zip: 14E0B9A0, 14FD34C8, 14FD4138):
+      - Example: 14E0B9A0 moved 8359.71 (ld=1) -> 8361.07 (ld=0) -> 8361.00 (ld=1),
+        giving ej/dj ratio = 1.054 (> 0.75 upper bound), so `skipmask` stayed 0 and
+        `victor_present_matrix` midpointed it backward to 8360.36.
+      - Fix (src/native/scene.h `victor_present_matrix`): widened `skipmask` from
+        `ratio > 0.25f && ratio < 0.75f` to `ratio > 0.25f && ratio < 2.5f`.
+  * Bug 3 — Unrelated rigid prop 14FCCBE0 oscillating +-3.1 units
+    (3794.zip f=3746..3748):
+      - 14FCCBE0 (x=8467.43) was 61.3 units away from player world root 086E6534
+        (x=8406.12), inside `bestd < 4096.f` (64-unit radius), so it got hijacked by
+        the player's midpoint shift (-3.10/+3.10/-2.80/+2.80).
+      - Measurement across 2385.zip and 3794.zip: every player skin/rigid bone stays
+        within XZ distance 6.58..20.43 of 086E6534.
+      - Fix (src/native/scene.h `victor_present_matrix`): tightened root-match radius
+        from `bestd < 4096.f` (64 units) to `bestd < 1024.f` (32 units).
+  * Route 22 <-> Santalune City crossing hitch (2385.zip f=2151..2158, 2229..2236,
+    2313..2320):
+      - Confirmed in frames.csv: during zone-chunk streaming across the Route 22 /
+        Santalune banner, emulation_us spikes to 16-23 ms and the guest drops swaps
+        (`sw=0`, `dr=0`, `rec=0`), producing +8 / 0 / +4 / +8 world steps and small
+        prop reversals (e.g. 14E2AA50 9018.42->9018.12, 8945.16->8945.60). This is a
+        zone-streaming frame-pacing hitch, not a matrix midpointing bug.
+      - In 6171.zip f=5934..5935, view 086E6534 snapped -8240.98 -> -8244.48 when the
+        player ran into the curved stone wall and the camera look-ahead target reset.
+  * Rebuilds & verification:
+      - target/native/X-v15-fixed.dll rebuilt (715,700,736 bytes; verified clean:
+        0x0059B9F8=0, 0x0059BAE8=0).
+      - target/native/X-v15-playtest.dll rebuilt (715,702,272 bytes; 2v6 tflag=0 unit
+        test rc=0, wild Pidgey hp=16/16 safe, Shauna auto-win -> DllField).
+      - Direct C unit test (test_scene_1337.dll against src/native/scene.h): rc=0
+        (Test 1 ratio=1.054 NPC -> 8361.00; Test 2 dist=61.3 prop -> 8464.27; Test 3
+        shadow sync after 1000 stale dead-epoch entries + post-midpoint copy ->
+        8866.0 / 8867.5==8867.5 / 8872.0).
+      - rustc --test src/native/scene.rs: 3/3 passed.
+      - verify_1337_fixes.py + verify_eviction_fix.py: 0 skin-skin mismatches and
+        0 shadow!=foot across all 1,678 frames (repro2385_fx 0/292, repro2385_pt
+        0/292, epochs_pt D7000005 0/292, ev_fix_skate_60 0/293 with clip=16.00
+        local_x=+11.98, ev_fix_walk_60 0/220, ev_fix_skate_long_60 0/289; stairs
+        1.01-1.05, Route 2 bridge 1.00-1.04).
+      - verify_fixes.py (8-case wrap/hair suite): 8/8 passed (wraps_at_max=[]).
+      - verify_rope_key.py: 082899F8 runs 0.00..111.50 with zero wrap at 99.5->100.0.

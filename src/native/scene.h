@@ -12,6 +12,8 @@ void victor_effect(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
 void victor_walk(Context *, uint32_t, uint32_t);
 void victor_shadow(Context *, uint32_t, uint32_t, uint32_t);
 void victor_rigid(Context *, uint32_t, uint32_t);
+void victor_shadow_skin(Context *, uint32_t, uint32_t);
+void victor_present_matrix(Context *, unsigned, uint32_t, uint32_t);
 void victor_skin(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
 uint32_t victor_key(Context *, uint32_t, uint32_t, uint32_t, uint32_t);
 void victor_cast(Context *, uint32_t);
@@ -23,7 +25,9 @@ void victor_view(Context *, uint32_t);
 void victor_track(Context *, uint32_t, uint32_t);
 void victor_hair_save(Context *, uint32_t);
 void victor_hair_pose(Context *, uint32_t);
+void victor_wrap_caller(Context *, uint32_t, uint32_t);
 void victor_note_wrap(Context *, uint32_t, uint32_t, uint32_t);
+void victor_note_seek(Context *, uint32_t, uint32_t);
 void victor_wrap_before_advance(Context *, uint32_t, uint32_t);
 void victor_hand(Context *, uint32_t, uint32_t);
 uint32_t victor_hand_matrix(uint32_t, uint32_t);
@@ -58,7 +62,7 @@ typedef struct {
 static _Thread_local struct {
     uint64_t start, last, logic_tick;
     uint32_t epoch, tls, count, models;
-    int sampling, published, demo, model_seek;
+    int sampling, published, demo, model_seek, field_seen;
     struct { uint32_t dest, src; uint64_t tick; } links[2048];
     VictorKey keys[2][64];
     unsigned bank, used[2];
@@ -72,6 +76,17 @@ static _Thread_local struct {
     uint32_t hair_child, hair_bones, hair_saved[9][12], hair_prev30[9][12];
     uint32_t wrapped[32];
     unsigned wrap_count;
+    // Actors whose logic-tick f_003A8E18 call came from f_0034EDD8 (0034EE7C)
+    // or DllField+0x7BB80, both of which invoke vt[+0x18] when cur >= end.
+    // Other callers (e.g. battle 0042BD48) do not wrap non-0x20 clips.
+    uint32_t wrap_owners[32];
+    unsigned wrap_owner_count;
+    // Actors whose clip time jumped discontinuously (cue seek, e.g. a
+    // 180-degree turn) on the current logic tick. The foot-shadow axis
+    // override must not snap ahead of the game's own projection then.
+    uint32_t seeked[32];
+    unsigned seek_count;
+    struct { uint32_t actor, epoch, last; } seek_last[64];
     struct { uint32_t actor, joint, node, slot, type, ready, foot_actor; } shadows[32];
     struct { uint32_t actor, binding, node, type, arg, second, second_type, entry; } skins[32];
     struct { uint32_t curve, node, slot, map, resource, time; } effects[32];
@@ -79,6 +94,8 @@ static _Thread_local struct {
     VictorWalk walks[2][32];
     unsigned previous_walks;
     uint32_t walk_count, shot, solving, target_xyz[3];
+    uint32_t solve_prev[3], solve_epoch, solve_tls, solve_owner;
+    int solve_valid;
     uint32_t eye, output, world, target, view, lens, scene;
 } visual;
 
@@ -96,6 +113,10 @@ static int victor_live(Context *ctx, uint32_t p, uint32_t size) {
 #define VICTOR_FIELD_DEMO 0u
 #endif
 
+#ifndef VICTOR_FIELD
+#define VICTOR_FIELD 0u
+#endif
+
 // 0037993C publishes the model pose only with all three bits in 0x52.
 // Keep placement off for the intro and camera-only traversals.
 uint32_t victor_graph_mask(void) { return visual.model_seek ? 0x5bu : 0x09u; }
@@ -108,6 +129,7 @@ void victor_begin(Context *ctx) {
     if (previous != visual.epoch || visual.tls != ctx->tls || victor_now(ctx) < visual.start) {
         visual.logic_tick = 0;
         visual.wrap_count = 0;
+        visual.field_seen = 0;
     }
     visual.logic_tick += 2;
     visual.previous_walks = visual.walk_count;
@@ -128,6 +150,8 @@ void victor_begin(Context *ctx) {
     visual.effect_count = 0;
     visual.shadow_count = visual.skin_count = visual.walk_count = visual.shot = visual.solving = 0;
     visual.hand_count = visual.hand_node = visual.hair_child = 0;
+    visual.wrap_owner_count = 0;
+    visual.seek_count = 0;
     visual.models = visual.count = visual.camera.owner = visual.view = 0;
 }
 
@@ -294,6 +318,7 @@ void victor_camera(Context *ctx, uint32_t entry, uint32_t owner,
         !victor_live(ctx, target, 4)) return;
     visual.camera = (VictorTarget){owner, entry, mem_read32(ctx, target),
                                   mem_read32(ctx, world + 0x14)};
+    visual.field_seen = 1;
     visual.view = 0;
     visual.output = output;
     visual.world = world;
@@ -685,11 +710,46 @@ void victor_solve(Context *ctx, uint32_t owner, int begin) {
                 mem_write32(ctx, owner + 0x6c + 4*i, visual.target_xyz[i]);
         visual.solving = 0;
     } else if (begin && victor_active(ctx) && visual.camera.owner == owner &&
-               visual.walk_count && !visual.solving && mem_read32(ctx, owner+0x64) == visual.target) {
-        for (unsigned i = 0; i < 3; ++i)
-            visual.target_xyz[i] = mem_read32(ctx, owner + 0x6c + 4*i);
+               !visual.solving && victor_live(ctx, owner, 0x140) &&
+               mem_read32(ctx, owner+0x64) == visual.target) {
+        uint32_t cur[3] = {
+            mem_read32(ctx, owner + 0x6c), mem_read32(ctx, owner + 0x70),
+            mem_read32(ctx, owner + 0x74)
+        };
+        int handled = 0;
         for (unsigned i = 0; i < visual.walk_count; ++i)
-            if (victor_follow_position(ctx, owner + 0x6c, i)) { visual.solving = owner; break; }
+            if (victor_follow_position(ctx, owner + 0x6c, i)) { handled = 1; break; }
+        if (handled) {
+            for (unsigned i = 0; i < 3; ++i) visual.target_xyz[i] = cur[i];
+            visual.solving = owner;
+        } else {
+            int valid = visual.solve_valid && visual.solve_epoch == visual.epoch &&
+                        visual.solve_tls == visual.tls && visual.solve_owner == owner;
+            if (valid) {
+                float f[3], p[3], d[3];
+                int moved = 0, sane = 1;
+                for (unsigned i = 0; i < 3; ++i) {
+                    f[i] = vfp_from_s(cur[i]);
+                    p[i] = vfp_from_s(visual.solve_prev[i]);
+                    d[i] = f[i] - p[i];
+                    if (d[i] > 0.0001f || d[i] < -0.0001f) moved = 1;
+                    if (d[i] > 96.f || d[i] < -96.f) sane = 0;
+                }
+                if (moved && sane) {
+                    for (unsigned i = 0; i < 3; ++i) {
+                        visual.target_xyz[i] = cur[i];
+                        mem_write32(ctx, owner + 0x6c + 4*i,
+                                    vfp_to_s(ctx, f[i] - 0.5f * d[i]));
+                    }
+                    visual.solving = owner;
+                }
+            }
+            for (unsigned i = 0; i < 3; ++i) visual.solve_prev[i] = cur[i];
+            visual.solve_epoch = visual.epoch;
+            visual.solve_tls = visual.tls;
+            visual.solve_owner = owner;
+            visual.solve_valid = 1;
+        }
     }
 }
 
@@ -748,8 +808,12 @@ static int victor_publish_hands(Context *call, uint32_t sp, uint32_t actor) {
 // The field reads joint #1 for the two body shadows and holds separate
 // joint pointers for the feet. Retain floor height and shadow scale.
 void victor_shadow(Context *ctx, uint32_t owner, uint32_t joint, uint32_t feet) {
-    if (!victor_active(ctx) || !victor_live(ctx, joint, 0x60) ||
-        !victor_live(ctx, owner, feet ? 0x18 : 0x210)) return;
+    int active = victor_active(ctx);
+    int live_joint = victor_live(ctx, joint, 0x60);
+    int live_owner = victor_live(ctx, owner, feet ? 0x18 : 0x210);
+    if (!active || !live_joint || !live_owner) {
+        return;
+    }
     for (unsigned j = 0; j < (feet ? 1u : 2u) && visual.shadow_count < 32; ++j) {
         uint32_t slot = owner + (feet ? 8 : 0x208 + 4*j);
         uint32_t node = mem_read32(ctx, slot);
@@ -769,7 +833,9 @@ static void victor_shadow_pose(Context *ctx, uint32_t actor) {
     uint32_t joints = mem_read32(ctx, actor + 0x44);
     unsigned count = mem_read32(ctx, actor + 0x4c) & 255;
     unsigned stride = mem_read32(ctx, actor + 0x50) & 65535;
-    if (!joints || stride < 0x60) return;
+    if (!joints || stride < 0x60) {
+        return;
+    }
     for (unsigned i = 0; i < visual.shadow_count; ++i) {
         uint32_t delta = visual.shadows[i].joint - joints;
         if (delta % stride || delta / stride >= count) continue;
@@ -828,7 +894,10 @@ void victor_rigid(Context *ctx, uint32_t object, uint32_t matrix) {
         // Keep the same axis when a walk clip stops. DllField+E0688
         // still supplies the owner of the idle foot joints.
         uint32_t a = visual.shadows[i].foot_actor;
-        if (a && !visual.demo && victor_foot_joint(ctx, a, joint))
+        int seeked = 0;
+        for (unsigned j = 0; j < visual.seek_count; ++j)
+            if (visual.seeked[j] == a) seeked = 1;
+        if (a && !seeked && !visual.demo && victor_foot_joint(ctx, a, joint))
             victor_foot_axis(ctx, joint, matrix);
         if (!extra || !visual.shadows[i].ready) break;
         mem_write32(ctx, matrix + 12, mem_read32(ctx, joint + 0x3c));
@@ -836,6 +905,635 @@ void victor_rigid(Context *ctx, uint32_t object, uint32_t matrix) {
         break;
     }
 }
+
+// Roller Skates replace the rigid foot shadows (0048D4FC) with skinned
+// shadows drawn through 0048D3B8. The game refreshes their palette source
+// matrix only on logic ticks; on an extra draw it still holds the previous
+// logic pose while the foot joints have already been resampled. Refresh the
+// matched foot shadow palette from the live joint before the skin draw.
+typedef struct {
+    uint32_t source;
+    uint32_t epoch;
+    uint32_t tls;
+    uint32_t peer;
+    uint64_t tick;
+    uint64_t pres_tick;
+    unsigned changed;
+    unsigned shadow;
+    unsigned pres_valid;
+    uint32_t words[12];
+    uint32_t prev[12];
+    uint32_t pres[12];
+    uint32_t prev_pres[12];
+} VictorSkinTrack;
+
+// The camera follow path already runs at both ticks, but free-roaming actors
+// (Roller Skates) refresh their world, rigid and skin matrices only on logic
+// ticks. Present each logic draw at the midpoint of the last two logic
+// transforms and each extra draw at the live endpoint, so fast movement
+// divides into equal host-frame steps instead of 2x/0 stutter.
+void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_t matrix) {
+    if (!victor_active(ctx) || !victor_live(ctx, matrix, 48) ||
+        visual.last != victor_now(ctx)) return;
+    int extra = visual.last != visual.start;
+    if (kind == 1) {
+        // Scene graph view matrices (object+0xbc) can be refreshed only on
+        // logic ticks during scripted/cutscene shots. Present their midpoint
+        // on logic draws and the endpoint on the extra draw. When the live
+        // view already refreshes on the extra draw, pass it through untouched.
+        typedef struct {
+            uint32_t matrix, object, epoch, tls;
+            uint64_t tick;
+            unsigned midvalid, refreshed, skip;
+            uint32_t prevm[12], curm[12], midv[12];
+            float prev[3], cur[3];
+        } VictorViewTrack;
+        static _Thread_local VictorViewTrack views[128];
+        uint32_t rawm[12];
+        for (unsigned j = 0; j < 12; ++j) rawm[j] = mem_read32(ctx, matrix + 4*j);
+        float raw[3] = {
+            vfp_from_s(rawm[3]), vfp_from_s(rawm[7]), vfp_from_s(rawm[11])
+        };
+        uint32_t epoch = mem_read32(ctx, 0x01F00120u), tls = (uint32_t)ctx->tls;
+        uint64_t now = victor_now(ctx);
+        unsigned ti = 128, empty = 128;
+        for (unsigned i = 0; i < 128; ++i) {
+            if (views[i].matrix == matrix && views[i].object == object &&
+                views[i].epoch == epoch && views[i].tls == tls) { ti = i; break; }
+            if (!views[i].matrix && empty == 128) empty = i;
+        }
+        if (ti == 128) {
+            ti = empty < 128 ? empty : (unsigned)((epoch + now) % 128u);
+            VictorViewTrack *t = &views[ti];
+            t->matrix = matrix; t->object = object;
+            t->epoch = epoch; t->tls = tls; t->tick = now;
+            t->midvalid = 0; t->refreshed = 0; t->skip = 0;
+            for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j] = raw[j];
+            for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
+            return;
+        }
+        VictorViewTrack *t = &views[ti];
+        if (now < t->tick || now - t->tick > 268111856ull / 12u) {
+            t->tick = now; t->midvalid = 0; t->refreshed = 0; t->skip = 0;
+            for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j] = raw[j];
+            for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
+            return;
+        }
+        if (extra) {
+            int was_mid = t->midvalid;
+            for (unsigned j = 0; j < 12 && was_mid; ++j)
+                if (rawm[j] != t->midv[j]) was_mid = 0;
+            if (was_mid) {
+                for (unsigned j = 0; j < 12; ++j) {
+                    rawm[j] = t->curm[j];
+                    mem_write32(ctx, matrix + 4*j, rawm[j]);
+                }
+                for (unsigned j = 0; j < 3; ++j)
+                    raw[j] = vfp_from_s(rawm[3 + 4*j]);
+            }
+            int refresh = 0;
+            for (unsigned j = 0; j < 12; ++j) {
+                if (rawm[j] == t->curm[j]) continue;
+                float a = vfp_from_s(rawm[j]), b = vfp_from_s(t->curm[j]);
+                float d = a - b; if (d < 0.f) d = -d;
+                if ((j == 3 || j == 7 || j == 11) ? d > 0.005f : d > 0.0001f) {
+                    refresh = 1; break;
+                }
+            }
+            t->refreshed = refresh ? 1 : 0;
+            t->midvalid = 0; t->skip = 0;
+            return;
+        }
+        if (now != t->tick) {
+            float d[3] = {raw[0]-t->cur[0], raw[1]-t->cur[1], raw[2]-t->cur[2]};
+            int moved = (d[0] > 0.0001f || d[0] < -0.0001f) ||
+                        (d[1] > 0.0001f || d[1] < -0.0001f) ||
+                        (d[2] > 0.0001f || d[2] < -0.0001f);
+            float rmax = 0.f;
+            for (unsigned j = 0; j < 12; ++j) {
+                if (j == 3 || j == 7 || j == 11) continue;
+                float a = vfp_from_s(rawm[j]), b = vfp_from_s(t->curm[j]);
+                float dr = a - b; if (dr < 0.f) dr = -dr;
+                if (dr > rmax) rmax = dr;
+            }
+            if (rmax > 0.00001f) moved = 1;
+            int sane = d[0] > -32.f && d[0] < 32.f && d[1] > -32.f && d[1] < 32.f &&
+                       d[2] > -32.f && d[2] < 32.f && rmax < 0.25f;
+            if (moved && sane && t->refreshed) {
+                for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j];
+                for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j];
+                for (unsigned j = 0; j < 3; ++j) t->cur[j] = raw[j];
+                for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+                t->tick = now; t->refreshed = 0; t->midvalid = 0; t->skip = 0;
+                return;
+            }
+            if (moved && sane) {
+                for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j];
+                for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j];
+                for (unsigned j = 0; j < 3; ++j) t->cur[j] = raw[j];
+                for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+                t->tick = now; t->refreshed = 0; t->skip = 0;
+                for (unsigned j = 0; j < 12; ++j) {
+                    float a = vfp_from_s(t->prevm[j]), b = vfp_from_s(t->curm[j]);
+                    t->midv[j] = vfp_to_s(ctx, 0.5f * (a + b));
+                    mem_write32(ctx, matrix + 4*j, t->midv[j]);
+                }
+                t->midvalid = 1;
+                return;
+            }
+            for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j] = raw[j];
+            for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
+            t->tick = now; t->refreshed = 0; t->midvalid = 0; t->skip = 0;
+            return;
+        }
+        return;
+    }
+    typedef struct {
+        uint32_t matrix, object, epoch, tls;
+        unsigned kind, midvalid, midmask, has_extra, skip, skipmask, refreshed;
+        uint64_t tick;
+        uint32_t curw[3], midw[3], curm[12];
+        float prev[3], cur[3], extra[3];
+    } VictorMatrixTrack;
+    enum { VICTOR_MT_CAP = 2048, VICTOR_MT_MASK = VICTOR_MT_CAP - 1 };
+    static _Thread_local VictorMatrixTrack tracks[VICTOR_MT_CAP];
+    static _Thread_local struct {
+        uint64_t tick;
+        uint32_t epoch, tls;
+        unsigned count;
+        unsigned idx[64];
+    } root_list;
+    typedef struct {
+        uint32_t matrix, epoch, tls;
+        unsigned kind, valid, midmask;
+        uint32_t curw[3], midw[3];
+    } VictorMatrixWritten;
+    static _Thread_local VictorMatrixWritten written[VICTOR_MT_CAP];
+    static _Thread_local unsigned next_track, next_written;
+    uint32_t rawm[12];
+    for (unsigned j = 0; j < 12; ++j) rawm[j] = mem_read32(ctx, matrix + 4*j);
+    uint32_t raww[3] = { rawm[3], rawm[7], rawm[11] };
+    float raw[3] = {
+        vfp_from_s(raww[0]), vfp_from_s(raww[1]), vfp_from_s(raww[2])
+    };
+    uint32_t epoch = mem_read32(ctx, 0x01F00120u), tls = (uint32_t)ctx->tls;
+    uint64_t now = victor_now(ctx);
+    const uint64_t stale_dt = 268111856ull / 12u;
+    if (root_list.tick != now || root_list.epoch != epoch || root_list.tls != tls) {
+        root_list.tick = now; root_list.epoch = epoch; root_list.tls = tls;
+        root_list.count = 0;
+    }
+    // Several scene objects can share one live matrix buffer. Restore the
+    // endpoint written by the previous midpoint before another object reads it.
+    unsigned wh = ((matrix >> 2) ^ (kind * 0x9e3779b9u)) & VICTOR_MT_MASK;
+    for (unsigned p = 0; p < 64; ++p) {
+        unsigned i = (wh + p) & VICTOR_MT_MASK;
+        VictorMatrixWritten *w = &written[i];
+        if (!w->matrix) break;
+        if (w->matrix != matrix || w->kind != kind || w->epoch != epoch || w->tls != tls) continue;
+        if (w->valid) {
+            int same = 1;
+            for (unsigned j = 0; j < 3; ++j)
+                if ((w->midmask & (1u << j)) && raww[j] != w->midw[j]) same = 0;
+            if (same) {
+                for (unsigned j = 0; j < 3; ++j) {
+                    if (!(w->midmask & (1u << j))) continue;
+                    raww[j] = w->curw[j];
+                    rawm[3 + 4*j] = raww[j];
+                    raw[j] = vfp_from_s(raww[j]);
+                    mem_write32(ctx, matrix + 12 + 16*j, raww[j]);
+                }
+            }
+            w->valid = 0;
+        }
+        break;
+    }
+    unsigned th = ((matrix >> 2) ^ (object >> 1) ^ (kind * 0x9e3779b9u)) & VICTOR_MT_MASK;
+    unsigned ti = VICTOR_MT_CAP, empty = VICTOR_MT_CAP, stale = VICTOR_MT_CAP;
+    for (unsigned p = 0; p < 64; ++p) {
+        unsigned i = (th + p) & VICTOR_MT_MASK;
+        VictorMatrixTrack *cand = &tracks[i];
+        if (!cand->matrix) { empty = i; break; }
+        if (cand->matrix == matrix && cand->object == object &&
+            cand->kind == kind && cand->epoch == epoch && cand->tls == tls) {
+            ti = i; break;
+        }
+        if (stale == VICTOR_MT_CAP &&
+            (cand->epoch != epoch || cand->tls != tls ||
+             now < cand->tick || now - cand->tick > stale_dt)) {
+            stale = i;
+        }
+    }
+    if (ti == VICTOR_MT_CAP) {
+        ti = empty < VICTOR_MT_CAP ? empty : (stale < VICTOR_MT_CAP ? stale : ((th + (next_track++ & 63)) & VICTOR_MT_MASK));
+        VictorMatrixTrack *t = &tracks[ti];
+        t->matrix = matrix; t->object = object; t->kind = kind;
+        t->epoch = epoch; t->tls = tls; t->tick = now; t->midvalid = 0;
+        t->midmask = 0; t->has_extra = 0; t->skip = 0; t->skipmask = 0; t->refreshed = 0;
+        for (unsigned j = 0; j < 3; ++j)
+            t->prev[j] = t->cur[j] = raw[j], t->curw[j] = raww[j];
+        for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+        return;
+    }
+    VictorMatrixTrack *t = &tracks[ti];
+    if (now < t->tick || now - t->tick > stale_dt) {
+        t->tick = now; t->midvalid = 0; t->midmask = 0; t->has_extra = 0;
+        t->skip = 0; t->skipmask = 0; t->refreshed = 0;
+        for (unsigned j = 0; j < 3; ++j)
+            t->prev[j] = t->cur[j] = raw[j], t->curw[j] = raww[j];
+        for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+        return;
+    }
+    if (extra) {
+        // Restore the live endpoint after a logic midpoint was presented.
+        int was_mid = t->midvalid;
+        for (unsigned j = 0; j < 3 && was_mid; ++j)
+            if ((t->midmask & (1u << j)) && raww[j] != t->midw[j]) was_mid = 0;
+        if (was_mid) {
+            for (unsigned j = 0; j < 3; ++j) {
+                if (!(t->midmask & (1u << j))) continue;
+                rawm[3 + 4*j] = raww[j] = t->curw[j];
+                raw[j] = vfp_from_s(raww[j]);
+                mem_write32(ctx, matrix + 12 + 16*j, raww[j]);
+            }
+        }
+        int refresh = 0;
+        for (unsigned j = 0; j < 12; ++j) {
+            if (rawm[j] == t->curm[j]) continue;
+            float a = vfp_from_s(rawm[j]), b = vfp_from_s(t->curm[j]);
+            float d = a - b; if (d < 0.f) d = -d;
+            if ((j == 3 || j == 7 || j == 11) ? d > 0.005f : d > 0.0001f) {
+                refresh = 1; break;
+            }
+        }
+        for (unsigned j = 0; j < 3; ++j) t->extra[j] = raw[j];
+        t->has_extra = 1;
+        t->refreshed = (kind == 3 || kind == 4) ? refresh : 0;
+        t->midvalid = 0; t->midmask = 0; t->skip = 0; t->skipmask = 0;
+        return;
+    }
+    if (now != t->tick) {
+        float d[3] = {raw[0]-t->cur[0], raw[1]-t->cur[1], raw[2]-t->cur[2]};
+        int moved = (d[0] > 0.0001f || d[0] < -0.0001f) ||
+                    (d[1] > 0.0001f || d[1] < -0.0001f) ||
+                    (d[2] > 0.0001f || d[2] < -0.0001f);
+        int sane = d[0] > -32.f && d[0] < 32.f && d[1] > -32.f && d[1] < 32.f &&
+                   d[2] > -32.f && d[2] < 32.f;
+        // Detect already-half-stepped axes independently so mixed-rate movement
+        // (e.g. stairs where XZ half-steps at 60 Hz while Y steps at 30 Hz)
+        // midpoints only the 30 Hz axis instead of flip-flopping all 3.
+        unsigned skipmask = 0;
+        if (moved && sane && t->has_extra) {
+            for (unsigned j = 0; j < 3; ++j) {
+                float dj = d[j];
+                if (dj > 0.005f || dj < -0.005f) {
+                    float ej = t->extra[j] - t->cur[j];
+                    float ratio = ej / dj;
+                    if (ratio > 0.25f && ratio < 2.5f) skipmask |= (1u << j);
+                }
+            }
+        }
+        // Match dynamic 60 Hz skin/rigid matrices directly against any nearby
+        // world root that was actually midpointed on this logic tick.
+        // Respect already-half-stepped axes so walk/run skins and rigid roots
+        // are never double-shifted; for skins (kind == 3), only override
+        // skipmask on an axis whose own delta clearly exceeds the root's delta
+        // (local bone swing like skating clip 16.00).
+        unsigned best = VICTOR_MT_CAP;
+        float bestd = 1e9f;
+        if ((kind == 3 || kind == 4) && t->refreshed && moved && sane) {
+            for (unsigned ri = 0; ri < root_list.count; ++ri) {
+                unsigned i = root_list.idx[ri];
+                VictorMatrixTrack *r = &tracks[i];
+                if (!r->matrix || r->kind != 2 || r->epoch != epoch ||
+                    r->tls != tls || r->tick != now || !r->midvalid) continue;
+                float dx = raw[0] - r->cur[0], dz = raw[2] - r->cur[2];
+                float dist = dx*dx + dz*dz;
+                if (dist < bestd) { bestd = dist; best = i; }
+            }
+        }
+        if (best < VICTOR_MT_CAP && bestd < 1024.f) {
+            for (unsigned j = 0; j < 3; ++j) {
+                t->prev[j] = t->cur[j];
+                t->cur[j] = raw[j], t->curw[j] = raww[j];
+            }
+            for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+            t->tick = now; t->has_extra = 0; t->skip = 0; t->skipmask = 0; t->refreshed = 0;
+            VictorMatrixTrack *r = &tracks[best];
+            unsigned midmask = r->midmask & ~skipmask;
+            if (kind == 3) {
+                for (unsigned j = 0; j < 3; ++j) {
+                    if (!(r->midmask & (1u << j))) continue;
+                    float rd = r->cur[j] - r->prev[j]; if (rd < 0.f) rd = -rd;
+                    float td = d[j]; if (td < 0.f) td = -td;
+                    if (rd > 5.0f && td > 1.35f * rd) midmask |= (1u << j);
+                }
+            }
+            for (unsigned j = 0; j < 3; ++j) {
+                if (!(midmask & (1u << j))) continue;
+                float shift = 0.5f * (r->prev[j] - r->cur[j]);
+                t->midw[j] = vfp_to_s(ctx, raw[j] + shift);
+                mem_write32(ctx, matrix + 12 + 16*j, t->midw[j]);
+            }
+            t->midmask = midmask;
+            t->midvalid = midmask != 0;
+            if (t->midvalid) {
+                unsigned wi = VICTOR_MT_CAP, wempty = VICTOR_MT_CAP, wstale = VICTOR_MT_CAP;
+                for (unsigned p = 0; p < 64; ++p) {
+                    unsigned i = (wh + p) & VICTOR_MT_MASK;
+                    VictorMatrixWritten *w = &written[i];
+                    if (!w->matrix) { wempty = i; break; }
+                    if (w->matrix == matrix && w->kind == kind &&
+                        w->epoch == epoch && w->tls == tls) { wi = i; break; }
+                    if (wstale == VICTOR_MT_CAP && (!w->valid || w->epoch != epoch || w->tls != tls)) wstale = i;
+                }
+                if (wi == VICTOR_MT_CAP) {
+                    wi = wempty < VICTOR_MT_CAP ? wempty : (wstale < VICTOR_MT_CAP ? wstale : ((wh + (next_written++ & 63)) & VICTOR_MT_MASK));
+                    written[wi] = (VictorMatrixWritten){.matrix=matrix, .epoch=epoch, .tls=tls, .kind=kind};
+                }
+                for (unsigned j = 0; j < 3; ++j)
+                    written[wi].curw[j] = t->curw[j], written[wi].midw[j] = t->midw[j];
+                written[wi].midmask = midmask;
+                written[wi].valid = 1;
+            }
+            return;
+        }
+        if (moved && sane) {
+            for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j];
+            for (unsigned j = 0; j < 3; ++j)
+                t->cur[j] = raw[j], t->curw[j] = raww[j];
+            for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+            t->tick = now; t->has_extra = 0; t->refreshed = 0;
+            t->skipmask = skipmask;
+            t->skip = (skipmask == 7u) ? 1 : 0;
+            if (t->skip) { t->midvalid = 0; t->midmask = 0; return; }
+        } else {
+            for (unsigned j = 0; j < 3; ++j)
+                t->prev[j] = t->cur[j] = raw[j], t->curw[j] = raww[j];
+            for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+            t->tick = now; t->midvalid = 0; t->midmask = 0; t->has_extra = 0;
+            t->skip = 0; t->skipmask = 0; t->refreshed = 0;
+            return;
+        }
+        t->tick = now;
+    }
+    if (t->skip) return;
+    float d[3] = {t->cur[0]-t->prev[0], t->cur[1]-t->prev[1], t->cur[2]-t->prev[2]};
+    unsigned midmask = 0;
+    for (unsigned j = 0; j < 3; ++j) {
+        if (t->skipmask & (1u << j)) continue;
+        float thresh = (t->skipmask && (kind == 3 || kind == 4)) ? 0.25f : 0.0001f;
+        if (!(d[j] > thresh || d[j] < -thresh)) continue;
+        if (raw[j] - t->cur[j] > 0.02f || raw[j] - t->cur[j] < -0.02f) continue;
+        midmask |= (1u << j);
+    }
+    if (!midmask) {
+        t->midvalid = 0; t->midmask = 0;
+        return;
+    }
+    for (unsigned j = 0; j < 3; ++j) {
+        if (!(midmask & (1u << j))) continue;
+        t->midw[j] = vfp_to_s(ctx, t->cur[j] - 0.5f*d[j]);
+        mem_write32(ctx, matrix + 12 + 16*j, t->midw[j]);
+    }
+    t->midmask = midmask;
+    t->midvalid = 1;
+    if (kind == 2) {
+        int seen = 0;
+        for (unsigned ri = 0; ri < root_list.count; ++ri)
+            if (root_list.idx[ri] == ti) { seen = 1; break; }
+        if (!seen && root_list.count < 64) root_list.idx[root_list.count++] = ti;
+    }
+    unsigned wi = VICTOR_MT_CAP, wempty = VICTOR_MT_CAP, wstale = VICTOR_MT_CAP;
+    for (unsigned p = 0; p < 64; ++p) {
+        unsigned i = (wh + p) & VICTOR_MT_MASK;
+        VictorMatrixWritten *w = &written[i];
+        if (!w->matrix) { wempty = i; break; }
+        if (w->matrix == matrix && w->kind == kind &&
+            w->epoch == epoch && w->tls == tls) { wi = i; break; }
+        if (wstale == VICTOR_MT_CAP && (!w->valid || w->epoch != epoch || w->tls != tls)) wstale = i;
+    }
+    if (wi == VICTOR_MT_CAP) {
+        wi = wempty < VICTOR_MT_CAP ? wempty : (wstale < VICTOR_MT_CAP ? wstale : ((wh + (next_written++ & 63)) & VICTOR_MT_MASK));
+        written[wi] = (VictorMatrixWritten){.matrix=matrix, .epoch=epoch, .tls=tls, .kind=kind};
+    }
+    for (unsigned j = 0; j < 3; ++j)
+        written[wi].curw[j] = t->curw[j], written[wi].midw[j] = t->midw[j];
+    written[wi].midmask = midmask;
+    written[wi].valid = 1;
+}
+
+void victor_shadow_skin(Context *ctx, uint32_t object, uint32_t matrix) {
+    int extra = visual.last != visual.start;
+    int handled = 0;
+    if (extra) victor_present_matrix(ctx, 3, object, matrix);
+
+    if (victor_live(ctx, matrix, 48) && visual.shadow_count &&
+        victor_active(ctx) && visual.last == victor_now(ctx)) {
+        for (unsigned i = 0; i < visual.shadow_count; ++i) {
+            uint32_t node = visual.shadows[i].node, slot = visual.shadows[i].slot;
+            uint32_t joint = visual.shadows[i].joint;
+            if (!visual.shadows[i].foot_actor || object != node + 0x38 ||
+                !victor_live(ctx, node, 0x148) || mem_read32(ctx, node) != visual.shadows[i].type ||
+                !victor_live(ctx, slot, 16) || mem_read32(ctx, slot) != node ||
+                (!visual.shadows[i].actor && mem_read32(ctx, slot + 12) != joint) ||
+                !victor_live(ctx, joint, 0x60)) continue;
+            handled = 1;
+            if (!extra || !visual.shadows[i].ready) break;
+            for (unsigned j = 0; j < 12; ++j)
+                mem_write32(ctx, matrix + 4*j, mem_read32(ctx, joint + 0x30 + 4*j));
+            break;
+        }
+    }
+    if (handled || !victor_live(ctx, matrix, 48)) {
+        if (!extra) victor_present_matrix(ctx, 3, object, matrix);
+        return;
+    }
+
+    enum { VICTOR_ST_CAP = 2048, VICTOR_ST_MASK = VICTOR_ST_CAP - 1 };
+    static _Thread_local VictorSkinTrack tracks[VICTOR_ST_CAP];
+    static _Thread_local unsigned next_skin;
+    uint32_t epoch = mem_read32(ctx, 0x01F00120u);
+    uint32_t tls = (uint32_t)ctx->tls;
+    uint64_t now = victor_now(ctx);
+    const uint64_t stale_dt = 268111856ull / 12u;
+    uint32_t cur[12];
+    for (unsigned j = 0; j < 12; ++j) cur[j] = mem_read32(ctx, matrix + 4*j);
+
+    unsigned sh = (matrix >> 2) & VICTOR_ST_MASK;
+    unsigned ti = VICTOR_ST_CAP, empty = VICTOR_ST_CAP, stale = VICTOR_ST_CAP;
+    for (unsigned p = 0; p < 64; ++p) {
+        unsigned i = (sh + p) & VICTOR_ST_MASK;
+        VictorSkinTrack *cand = &tracks[i];
+        if (!cand->source) { empty = i; break; }
+        if (cand->source == matrix) { ti = i; break; }
+        if (stale == VICTOR_ST_CAP &&
+            (cand->epoch != epoch || cand->tls != tls ||
+             now < cand->tick || now - cand->tick > stale_dt)) {
+            stale = i;
+        }
+    }
+    if (ti == VICTOR_ST_CAP) {
+        ti = empty < VICTOR_ST_CAP ? empty : (stale < VICTOR_ST_CAP ? stale : ((sh + (next_skin++ & 63)) & VICTOR_ST_MASK));
+    }
+    VictorSkinTrack *t = &tracks[ti];
+    if (t->source != matrix || t->epoch != epoch || t->tls != tls ||
+        now < t->tick || now - t->tick > stale_dt) {
+        t->source = matrix;
+        t->epoch = epoch;
+        t->tls = tls;
+        t->peer = 0;
+        t->tick = now;
+        t->pres_tick = now;
+        t->changed = 0;
+        t->shadow = 0;
+        t->pres_valid = 1;
+        for (unsigned j = 0; j < 12; ++j)
+            t->words[j] = t->prev[j] = t->pres[j] = t->prev_pres[j] = cur[j];
+        if (!extra) {
+            victor_present_matrix(ctx, 3, object, matrix);
+            for (unsigned j = 0; j < 12; ++j) t->pres[j] = t->prev_pres[j] = mem_read32(ctx, matrix + 4*j);
+        }
+        return;
+    }
+    if (now == t->tick) {
+        if (!extra && !t->shadow) {
+            victor_present_matrix(ctx, 3, object, matrix);
+            for (unsigned j = 0; j < 12; ++j) t->pres[j] = mem_read32(ctx, matrix + 4*j);
+            t->pres_tick = now;
+        }
+        return;
+    }
+
+    int same = 1;
+    for (unsigned j = 0; j < 12; ++j) if (cur[j] != t->words[j]) { same = 0; break; }
+    // Look up an already-linked source skin peer (hash lookup, O(1)).
+    VictorSkinTrack *peer = 0;
+    if (t->shadow && t->peer) {
+        unsigned ph = (t->peer >> 2) & VICTOR_ST_MASK;
+        for (unsigned s = 0; s < 64; ++s) {
+            VictorSkinTrack *cand = &tracks[(ph + s) & VICTOR_ST_MASK];
+            if (!cand->source) break;
+            if (cand->source == t->peer) {
+                if (cand->epoch == epoch && cand->tls == tls && !cand->shadow &&
+                    victor_live(ctx, t->peer, 48)) {
+                    peer = cand;
+                }
+                break;
+            }
+        }
+        if (!peer) { t->shadow = 0; t->peer = 0; }
+    }
+    // On logic draws, keep a linked shadow synchronized with its peer's exact
+    // final presented matrix so the shadow is never offset by a midpoint mismatch
+    // or double-midpointed.
+    if (!extra && peer && peer->pres_tick == now) {
+        int eqw = 1, eqpr = peer->pres_valid;
+        for (unsigned j = 0; j < 12; ++j) {
+            if (cur[j] != peer->words[j]) eqw = 0;
+            if (eqpr && cur[j] != peer->pres[j]) eqpr = 0;
+        }
+        if (eqw || eqpr) {
+            uint32_t live[12];
+            for (unsigned j = 0; j < 12; ++j) {
+                live[j] = mem_read32(ctx, t->peer + 4*j);
+                mem_write32(ctx, matrix + 4*j, live[j]);
+                t->prev[j] = t->words[j];
+                t->words[j] = live[j];
+                t->prev_pres[j] = t->pres[j];
+                t->pres[j] = live[j];
+            }
+            if (t->changed < 0xFFFFu) t->changed++;
+            t->pres_valid = 1;
+            t->tick = now;
+            t->pres_tick = now;
+            return;
+        }
+    }
+    if (extra && (same || peer) && t->changed) {
+        int copied = 0;
+        uint32_t live[12];
+        if (peer) {
+            int ok = same;
+            if (!ok && peer->pres_tick == now) {
+                int eqp = 1, eqpp = peer->pres_valid, eqw = 1, eqpr = peer->pres_valid;
+                for (unsigned j = 0; j < 12; ++j) {
+                    if (cur[j] != peer->prev[j]) eqp = 0;
+                    if (eqpp && cur[j] != peer->prev_pres[j]) eqpp = 0;
+                    if (cur[j] != peer->words[j]) eqw = 0;
+                    if (eqpr && cur[j] != peer->pres[j]) eqpr = 0;
+                }
+                if (eqp || eqpp || eqw || eqpr) ok = 1;
+            }
+            if (ok) {
+                int diff = 0;
+                for (unsigned j = 0; j < 12; ++j) {
+                    live[j] = mem_read32(ctx, t->peer + 4*j);
+                    if (live[j] != cur[j]) diff = 1;
+                }
+                if (diff) {
+                    for (unsigned j = 0; j < 12; ++j) {
+                        mem_write32(ctx, matrix + 4*j, live[j]);
+                        cur[j] = live[j];
+                    }
+                }
+                copied = 1;
+            } else {
+                t->shadow = 0;
+                t->peer = 0;
+                peer = 0;
+            }
+        }
+        if (!copied && same) {
+            for (unsigned k = 0; k < VICTOR_ST_CAP; ++k) {
+                VictorSkinTrack *p = &tracks[k];
+                if (k == ti || !p->source || p->epoch != epoch || p->tls != tls ||
+                    !p->changed || p->shadow || !victor_live(ctx, p->source, 48)) continue;
+                int eqw = 1, eqp = 1, eqpr = p->pres_valid, eqpp = p->pres_valid;
+                for (unsigned j = 0; j < 12; ++j) {
+                    if (p->words[j] != cur[j]) eqw = 0;
+                    if (p->prev[j] != cur[j]) eqp = 0;
+                    if (eqpr && p->pres[j] != cur[j]) eqpr = 0;
+                    if (eqpp && p->prev_pres[j] != cur[j]) eqpp = 0;
+                }
+                if (!eqw && !eqp && !eqpr && !eqpp) continue;
+                int diff = 0;
+                for (unsigned j = 0; j < 12; ++j) {
+                    live[j] = mem_read32(ctx, p->source + 4*j);
+                    if (live[j] != cur[j]) diff = 1;
+                }
+                if (!diff) continue;
+                for (unsigned j = 0; j < 12; ++j) {
+                    mem_write32(ctx, matrix + 4*j, live[j]);
+                    cur[j] = live[j];
+                }
+                t->shadow = 1;
+                t->peer = p->source;
+                peer = p;
+                break;
+            }
+        }
+    }
+
+    int changed = 0;
+    for (unsigned j = 0; j < 12; ++j) if (cur[j] != t->words[j]) { changed = 1; break; }
+    if (changed) {
+        for (unsigned j = 0; j < 12; ++j) {
+            t->prev[j] = t->words[j];
+            t->words[j] = cur[j];
+        }
+        if (t->changed < 0xFFFFu) t->changed++;
+    }
+    t->tick = now;
+    if (!extra) victor_present_matrix(ctx, 3, object, matrix);
+    for (unsigned j = 0; j < 12; ++j) {
+        t->prev_pres[j] = t->pres[j];
+        t->pres[j] = mem_read32(ctx, matrix + 4*j);
+    }
+    t->pres_valid = 1;
+    t->pres_tick = now;
+}
+
 
 // Standalone cast members bypass both field-model publishers. Record the
 // actual one- or two-skin invocation, including its secondary mesh.
@@ -968,11 +1666,58 @@ void victor_hair_pose(Context *ctx, uint32_t child) {
     }
 }
 
-// When an extra draw lands on a looping clip's end frame, the caller's wrap
-// callback did not run. Defer that callback to the start of the next logic
-// advance so the loop advances straight to +step instead of repeating frame 0.
+// A clip time that jumps discontinuously between logic advances was
+// seeked (cue-driven turn segment). Record it for this logic tick.
+void victor_note_seek(Context *ctx, uint32_t actor, uint32_t cur_bits) {
+    if (visual.sampling || visual.tls != ctx->tls ||
+        !victor_live(ctx, actor, 0x188)) return;
+    float cur = vfp_from_s(cur_bits);
+    if (!(cur >= 0.f && cur < 16777216.f)) return;
+    unsigned slot = (actor * 2654435761u) >> 26;
+    for (unsigned i = 0; i < 64; ++i) {
+        unsigned s = (slot + i) & 63;
+        if (!visual.seek_last[s].actor || visual.seek_last[s].epoch != visual.epoch) {
+            visual.seek_last[s].actor = actor;
+            visual.seek_last[s].epoch = visual.epoch;
+            visual.seek_last[s].last = cur_bits;
+            return;
+        }
+        if (visual.seek_last[s].actor == actor) {
+            float prev = vfp_from_s(visual.seek_last[s].last);
+            visual.seek_last[s].last = cur_bits;
+            if ((cur < prev - 0.01f || cur > prev + 2.01f) &&
+                visual.seek_count < 32) {
+                for (unsigned j = 0; j < visual.seek_count; ++j)
+                    if (visual.seeked[j] == actor) return;
+                visual.seeked[visual.seek_count++] = actor;
+            }
+            return;
+        }
+    }
+}
+
+static int victor_has_wrap_owner(uint32_t actor) {
+    for (unsigned i = 0; i < visual.wrap_owner_count; ++i)
+        if (visual.wrap_owners[i] == actor) return 1;
+    return 0;
+}
+
+void victor_wrap_caller(Context *ctx, uint32_t actor, uint32_t caller) {
+    uint32_t field = VICTOR_FIELD;
+    int wraps = caller == 0x0034EE7Cu ||
+                (visual.field_seen && field && caller == field + 0x7BB80u);
+    if (visual.sampling || !wraps || !victor_active(ctx) ||
+        visual.wrap_owner_count >= 32 || victor_has_wrap_owner(actor)) return;
+    visual.wrap_owners[visual.wrap_owner_count++] = actor;
+}
+
+// When an extra draw lands on a looping clip's end frame for an actor driven
+// by f_0034EDD8 (0034EE7C) or DllField+0x7BB80, the caller's wrap callback did
+// not run. Defer that callback to the start of the next logic advance so the
+// loop advances straight to +step instead of repeating frame 0.
 void victor_note_wrap(Context *ctx, uint32_t actor, uint32_t cur_bits, uint32_t step_bits) {
     if (visual.sampling != 1 || visual.tls != ctx->tls || visual.wrap_count >= 32 ||
+        !victor_has_wrap_owner(actor) ||
         !victor_live(ctx, actor, 0x148) || (mem_read32(ctx, actor + 0x144) & 0x220u)) return;
     float cur = vfp_from_s(cur_bits), step = vfp_from_s(step_bits);
     float end = vfp_from_s(mem_read32(ctx, actor + 0x20));
@@ -988,7 +1733,8 @@ void victor_wrap_before_advance(Context *ctx, uint32_t actor, uint32_t sp) {
     while (i < visual.wrap_count && visual.wrapped[i] != actor) ++i;
     if (i == visual.wrap_count) return;
     visual.wrapped[i] = visual.wrapped[--visual.wrap_count];
-    if (!victor_live(ctx, actor, 0x148) || (mem_read32(ctx, actor + 0x144) & 0x220u) ||
+    if (!victor_has_wrap_owner(actor) ||
+        !victor_live(ctx, actor, 0x148) || (mem_read32(ctx, actor + 0x144) & 0x220u) ||
         (sp & 7) || sp < 8192 || !victor_live(ctx, sp - 8192, 4096) ||
         !victor_live(ctx, sp - 4096, 4096)) return;
     float cur = vfp_from_s(mem_read32(ctx, actor + 0x18));
@@ -1031,10 +1777,18 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
                     a.binding == mem_read32(ctx, parent+0x44)) return 1;
             }
         }
-        // Leave clip completion, including callbacks, to a logic tick.
-        if (t.entry == 0x003A8E18u && (mem_read32(ctx, p + 0x144) & 0x20) &&
-            vfp_from_s(mem_read32(ctx, p + 0x18)) + rate >=
-            vfp_from_s(mem_read32(ctx, p + 0x20))) return 1;
+        // Leave clip completion, including callbacks, to a logic tick. An extra
+        // draw sample crossing the end here would otherwise skip the finish
+        // callback and let the next logic tick loop the clip from zero.
+        // Cover non-wrap-owner actors plus both gym rope-descent clips
+        // (082890EC end 38, 082899F8 end 100) without stalling ordinary
+        // walk/run/skate loops.
+        float cur = vfp_from_s(mem_read32(ctx, p + 0x18));
+        float end = vfp_from_s(mem_read32(ctx, p + 0x20));
+        if (t.entry == 0x003A8E18u && end > 0.f && cur < end && cur + rate >= end &&
+            (!victor_has_wrap_owner(p) ||
+             (end > 37.f && end <= 38.5f && cur >= 37.5f) ||
+             (end > 99.f && end <= 101.f && cur >= 99.f))) return 1;
     }
     Code proc = ctx->host->lookup(ctx, t.entry);
     if (!proc) return 0;
@@ -1072,7 +1826,12 @@ static int victor_sample(Context *ctx, uint32_t sp, VictorTarget t, int camera) 
             if (result == 0x0010E704u) victor_shadow_pose(ctx, p);
             break;
         }
-        if (!attached && t.entry == 0x003A8E18u && !victor_publish_skin(&call, sp, p)) result = 0;
+        if (!attached && t.entry == 0x003A8E18u) {
+            // Standalone skin actors still carry RHand attachments; the
+            // hand node must evaluate on the extra pass too.
+            if (!victor_publish_skin(&call, sp, p) ||
+                !victor_publish_hands(&call, sp, p)) result = 0;
+        }
     }
     visual.sampling = 0;
     return result == 0x0010E704u && !call.exit && call.r[13] == sp;

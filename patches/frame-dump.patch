@@ -126,7 +126,7 @@
 +        if let Some(game) = &mut self.game {
 +            if playing {
 +                timing.backend = self.backend.as_ref().map_or("none", Backend::name);
-+                game.dump.record(game.frame, &game.system, timing);
++                game.dump.record(game.frame, &mut game.system, timing);
 +            }
 +            if let Some(message) = game.dump.poll() {
 +                self.menus.toast = Some((message, Instant::now()));

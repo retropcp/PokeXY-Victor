@@ -28,4 +28,10 @@ and lens values give absolute timeline positions. Follow step is in seconds.
 Logic, secondary, override and model rows count observed calls. Extra pass
 is 1 for a visual-only evaluation. Native records are limited to 384 unique
 kind/object pairs per step. Check dropped_records before inferring missing work.
-No screenshots, audio, desktop keys, save data or full memory dumps are stored.
+
+collages/
+Each saved step has a 200x120 top-screen thumbnail. Up to ten collages cover the
+saved steps in chronological order, 30 steps per collage, left to right and then
+top to bottom. The black corner label is the frame number in frames.csv. The
+last collage is shorter when fewer than 30 steps are present.
+Audio, desktop keys, save data and full memory dumps are not stored.

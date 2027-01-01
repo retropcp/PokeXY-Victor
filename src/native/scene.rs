@@ -35,6 +35,7 @@ pub fn xy_native(
         float step = vfp_from_s(vfp2_);
         if (step > 0.f && step <= 2.f && (reg14_ == 0x003A7B6Cu || reg14_ == 0x003A91A0u)) {
             victor_track(ctx, reg0_, reg14_);
+            victor_note_seek(ctx, reg0_, vfp1_);
             step *= victor_rate(ctx, reg0_, 1);
         }
         if (reg14_ == 0x003AAC34u || reg14_ == 0x003AAD1Cu)
@@ -46,7 +47,7 @@ pub fn xy_native(
         vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp1_) + step);
     }"#),
         ("/* 003A78D4 E5D800C8 */", "if (victor_sampling()) { victor_hair_pose(ctx, reg8_); goto L_003A7B64; }"),
-        ("/* 003A8E34 0A000065 */", "if (victor_sampling()) goto L_003A8FD0;"),
+        ("/* 003A8E34 0A000065 */", "if (victor_sampling()) goto L_003A8FD0; else victor_wrap_caller(ctx, reg5_, reg14_);"),
         ("/* 003A91B0 8A000007 */", "if (victor_sampling()) goto L_003A91D4;"),
         ("/* 003609A8 E92D47F0 */", "if (reg1_ == 1) victor_view(ctx, reg0_);"),
         ("/* 00465238 E92D4070 */", "victor_event(9,reg0_,reg1_,0,0,!!victor_sampling()); victor_model(ctx, reg0_, reg1_, 0x00465238u);"),
@@ -58,7 +59,7 @@ pub fn xy_native(
         ("/* 0037316C EBF74819 */", "victor_bind(ctx, reg0_, reg1_);"),
         ("/* 00373AB4 EBF745C7 */", "victor_bind(ctx, reg0_, reg1_);"),
         ("/* 00373B88 EBF74592 */", "victor_bind(ctx, reg0_, reg1_);"),
-        ("/* 0038023C EBF86706 */", "reg1_ = victor_draw_view(ctx, reg1_); victor_matrix(ctx, 1, reg8_, reg1_);"),
+        ("/* 0038023C EBF86706 */", "reg1_ = victor_draw_view(ctx, reg1_); if (reg1_ == reg8_ + 0xbcu) victor_present_matrix(ctx, 1, reg8_, reg1_); victor_matrix(ctx, 1, reg8_, reg1_);"),
         ("/* 000741E0 E3500000 */", "if (reg0_) { victor_event(8, reg6_, 0, 0, 0, 0); victor_override(ctx, reg6_); victor_script_commit(ctx, reg6_, reg13_); }"),
         ("/* 00021770 EEB08A40 */", "if (!(fpscr_ & FPSCR_LEN) && vfp0_ == 0x3D088889u) vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp0_) * victor_motion(ctx, reg4_)); victor_event(7, reg4_, reg9_, 0, vfp0_, !!victor_sampling());"),
         ("/* 0037C980 E894000E */", "if (victor_sampling()) victor_eye_node(reg0_);"),
@@ -72,9 +73,9 @@ pub fn xy_native(
         ("/* 0008733C E92D4070 */", "if (victor_sampling() && reg14_ == module_base + 0x217C0u) return reg14_;"),
         // Placement requires the field demo pass to reattach world poses.
         ("/* 0037BE90 E5972008 */", "if (victor_sampling()) reg6_ &= victor_graph_mask();"),
-        ("/* 0048D3B8 EBF41C82 */", "victor_matrix(ctx, 3, reg7_, reg1_);"),
-        ("/* 0048D4FC E1D510B2 */", "victor_rigid(ctx, reg7_, reg2_ - 0x24u); victor_matrix(ctx, 4, reg7_, reg2_ - 0x24u);"),
-        ("/* 00380270 EBF866F9 */", "victor_matrix(ctx, 2, reg8_, reg1_);"),
+        ("/* 0048D3B8 EBF41C82 */", "victor_shadow_skin(ctx, reg7_, reg1_); victor_matrix(ctx, 3, reg7_, reg1_);"),
+        ("/* 0048D4FC E1D510B2 */", "victor_rigid(ctx, reg7_, reg2_ - 0x24u); victor_present_matrix(ctx, 4, reg7_, reg2_ - 0x24u); victor_matrix(ctx, 4, reg7_, reg2_ - 0x24u);"),
+        ("/* 00380270 EBF866F9 */", "victor_present_matrix(ctx, 2, reg8_, reg1_); victor_matrix(ctx, 2, reg8_, reg1_);"),
         ("/* 003A917C EB0004BA */", "if (reg1_ == reg13_ + 0x18u) victor_actor_position(ctx, reg0_, reg1_);"),
         ("/* 00468C44 E92D4070 */", "victor_event(9,reg0_,reg1_,0,0,!!victor_sampling()); victor_model(ctx, reg0_, reg1_, 0x00468C44u);"),
         ("/* 000DAD1C EBFCAA23 */", "victor_hand(ctx, reg4_, reg0_);"),
@@ -498,7 +499,7 @@ pub fn xy_native(
         let pos = "#include \"recomp.h\"\n".len();
         source.insert_str(pos, include_str!("scene.h"));
         source.insert_str(pos, include_str!("frame_trace.h"));
-        if hooks.contains(&31) {
+        if hooks.contains(&31) || hooks.contains(&0) {
             source.insert_str(
                 pos,
                 &format!(
@@ -521,7 +522,47 @@ pub fn xy_native(
             source.insert_str(pos, "#define VICTOR_VISUAL_IMPL\n");
         }
     }
+    // Thumb-1 variadic functions return via `pop {r3}; add sp, #16; bx r3`
+    // because 16-bit Thumb cannot pop pc and adjust sp together. The recompiler
+    // emits `bx r3` as `JUMP_TO(reg3_)` -> `TAIL_CALL(recomp_call)`, which does
+    // not tail-call optimize under -O0 and leaks ~8.5 KB of C stack per call
+    // (crashing with STATUS_STACK_OVERFLOW in DllUSPokecen shader formatting).
+    fix_thumb_vararg_returns(files);
     true
+}
+
+fn fix_thumb_vararg_returns(files: &mut [(String, String)]) {
+    const POP_R3: &str = "BC08 */";
+    const ADD_SP16: &str = "B004 */";
+    const BX_R3: &str = "4718 */";
+    const NEEDLE: &str = "JUMP_TO(reg3_);";
+    for (_, source) in files.iter_mut() {
+        if !source.contains(POP_R3) || !source.contains(NEEDLE) {
+            continue;
+        }
+        let mut out = String::with_capacity(source.len() + 64);
+        let mut rest = source.as_str();
+        while let Some(pos) = rest.find(NEEDLE) {
+            let before = &rest[..pos];
+            let tail = &before[before.len().saturating_sub(700)..];
+            let is_vararg_ret = tail.rfind(BX_R3).is_some_and(|bx| {
+                let before_bx = &tail[..bx];
+                before_bx.rfind(ADD_SP16).is_some_and(|add| {
+                    before_bx[..add].rfind(POP_R3).is_some_and(|pop| {
+                        // Ensure no other instruction comment sits between pop/add/bx.
+                        let seg1 = &before_bx[pop + POP_R3.len()..add];
+                        let seg2 = &before_bx[add + ADD_SP16.len()..];
+                        !seg1.contains("*/") && !seg2.contains("*/")
+                    })
+                })
+            });
+            out.push_str(before);
+            out.push_str(if is_vararg_ret { "RETURN_TO_T(reg3_);" } else { NEEDLE });
+            rest = &rest[pos + NEEDLE.len()..];
+        }
+        out.push_str(rest);
+        *source = out;
+    }
 }
 
 #[cfg(test)]
@@ -552,4 +593,19 @@ fn xy_native_rejects_incomplete_layout_without_mutations() {
     let mut files = [("code003.c".to_owned(), app.to_owned())];
     assert!(!xy_native(&mut files, 24, None, None));
     assert_eq!(files[0].1, app);
+}
+
+#[cfg(test)]
+#[test]
+fn fix_thumb_vararg_returns_rewrites_only_exact_pattern() {
+    let exact = "/* 00102806 BC08 */\nreg3_ = mem_read32(ctx, p);\n/* 00102808 B004 */\nreg13_ = reg13_ + 0x10u;\n/* 0010280A 4718 */\nJUMP_TO(reg3_);\n";
+    let unrelated = "/* 00102806 BC08 */\n/* 00102807 0000 */\n/* 00102808 B004 */\n/* 0010280A 4718 */\nJUMP_TO(reg3_);\n";
+    let mut files = [
+        ("code000.c".to_owned(), exact.to_owned()),
+        ("code001.c".to_owned(), unrelated.to_owned()),
+    ];
+    fix_thumb_vararg_returns(&mut files);
+    assert!(files[0].1.contains("RETURN_TO_T(reg3_);"));
+    assert!(!files[0].1.contains("JUMP_TO(reg3_);"));
+    assert!(files[1].1.contains("JUMP_TO(reg3_);"));
 }
