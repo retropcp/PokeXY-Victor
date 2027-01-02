@@ -59,7 +59,7 @@ pub fn xy_native(
         ("/* 0037316C EBF74819 */", "victor_bind(ctx, reg0_, reg1_);"),
         ("/* 00373AB4 EBF745C7 */", "victor_bind(ctx, reg0_, reg1_);"),
         ("/* 00373B88 EBF74592 */", "victor_bind(ctx, reg0_, reg1_);"),
-        ("/* 0038023C EBF86706 */", "reg1_ = victor_draw_view(ctx, reg1_); if (reg1_ == reg8_ + 0xbcu) victor_present_matrix(ctx, 1, reg8_, reg1_); victor_matrix(ctx, 1, reg8_, reg1_);"),
+        ("/* 0038023C EBF86706 */", "reg1_ = victor_draw_view(ctx, reg1_); if (reg1_ == reg8_ + 0xbcu) victor_present_matrix(ctx, 1, reg8_, reg1_); victor_matrix(ctx, 1, reg8_, reg1_); victor_matrix_ordered(ctx, 13, reg8_, reg1_);"),
         ("/* 000741E0 E3500000 */", "if (reg0_) { victor_event(8, reg6_, 0, 0, 0, 0); victor_override(ctx, reg6_); victor_script_commit(ctx, reg6_, reg13_); }"),
         ("/* 00021770 EEB08A40 */", "if (!(fpscr_ & FPSCR_LEN) && vfp0_ == 0x3D088889u) vfp0_ = vfp_to_s(ctx, vfp_from_s(vfp0_) * victor_motion(ctx, reg4_)); victor_event(7, reg4_, reg9_, 0, vfp0_, !!victor_sampling());"),
         ("/* 0037C980 E894000E */", "if (victor_sampling()) victor_eye_node(reg0_);"),
@@ -73,13 +73,13 @@ pub fn xy_native(
         ("/* 0008733C E92D4070 */", "if (victor_sampling() && reg14_ == module_base + 0x217C0u) return reg14_;"),
         // Placement requires the field demo pass to reattach world poses.
         ("/* 0037BE90 E5972008 */", "if (victor_sampling()) reg6_ &= victor_graph_mask();"),
-        ("/* 0048D3B8 EBF41C82 */", "victor_shadow_skin(ctx, reg7_, reg1_); victor_matrix(ctx, 3, reg7_, reg1_);"),
-        ("/* 0048D4FC E1D510B2 */", "victor_rigid(ctx, reg7_, reg2_ - 0x24u); victor_present_matrix(ctx, 4, reg7_, reg2_ - 0x24u); victor_matrix(ctx, 4, reg7_, reg2_ - 0x24u);"),
-        ("/* 00380270 EBF866F9 */", "victor_present_matrix(ctx, 2, reg8_, reg1_); victor_matrix(ctx, 2, reg8_, reg1_);"),
+        ("/* 0048D3B8 EBF41C82 */", "victor_shadow_skin(ctx, reg7_, reg1_); victor_matrix(ctx, 3, reg7_, reg1_); victor_matrix_ordered(ctx, 15, reg7_, reg1_);"),
+        ("/* 0048D4FC E1D510B2 */", "victor_rigid(ctx, reg7_, reg2_ - 0x24u); victor_present_matrix(ctx, 4, reg7_, reg2_ - 0x24u); victor_matrix(ctx, 4, reg7_, reg2_ - 0x24u); victor_matrix_ordered(ctx, 16, reg7_, reg2_ - 0x24u);"),
+        ("/* 00380270 EBF866F9 */", "victor_present_matrix(ctx, 2, reg8_, reg1_); victor_matrix(ctx, 2, reg8_, reg1_); victor_matrix_ordered(ctx, 14, reg8_, reg1_);"),
         ("/* 003A917C EB0004BA */", "if (reg1_ == reg13_ + 0x18u) victor_actor_position(ctx, reg0_, reg1_);"),
         ("/* 00468C44 E92D4070 */", "victor_event(9,reg0_,reg1_,0,0,!!victor_sampling()); victor_model(ctx, reg0_, reg1_, 0x00468C44u);"),
         ("/* 000DAD1C EBFCAA23 */", "victor_hand(ctx, reg4_, reg0_);"),
-        ("/* 00309624 E2800038 */", "if (victor_sampling()) reg1_ = victor_hand_matrix(reg0_, reg1_);"),
+        ("/* 00309624 E2800038 */", "if (victor_sampling()) reg1_ = victor_hand_matrix(reg0_, reg1_); victor_node_publish(ctx, reg0_);"),
         ("/* 004A6B24 E3510000 */", "if (reg14_ == VICTOR_FIELD + 0x63260u) victor_walk(ctx, reg0_, ctx->r[5]);"),
         ("/* 0008B73C E590103C */", "if (mem_read32(ctx, reg13_ + 4) == module_base + 0x485A0u) victor_shadow(ctx, mem_read32(ctx, reg13_), reg0_, 0);"),
         ("/* 000E0688 E5970008 */", "for (unsigned i=0; i<2; ++i) victor_shadow(ctx, reg7_ + 4*i, mem_read32(ctx, reg7_ + 0x14 + 4*i), reg5_);"),
@@ -99,7 +99,7 @@ pub fn xy_native(
         ("/* 00454DA0 E5D40024 */", "if (victor_sampling() == 3) { reg0_ = 1; goto L_00454A64; }"),
         ("/* 00454B1C 2A000020 */", "if (victor_sampling() == 3 && reg0_ == reg1_ && reg1_) flag_c_ = 0;"),
         ("/* 00454CF0 2A00002A */", "if (victor_sampling() == 3 && reg0_ == reg1_ && reg1_) flag_c_ = 0;"),
-        ("/* 00382614 EB06C1EA */", "victor_effect(ctx, reg0_, reg1_, reg2_, vfp0_);"),
+        ("/* 00382614 EB06C1EA */", "victor_effect(ctx, reg0_, reg1_, reg2_, vfp0_); victor_effect_sample(ctx, reg0_, reg1_, reg2_, vfp0_);"),
         // Head tracking uses its own angular cap, decay and release timer.
         ("/* 003AD410 E351000B */", "vfp16_ = vfp_to_s(ctx, vfp_from_s(vfp16_) * victor_head_step(ctx, reg5_));"),
         ("/* 003AD0F8 EE701A8B */", "vfp2_ = vfp_to_s(ctx, vfp_from_s(vfp2_) * victor_head_step(ctx, reg4_ + 0x18));"),
@@ -109,6 +109,10 @@ pub fn xy_native(
         ("/* 00086D6C EEF40AE8 */", "if (!reg5_ && vfp1_ == 0x3A83126Fu && victor_zone(ctx, reg4_)) vfp1_ = vfp_to_s(ctx, 0.1f);"),
         ("/* 003A7768 E92D4FF0 */", "victor_hair_save(ctx, reg0_);"),
         ("/* 003A9190 E5950144 */", "victor_wrap_before_advance(ctx, reg5_, reg13_);"),
+        ("/* 00380298 E1A00005 */", "victor_matrix_ordered(ctx, 17, reg8_, reg1_);"),
+        ("/* 00382618 E5950004 */", "victor_effect_result(ctx);"),
+        ("/* 00380084 E92D4FF0 */", "victor_submit_regular(ctx, reg0_, reg1_, reg2_, reg3_);"),
+        ("/* 0048D31C E92D5FFF */", "victor_submit_skinned(ctx, reg0_, reg1_, reg2_, reg3_);"),
     ];
     let zone = format!("m{field:03}_f_00086C78");
     let body_shadow = format!("m{field:03}_f_0008B728");
@@ -141,7 +145,7 @@ pub fn xy_native(
         ),
         (
             "f_003825BC",
-            &[49],
+            &[49, 59],
             &["/* 00382604 ED920A0B */", "/* 00382610 E2822008 */"],
         ),
         (
@@ -201,7 +205,7 @@ pub fn xy_native(
         ),
         (
             "f_0048D31C",
-            &[24, 25],
+            &[24, 25, 61],
             &[
                 "/* 0048D31C E92D5FFF */",
                 "/* 0048D4D8 EC910A08 */",
@@ -273,7 +277,7 @@ pub fn xy_native(
         ),
         (
             "f_00380084",
-            &[17, 26],
+            &[17, 26, 58, 60],
             &[
                 "/* 00380230 E28810BC */",
                 "/* 0038025C E288108C */",

@@ -1094,3 +1094,884 @@ Verification:
         1.01-1.05, Route 2 bridge 1.00-1.04).
       - verify_fixes.py (8-case wrap/hair suite): 8/8 passed (wraps_at_max=[]).
       - verify_rope_key.py: 082899F8 runs 0.00..111.50 with zero wrap at 99.5->100.0.
+
+11Q. Jan 1 final verification and corrections (post-gap shadow fix, river attribution)
+
+  * Shadow/foot final check on rebuilt DLLs (src/native/scene.h only tracked change):
+      - Post-gap stale-reset branch now re-applies the owner's midpoint shift
+        to a shadow rigid whose first sample arrives after it was culled.
+      - verify_1337_fixes.py: repro2385_fx 0/292, repro2385_pt 0/292,
+        epochs_pt D7000005 0/292 shadow!=foot; remaining rigid reversal flags
+        are genuine motion. Frame 256: foot 1513DC10 jumps (8710.74,38.22,
+        10201.79)->(8724.20,49.46,10194.68) while 14E2AA50 tracks it to
+        (8722.59,36,10205.11); shadow stays locked to the foot. Frames 498/500
+        are smooth braking/turn values within ~0.5 unit.
+      - verify_eviction_fix.py: 0 skin-skin mismatches on all cases; shadow!=foot
+        0/293 (skate_60), 0/289 (skate_long_60), 0/220 (walk_60); stairs and
+        Route 2 bridge skin ratios 1.00-1.05 (flat walk 1.08-1.19, skating
+        1.13-2.46 for fast limbs). Rigid 1506E69C ratio 33.49 remains the known
+        static background/culling slot that jumps once.
+      - rebuild_playtest_jan1.py: X-v15-playtest.dll rebuilt, 2v6 tflag=0 unit
+        rc=0, wild Pidgey hp 16/16, Shauna auto-win -> DllField.
+  * River blackness and blank-frame claim CORRECTED:
+      - The earlier "stock 30 Hz vs 60 Hz pixel-identical" claim was not a valid
+        paired comparison: compare_river_30_60.py compared 30 Hz stock DLL
+        against 60 Hz playtest DLL. Payload comparison of the two saved PNGs
+        shows 256,479 differing channel samples (max diff 240), so it proves
+        neither parity nor difference between rates.
+      - Paired rasterizer test at the same state (br_mid_60.state, 60 Hz,
+        X-v15-fixed.dll): hardware Vulkan vs software CPU rasterizers differ on
+        42,062 pixels, max channel diff 49, only 1 pixel >30 - same image with
+        minor rounding. The dark shapes are therefore not a GPU rasterizer
+        defect.
+      - 5922 collage analysis: all 300 tiles non-black (dark_tiles=0). Dark
+        fraction stays flat at 0.37-0.52% across the approach (z=9225->9333)
+        with steady draws=200 per frame. Frames 5638/5639 (ld=0 draws=0, then
+        ld=1 swaps=1 with draws=0) have normal bright thumbnails (mean 78.1 /
+        78.4) and the player continues moving smoothly, so the guest frame was
+        intact and the earlier "blank presented frame" claim from 5922 is
+        unsupported. All four user dumps (5883/6171, 2385, 3794, 5922) have 0
+        dark collage tiles.
+      - 5 dark blue-black teardrop/oval streaks in the river render identically
+        on both rasterizers and with X-v15-fixed.dll at both 30 and 60 Hz
+        (br_mid 30 stock dark(<32)=663 vs 60 playtest 658; s1_river_30=790 vs
+        s1_river_60=848). They also appear with the stock unpatched game DLL
+        (target/v15/0004000000055D00.dll), so they are not caused by the 60 Hz
+        hooks or the scene.h edits. They follow the bank/aqueduct geometry and
+        look like water/reflection streaks, but whether they match real 3DS
+        hardware was not verified (no reference capture). No runtime change
+        made.
+      - The presenter guard that holds the previous image when all three
+        ScreenImage are empty (patches/runtime.patch; target/latest
+        vulkan.rs:834 / gl.rs:379) is present in the current runtime sources,
+        but no live repro of a blank presented frame was found in the supplied
+        dumps and the guard's effect in PokeXY-Victor.exe is not separately
+        verified. Left unchanged.
+
+11R. Jan 1 five-dump glitch hunt (skating jitter, stairs shadows, stop shake)
+
+   Dumps: 9225/9748/10580 (male skating/stationary, epoch D7000008) and
+   13055/20590 (female tile-walk stairs, epoch D700000A), all 60 Hz.
+   30 Hz comparison was only possible against frames-1798778697658-2218.zip
+   (the sole 30 Hz dump of 51; rope/cutscene area, no tile-walk stop), so
+   stock baselines below are inferred from game-side quantities (raw
+   endpoints, logic-tick-only changes) rather than a matched 30 Hz replay.
+
+   * Bug C — screen shake on sudden walk/run stop (tile-walk): CONFIRMED
+     mechanism in victor_solve (scene.h). During a tile walk,
+     victor_follow_position handles BOTH logic and extra draws, but the
+     handled branch never updated visual.solve_prev. It stayed frozen at
+     the walk-start endpoint for the whole walk. On the first stop draw
+     (follow returns 0) the else branch computed d = final - walk_start
+     (up to a full 18-unit tile step) and wrote camera target =
+     endpoint - 0.5*d, i.e. a half-tile-step pull-back. The game's own
+     camera lerp (~x0.75/draw, both passes) then displaced the view and
+     settled over ~12 frames: exactly the observed jump-back + exponential
+     tail (20590 stops at 20339L view-y +7.08 and 20429L -4.65; 13055 stop
+     at 12925L -2.29, truncated by a new walk). World roots were smooth at
+     the same frames, ruling out a present_matrix midpoint (a midpoint
+     cannot overshoot both endpoints). Skating stops (9225 release@8986,
+     9748 release@9528) show NO view jump because the free-roam path always
+     took the else branch and kept solve_prev current.
+     FIX: handled branch now also records solve_prev/solve_epoch/
+     solve_tls/solve_owner/solve_valid. Stop draws then see d~0 and write
+     nothing; the camera settles by game lerp alone, as at 30 Hz stock.
+     Regression test test_solve_stop (tools/test-motion.c): handled draws
+     to walk end (solve_prev==99), stop draw leaves owner+0x6c at the
+     endpoint word instead of the pulled-back 103.5.
+
+   * Bug B — stairs shadow glitch: two distinct things.
+     (1) REAL 60 Hz defect at walk start (13055 f12869L): idle root and
+     rigid shadow both (8289, 69.25, 8685). First walk logic tick: root
+     presents the correct midpoint z=8686.28, but the rigid shadow
+     presented its PREVIOUS position z=8685.00 (raw rigid sample already
+     lagged at ~8685.64, root-match shift -0.64 landed it on the previous
+     tile point), then double-stepped +2.57 next frame. FIX: for kinds
+     3/4 only, if an axis was stationary on the previous logic tick
+     (prev_delta~0, captured pre-update), skip the root-match shift and
+     the final midpoint on that axis and present raw. World roots (kind 2)
+     still midpoint at walk start, which the dump shows is correct.
+     Test test_walk_start asserts rigid==104 (raw) vs root==102
+     (midpoint) on the first moved tick.
+     (2) The repeating rigid-shadow "flips" on the Santalune stairs flight
+     (rotDev 0.391 at 13055 f12764/65, 12888/89, 12966/67) are game-raw
+     slope-projection regime changes at tile boundaries (rigid m11:
+     1.0 flat / 0.997 ~4.8deg / 0.716 ~44deg / 0.856 ~31deg terrain pitch),
+     occurring on logic ticks and persisting for many frames. They would
+     look identical at 30 Hz; present_matrix kind 4 never modifies
+     rotation, and victor_foot_axis's planar gate (m22~m00) cannot apply
+     to the legitimately pitched regimes. No change made. The 88-frame
+     absence of rigid 14E157A0 in 20590 (f20323-20410) coincides with the
+     player stopping inside tall grass — stock terrain culling, not a hook
+     defect. Shadow xyz tracks the root exactly (y included) frame by
+     frame on the stairs in both dumps, i.e. (rigid-root)=+0.00 as in 11M.
+
+   * Bug A — skating jitter/snap-back: three sub-cases, only one needing
+     a code change.
+     (1) Dropped swap (9748 frame 9507L has no transforms; 19 ms logic
+     step, no swap): presented world x goes 8293.12 (9506E) -> nothing ->
+     8301.12 (9508E, +8) -> 8301.12 (9509L, DUPLICATE) -> 8309.12 (9510E,
+     +8). The unpresented draw still advanced the present tracks, so the
+     next logic presentation recomputed a midpoint the extra had already
+     shown. FIX (defensive): in kinds 2/3/4 logic handling, capture
+     had_extra/exv (what the intervening extra presented); if it equals
+     the midpoint/shift candidate within 0.02 on an axis, present the raw
+     endpoint instead of duplicating the frame. In the common moved
+     branch the skipmask test pre-empts this (exv==candidate implies
+     ratio 0.5, which skipmask already catches), so the guard mainly
+     covers the root-match override and same-tick resubmission paths.
+     The residual one-frame duplicate after a pacing hitch is a host
+     frame-drop artifact (9507 was over the 16.7 ms budget); no schedule
+     change made.
+     (2) Turn snaps (9225 input change @8950E): foot skin steps +6.02 at
+     8951L and skin 15135F58 steps +0.92 backward in z. Traced to the
+     game's clip SEEK on direction change: presented value is the raw
+     seeked pose via the existing skipmask=7 path (root rd~4.4 does not
+     pass the 11N override gate rd>5). At 30 Hz stock the same seek steps
+     even larger. Judged stock clip behavior; no seek guard added (it
+     would change nothing). Likewise the 9005L skate->idle blend values
+     and 10580's decaying first-frames are the game's idle-blend/clip
+     transition, smooth after inspection.
+     (3) Extra-pass euler-wrap twists (9748 skins 15139DB4/14FC1C10 at
+     9458E-9472E, 9494E-9510E; rotation deviates 0.43-0.65 from both
+     neighboring logic poses while logic-to-logic rotation change is
+     <0.15): interpolation between integer clip phases sampled only by
+     the extra pass. FIX: VictorMatrixTrack gains prevm[12] (previous
+     logic rotation); in the extra branch for kind 3, if the extra
+     rotation deviates >0.40 (max element, translation excluded) from
+     curm while curm-vs-prevm changed <0.20, the curm rotation words are
+     restored into the matrix (extra translation kept). A matching guard
+     (>0.40 vs the just-presented rotation) was added to the foot-shadow
+     peer copy in victor_shadow_skin, since the copy overwrites all 12
+     words after present_matrix. Legit fast swings (logic-to-logic
+     change >0.20) are untouched. Test test_extra_twist covers both the
+     twist restore and a 90-degree legit swing pass-through. Note the
+     foot-shadow guard can break the exact 12-word shadow==foot equality
+     for rotation words on frames where it fires; translation words are
+     always copied, and the equality held on every 9225/9748 frame before
+     this change because both sides twisted together.
+     Female skin 151482B4 (084CD5C0) shows L-only 180-degree flips at
+     20590 f20317-20320 (m01 sign flip, y jumps ~3.7) while the extra
+     frames between are normal — a logic-tick clip-evaluation phase
+     effect (same family as finding 7.1's known alternation, larger here
+     because it rides a run cycle). Extra-pass guards cannot fix a
+     logic-raw artifact without risking the 30 Hz presentation; left
+     unchanged and noted here.
+
+   * Verification: tools/test-motion.c rebuilt (zig cc -c -target
+     x86_64-windows-gnu, stub headers, lld-link @rt/link.rsp) — main()
+     returns 0 including new test_solve_stop/test_walk_start/
+     test_extra_twist and all pre-existing tests. rustc --test
+     src/native/scene.rs: 3/3. X-v15-fixed.dll and X-v15-playtest.dll
+     rebuilt via gen-fixed.exe + buildplaytest.py/link.py. Headless
+     zakuro run (VICTOR_TEST_HZ=60, walkprobe.state + walkprobe.txt
+     replay, X-v15-fixed.dll): 1800 frames completed, no crash
+     (median 10.0 ms/frame). No frame-dump capture was taken headless, so
+     the three fixes are verified by unit tests + logic, not by a new
+     dump; re-dumping stairs stops and skating hitch frames in-game is
+     the remaining confirmation.
+
+11S. Follow-up dumps: 11R fixes insufficient; completing-tick camera
+     write, dropped-swap resync, turnaround stale raw, twist bypass
+     paths (2027-01-01, dumps frames-1798802768805-6121,
+     frames-1798802783338-6993, frames-1798802818064-8270,
+     frames-1798802823447-8593; session 6 of this investigation).
+
+   The user re-dumped after 11R and reported all three glitches still
+   present. Raw-series analysis of the four new 60 Hz dumps (6121
+   skating, 6993 skating, 8270 female stairs, 8593 female stairs)
+   showed the 11R mechanisms were either incomplete or bypassed:
+
+   * Bug C (stop-to-idle screen shake) persists in 8270 at every run
+     stop (f8073L, f8155L, f8203L): the world root reaches its final
+     tile position on the preceding extra frame and is perfectly
+     stationary from the first stopped logic frame, but the presented
+     view jumps BACK against its trend (e.g. stop 1: view-y trend
+     -2.0/frame, then +3.53 on the stopped logic frame) and settles
+     exponentially (x~0.78/frame, both passes) over ~12 frames - the
+     same signature as 20590. 8593 stops (walk speed, longer duration)
+     are smooth, so the trigger is condition-dependent. Refined
+     mechanism: the 11R solve_prev fix covered only the else branch.
+     On the completing logic tick, victor_follow_position still
+     reported the walk handled AND wrote start+step*(duration-0.5)
+     (half a step before the endpoint the position already sits on)
+     into the camera target owner+0x6c; the game solver ran with that
+     back-displaced target, displacing its eye state, which then
+     settled back per draw. Fix: victor_follow_position gained a
+     camera_target parameter - at elapsed==duration it reports
+     handled but leaves the endpoint untouched ONLY for the
+     victor_solve camera-target caller; the actor-pose caller
+     (victor_actor_position) keeps the half-step write (existing
+     test_follow_pose asserts 100.5 there and caught the first,
+     unscoped version of this change). test_solve_stop now asserts
+     the endpoint survives the elapsed==duration solve draw.
+
+   * Bug A dropped swaps persist (6121 f5885L swaps=0 with no
+     transforms; 6993 has fifteen swaps=0 frames). 6121 proves the
+     exact arithmetic: presented 5887L equals the midpoint of the
+     f5883 raw and the f5887 raw, i.e. the dropped draw never updated
+     the track and prev is two logic ticks stale; the extra before it
+     had already presented that value, so the sequence duplicates a
+     frame then jumps two steps (view lurches -6.27 in x the same
+     frame). The 11R exv==candidate rule cannot fire here because the
+     intervening extra presented the endpoint, not the next midpoint.
+     Fix: tracks (kind 1 view and kinds 2/3/4) now record the logic
+     tick (ltick) and the last extra-presented translation; on a logic
+     tick with logic_tick-ltick>2 and a recorded extra, cur is rebased
+     to the extra value before delta/midpoint computation, so the
+     presentation becomes midpoint(extra..raw) with no duplicate.
+     Test test_dropped_gap covers the dropped-begin sequence.
+
+   * Bug B stairs shadow: 8593 shows the lag is a TURNAROUND effect,
+     not only walk-start-from-idle. At f8433L and f8489L the player
+     reverses at a tile end: the world root correctly presents its
+     midpoint (8773.72 / 8704.28) but rigid shadow 14E157A0 still
+     holds the previous endpoint (8775.00 / 8703.00), then steps
+     double to catch up (8772.43), with an x snap 8289.46->8288.50.
+     The rigid is present on all 247 of its frames (not the
+     stale-track path) and its raw sample at the turnaround logic tick
+     still holds the root's previous endpoint, so the old root-match
+     (gated on refreshed, which is 0 there) never ran, and a plain
+     root shift of the stale raw would present it a full step behind.
+     Fixes: kind 4 root-matching no longer requires refreshed; when
+     the raw is within 0.02 of the root's previous endpoint the
+     candidate is root-midpoint + stale offset (raw-rp) instead of
+     raw + 0.5*(rp-rc) (same formula added to the culled/stale-track
+     kind-4 shift, which also now skips axes whose stale_delta was ~0,
+     for shadows culled while stationary - relevant to 8270's rigid,
+     present only 164 frames with a gap across stop 1). Test
+     test_turnaround_rigid covers both the walk-start raw presentation
+     and the turnaround stale-axis candidate (it needs an intervening
+     extra stage: without one, the new raw 104 equals the previous
+     written midpoint 104 and the written[] restore misreads it as the
+     shared-buffer midpoint - harness artifact, not seen when an
+     extra draw intervenes as in the real flow).
+
+   * Twists persist through two bypasses. (a) The 11R gate
+     dev>0.40 && hist<0.20 never fired at the observed spikes
+     (6121 skin 15139DB4 f5828E/f5864E m11=-0.511 vs neighbours
+     -0.032/+0.082; logic-to-logic change there is 0.1-0.2, above the
+     0.20 gate in relative terms). (b) Skinned shadows are written by
+     the unhandled peer-link/full-scan copy paths in
+     victor_shadow_skin AFTER present_matrix, with no guard (foot
+     shadow 14FC27B4 still exactly equals 1513DC10 on all frames, its
+     twists included, because the copy carries the live joint's
+     twisted extra sample; 14FC1C10 twists likewise). Fix: the
+     kind-3 extra guard now uses a both-neighbours criterion -
+     dev vs curm and devp vs prevm both >0.35 while logic-to-logic
+     hist < 0.5*min(dev,devp) (a legit interpolation sits near the
+     segment between endpoints, dev~hist/2, so it cannot fire); the
+     handled foot-copy guard threshold is 0.35, and both unhandled
+     copy paths save the pre-copy rotation and restore it when the
+     copied rotation deviates >0.35 (translation always copied).
+
+   * Verification: tools/test-motion.c clean build (zig cc -c,
+     stub headers, lld-link @rt/link.rsp) - main() returns 0,
+     including new test_dropped_gap and test_turnaround_rigid and the
+     updated test_solve_stop, with test_follow_pose's actor-path
+     half-step assertion unchanged and passing. rustc --test
+     src/native/scene.rs: 3/3. X-v15-fixed.dll (715702272 bytes) and
+     X-v15-playtest.dll (715703808 bytes) rebuilt via gen-fixed.exe +
+     buildplaytest.py/link.py. Headless zakuro (VICTOR_TEST_HZ=60,
+     walkprobe.state + replay, X-v15-fixed.dll): 1800 frames
+     completed rc=0, median 10.13 ms, state saved to
+     target/native/verify11s.state. As with 11R there is no headless
+     frame-dump capture, so the in-game re-dump remains the arbiter -
+     particularly for Bug C, where the completing-tick write is an
+     inference from the settle signature rather than a directly
+     observed write. Nothing committed.
+
+11T. CORRECTION: the 11S DLLs never contained the 11S scene.h fixes
+----------------------------------------------------------------------
+User retest after 11S (xy-victor.log 1/1/2027 17:07, ~50 s session,
+loaded target/native/X-v15-playtest.dll): "still same nothing fixed",
+no new dump saved. Root cause is build provenance, not the fixes:
+
+  - src/native/scene.rs embeds scene.h via include_str!("scene.h")
+    (scene.rs:500), and target/native/gen.rs (include! of scene.rs,
+    xy_native(&mut files, 24, Some(26), Some(67)) over pristine
+    target/v15/code*.c -> target/native/code*.c) is compiled into
+    gen-fixed.exe. gen-fixed.exe on disk was built 1/1 14:47, i.e.
+    after the 11R (session-4) scene.h edits but BEFORE the session-6
+    and session-7 edits. Sessions 6-7 ran that stale gen-fixed.exe,
+    so the regenerated target/native/code*.c (and both DLLs linked
+    from them at 17:04) contained 11R code only: grep of the 17:04
+    code003.c showed prevm (11R) but no ltick / camera_target /
+    stale_delta (11S). tools/test-motion.c is compiled directly from
+    src/native/scene.h, so unit tests exercised the new code while
+    the shipped DLLs did not - test results did not transfer.
+  - The user's launch path was correct throughout: log line
+    "running recompiled code from ...\target\native\
+    X-v15-playtest.dll" (Play-X-v1.5-60fps-playtest.cmd), and that
+    file's mtime/size updated each rebuild. The code inside it was
+    simply a generation behind.
+
+Fix (no scene.h changes; 11S logic unchanged):
+  - Rebuilt gen-fixed.exe: gnu rustc (target/rustup stable
+    x86_64-pc-windows-gnu) --edition 2021 -O target/native/gen.rs
+    -o target/native/gen-fixed.exe (rc 0, 1/1 17:14, 5260296 bytes).
+  - Ran it from the repo root (rc 0): generated code003.c now
+    contains camera_target (line 608/647), ltick (1033/1056) -
+    verified by grep before linking.
+  - python target/buildtest/buildplaytest.py rc 0 ->
+    X-v15-playtest.dll 715823616 bytes (was 715703808; +~120 KB of
+    11S code). python target/buildtest/link.py
+    target/buildtest/objs target/native/X-v15-fixed.dll rc 0 ->
+    715822080 bytes. Both 1/1 17:15.
+  - Headless smoke (zakuro debug build, VICTOR_TEST_HZ=60,
+    walkprobe.state + replay, new X-v15-fixed.dll): 300 frames
+    rc=0, median 10.26 ms, state loaded/draws counted normally
+    (1521445 draws). NOTE: PS `>` redirection of the native exe
+    log produced an empty file and no rc; pipe to Select-Object
+    instead (same quirk as 11S).
+
+LESSON (applies to all future sessions): after ANY scene.h or
+scene.rs edit, gen-fixed.exe MUST be rebuilt from
+target/native/gen.rs before running it, and the regenerated
+target/native/code*.c must be grepped for the new identifiers
+before linking DLLs. Running the old gen-fixed.exe silently
+regenerates the previous generation of fixes.
+
+Status: user to relaunch via Play-X-v1.5-60fps-playtest.cmd (game
+fully closed first) and re-check the 11S spots: stairs stop shake
+(8270 f8073/8155/8203L pattern), skating duplicate after a dropped
+swap (6121 f5885-5887L pattern), turnaround shadow lag (8593
+f8433/8489L pattern), extra-pass twists. In-game re-dump remains
+the arbiter for all four. Nothing committed.
+
+11U. Roller-skate seek snap, shadow EQ regression, streaming garbage
+----------------------------------------------------------------------
+User verdict on the 11T DLLs: Bug C (sudden-stop screen shake when
+walking/running) is FIXED - the 11S camera_target fix works once the
+11T rebuild actually shipped it (confirming the 11S mechanism was
+right; only the 11R-era DLL had been wrong). Remaining: (1) skating
+jitter/snap-back, (2) a skating glitch when entering/leaving the city.
+New dumps analysed (300 frames, 150L+150E, epoch D7000008 const):
+frames-1798804204926-13384.zip (constant-direction skating, zero
+swaps=0; draws drop 180->172 exactly at f13106E, f13106-13137 =
+low-draw city-interior/gate crossing per the user's city report) and
+frames-1798804229710-14871.zip (E-W skating along the z=10187.72
+street; 8 swaps=0 frames, city churn clusters at f14585-14607,
+14643-14657, 14683-14705, 14763-14777). Root/view are smooth in both
+(world topDev 0.76 in 13384; no teleports >12 units).
+
+(1) SKATING SNAP = GAME CUE SEEK PRESENTED RAW. Foot skin 1513DC10
+(src 082D09F4) y jumps 38.1 -> 49.5 INSTANTLY at 13384 f13115L and at
+14871 f14627L, f14675L, f14727L (~48-52 frames apart = stride cycle).
+Evaluators prove it is a game-side clip seek: clip 003A91A0 actor
+082924E8 value 7.50@13114E -> 9.00@13115L (skipping 8.0/8.5), and a
+cue 082924E8 src=00397CF0 row appears ONLY at the event L frames.
+Mechanism in victor_present_matrix (scene.h ~1112-1512): the foot is
+refreshed and moved&&sane, the world root IS midpointed (slow skating,
+root delta ~0.5), so the kind-3 root-match branch runs and its cand
+= raw + 0.5*(root prev-cur) ~ raw - the root shift is ~0, so the seek
+pose is presented verbatim, and the branch RETURNS, pre-empting the
+final midpoint section that would have halved the teleport. The seek
+itself is stock (cue-driven turn segment; logic path identical at
+30 Hz, where it snaps even harder) and victor_note_seek misses it
+only because the +2.0 phase jump is 0.01 below its cur>prev+2.01
+threshold - but seeked[] only gates foot_axis, so that was never the
+presentation path. FIX: in the root-match cand loop, when the skin's
+own axis delta dominates the root's (|d[j]| > 2*|rc-rp| + 4, with
+d=raw-cur per-axis captured at scene.h:1345), present the skin's OWN
+midpoint 0.5*(prev+cur) + (raw-cur) instead of the root shift. The
+turnaround stale-raw cand keeps priority; the 11N clip-16 case
+(rd>5, td~1.35rd) cannot fire (8.5 < 16). Effect: the foot lift is
+spread over two host frames (13115L halfway, 13116E the seek pose)
+instead of a one-frame teleport. test_seek_midpoint covers it.
+
+(2) TWISTS STILL PRESENT (11S guard insufficient). 13384: shadow
+14FC1C10 dev 1.021 at f13102E (logic-to-logic change 0.168 - the old
+hist<0.20 gate blocked), 15139DB4 dev 0.402 at f13128E. 14871:
+14FC27B4 dev 1.941 at f14676E with logic change 0.006 - presented
+rotation matches NEITHER neighbour (approx 180 deg off, non-planar).
+Two causes: (a) the hist<0.5*dmin criterion rejects twists on fast
+joints (prevm is two logic ticks old - hist 0.764 for the 13102E
+twist while the joint itself barely moves logic-to-logic); (b)
+14FC27B4 == 1513DC10 EXACT 12-word equality REGRESSED to 268/300
+(13384) and 259/284 (14871) from 299/299 / 285/285 pre-11S: the
+session-6 copy guards in the unhandled peer/scan paths restore the
+PRE-copy rotation, which is the game's own extra-pass shadow matrix
+- itself twisted. FIX (a): criterion becomes dmin > 0.35 &&
+dmin > 1.15*hist. The planned 0.75 factor was REJECTED by the
+existing test_extra_twist legit-swing case (dev=devp=1.0, hist=0.996
+on a different-axis 90-deg swing swung by the 0.75 rule; TW4 assert
+caught it in the debug bisect). Separation check: measured twists
+dmin/hist ~1.34 (13102E), legit interpolation ~0.5, test swing 1.0 -
+1.15 threads all three. FIX (b): copy-guard restore source is now
+peer->pres / p->pres (the peer's last presented words) when
+pres_valid, else the track's own t->pres, else pre. The handled
+foot path keeps restoring keep[] (present_matrix output, already
+twist-guarded) and stays == 1513DC10 there. test_twist_fast_hist
+covers the fast-joint twist + legit passthrough.
+
+(3) CITY ENTER/LEAVE = STREAMING GARBAGE. During the 14871 churn
+clusters, rigid 1508B2EC at f14596E presents (8947.53, 108.60,
+10123.98) with garbage rotation vs (8937, 36, 10125) identity at all
+neighbours - a 73-unit one-frame teleport while the object's matrix
+is being streamed/rebuilt (draws=0 frames cluster at the same
+spans). The extra branch presented the raw matrix unchecked. FIX:
+extra-branch insane guard - if any axis |raw[j]-cur[j]| > 32, hold
+the last logic pose (curm words, cur translation) for that extra
+frame; refresh then reads 0 and the next logic tick's existing
+insane branch resyncs to the streamed-in pose. Scoped to kinds
+2/3/4; no view garbage was observed, kind 1 untouched.
+test_extra_insane covers it.
+
+14871 DROPPED-GAP VERDICT (acceptable, no change): swaps=0 frames
+have draws>0 but no transform rows (sampler records only swapped
+frames, so the invisible draws still advanced the tracks). World
+presents +8 across the gap at 14591L (a correct midpoint of a
+2-tick span - the ltick resync correctly did not fire: gap was
+exactly 2 logic ticks, not >2), a single unexplained duplicate at
+14592E (game raw apparently lagged at the midpoint value after the
+21 ms hitch), then +8 steps at 14595L/14597L across missing extras -
+monotonic throughout, no snap-back. Under a 21 ms host hitch this
+is as good as midpoint presentation can do.
+
+VERIFICATION: test-motion.c clean build (-std=c11 -Wall -Wextra
+-Werror, stub headers) + lld-link @rt/link.rsp, ctypes main() == 0
+(all prior tests plus test_seek_midpoint, test_twist_fast_hist,
+test_extra_insane; debug-copy bisect used and deleted). rustc
+--test scene.rs 3/3. gen-fixed.exe REBUILT FIRST per the 11T lesson,
+regenerated code003.c grepped BEFORE linking: insane guard
+(1336-1343), `1.15f * hist` (1382), `td > 2.f * rd + 4.f` (1516),
+peer pres restore (1829), scan pres restore (1882). DLLs:
+X-v15-playtest.dll 715824640 bytes, X-v15-fixed.dll 715823104
+bytes, both 1/1 17:27. Headless smoke (VICTOR_TEST_HZ=60,
+walkprobe replay/state, X-v15-fixed.dll): 300 frames, median
+10.17 ms, 2 over budget. No headless dump capture exists, so the
+in-game re-dump remains the arbiter: check the skating foot-lift
+frames (~f13115 pattern), extra-frame twists, shadow==foot equality,
+and the city gate crossing. Nothing committed.
+
+11V. Seek outside root midmask, lamppost blink, streaming holds
+----------------------------------------------------------------------
+User verdict on the 11U DLLs: skating feels smoother, but (1) city
+enter/leave glitch remains, (2) at a specific area skating jitters/
+snaps back "like crazy", (3) NEW: the city light blinks. Three new
+dumps (all 60 Hz, post-11U DLLs): frames-1798804827545-3894 (f3595-
+3894, epoch D7000007, skating + heavy gate churn, draws 176->139,
+emu to 22.1 ms), frames-1798804834328-4301 (f4002-4301, epoch
+D7000007, night scene, steady draws, no churn - the "like crazy"
+area), frames-1798804961346-11399 (f11100-11399, epoch D7000009,
+skating through a gate, draws drop 185->139 three times).
+
+(1) SKATING "LIKE CRAZY" = SEEK OUTSIDE THE ROOT MIDMASK. Same cue
+seek as 11U (clip 003A91A0 5.5@4105E -> 9.0@4106L, cue 082924E8 row
+only at f4106L in 4301; at 3894 f3628L), but at a TURN: root x is
+static at 8856.49 and root y static at 36.00 while the player turns
+in XZ, so the root's midmask at the seek tick contains only Z.
+Foot 1513DC10 presented 4105E (8858.18,38.27,10094.07) -> 4106L
+(8865.26,49.46,10102.17) - the FULL seek pose on every axis - then
+4107E z +7.99 and 4108L z -3.19 (the seeked cycle's own z swing,
+also present at 30 Hz). Root cause: the 11U own-midpoint fix lives
+inside the root-match cand loop AFTER `if (!(midmask & bit))
+continue;` (scene.h:1430), so seek axes outside the root midmask
+(Y here, X likewise) presented raw. FIX: the cand loop now evaluates
+the seek condition for ALL axes first. An axis outside midmask with
+td > 2*rd + 4 (and not skipmasked) gets its midmask bit set and the
+own-midpoint cand, with only the dropped-swap exv skip applied (the
+walk-start skip is NOT applied: a >4-unit delta after a stationary
+tick is a teleport, not a first walk step). Axes inside midmask keep
+the existing turnaround/seek/root-shift choice and skips unchanged.
+Z at 4106L (td ~9.7 < 2*3.3+4) stays root-shifted by design.
+test_seek_outside_midmask discriminates (pre-fix presents y=113 raw;
+fixed presents the 107.5 own midpoint).
+
+COMPANION FIX (required by the above): the logic-mirror copy in
+victor_shadow_skin (scene.h:1709) copied the peer's LIVE buffer
+words. Once the foot presents an own-midpointed seek pose, mirroring
+raw live words offsets the shadow from the shown foot by half the
+seek (~5 units) for a frame. The mirror now copies peer->pres (the
+peer PRESENTED words recorded at scene.h:1847) when pres_valid &&
+pres_tick==now, falling back to the live read. Rotation words are
+identical either way (presentation only writes translation).
+
+(2) LAMPPOST BLINK = EFFECT CURVE PHASE ARTIFACT. Crops from both
+4301 (f4103-4112) and 11399 (f11142-11144) show the lamppost glow
+halo + lit glass ON at every E frame and OFF at every L frame; the
+ground light pool and windows are constant. The glow object never
+appears in transforms.csv (effect nodes publish via 003095F4, which
+the sampler does not hook) and no sampled object shows any L/E
+imbalance, so the only extra-pass-only mutator of non-sampled nodes
+is victor_effects (scene.h:672-694), which samples each registered
+effect curve at time+0.5 on extra draws. The lamppost glow curve
+therefore pulses sub-tick: ON at half-integers, OFF at every integer
+the game itself samples. At stock 30 Hz the pulse is never sampled
+at its peak; our +0.5 evaluation manufactures the peak on alternate
+frames - a perfect 30 Hz blink. FIX: victor_effects snapshots the
+node matrix before invoking the evaluator and, if the half-tick
+sample deviates from the logic pose by >0.35 on any rotation/scale
+word (new helper victor_words_dev; translation words excluded so
+fast legit motion still passes), restores the logic pose before
+publishing. Affected props then step at stock 30 Hz cadence instead
+of blinking; smooth curves (dev small at half-tick) are untouched.
+test_words_dev covers the helper (pulse dev 1.0 fires, smooth
+0.05 does not, pure-translation dev reads 0).
+
+(3) CITY ENTER/LEAVE GARBAGE STILL PRESENT (3894). Rigid 1508B2EC at
+f3719E again presents (8947.53,108.60,10123.98) vs (8937,36,10125)
+at all neighbours - identical signature to 14871 f14596E. That
+frame is a partial zone-rebuild draw (root and foot rows missing,
+draws=0, emu 1873 us). The 11U extra-branch insane guard did not
+fire, leaving two candidate paths: (a) victor_present_matrix
+early-returned at scene.h:960 (`visual.last != victor_now`) because
+the render hook (0010E704, gated on reg6_) skipped that frame, so
+the raw streaming matrix was presented unchecked; (b) the object's
+track was evicted by the round-robin allocator during churn (the
+probe window's round-robin victim can be a live track) and the next
+present re-initialized from the garbage raw. FIXES (both, cheap):
+(a) the top early return now applies only to kind 1 when last!=now;
+kinds 2/3/4 fall through to a read-only insane hold inserted after
+the raw load (scene.h:~1140): lookup-only probe, and if a fresh
+track's cur deviates >32 on any axis, write curm[12] to the matrix.
+No track state is mutated on this path. (b) Track allocation
+fallback (no empty, no stale slot in window) now evicts the
+least-recently-presented (oldest tick) occupied slot in the probe
+window instead of round-robin, so live tracks survive churn.
+Also observed and judged stock/acceptable: 4301 rigid 150625E8
++28.78 x pop-in at f4062L (streamed-in prop, presented raw via the
+kind-4 walk-start skip - far from any root); 3894 root frozen at
+x8966.44 for f3604L-3612L while the foot creeps during the gate
+crossing (re-anchor chaos under streaming + swaps=0 hitches);
+11399 y oscillation 36->38->37 at the f11154-11156 dropped-gap
+aftermath (emu 18.7 ms). The seeked-cycle z swing at 4107E/4108L is
+intrinsic to the 9.0->10.0 phase step and exists at 30 Hz too.
+
+VERIFICATION: test-motion.c clean build (-std=c11 -Wall -Wextra
+-Werror, stub headers) + lld-link @rt/link.rsp, ctypes main() == 0
+(all prior tests plus test_seek_outside_midmask, test_words_dev).
+rustc --test scene.rs 3/3. gen-fixed.exe REBUILT FIRST per the 11T
+lesson, regenerated code003.c grepped BEFORE linking:
+victor_words_dev (735), dev guard (773), th0 hold (1214), oldest
+eviction (1287-1291), seek comment (1565), mirror pres (1856).
+DLLs: X-v15-playtest.dll 715825664 bytes, X-v15-fixed.dll
+715824640 bytes, both 1/1 17:42. Headless smoke (VICTOR_TEST_HZ=60,
+walkprobe replay/state, X-v15-fixed.dll): 300 frames, median
+10.04 ms, 2 over budget. User re-dump remains the arbiter: check
+the 4106L turn-seek frames (foot y should now step 38.3 -> ~43.9 ->
+49.5 over two host frames instead of teleporting), lamppost glow
+steadiness at night, shadow==foot equality at seek frames, and the
+gate-crossing garbage frames. Nothing committed.
+
+11W. Lamp pool appears/disappears alternating on extra frames at 60 Hz
+  (user re-dump again: 11801/10053 60 Hz day dumps + 30 Hz comparison
+  dumps of the same areas; lamp glow alternates places vertically -
+  correct spot one frame, on the ground/another spot the next).
+
+  Dump ORDER corrected: the four new dumps are 60/30/30/60, not
+  30/60/30/60. The 30 Hz stock dumps change ground truth in two ways:
+  (a) the skating turn seek is INSTANT in stock too (foot y jumps
+  38.3 -> 49.5 in one logic tick, +-11): 11V's own-midpoint smoothing
+  is verified working at 60 Hz (straight seeks at 10053 f9864/9914/
+  9958L now step 43.56 -> 43.77 halfway instead of teleporting).
+  The remaining skating snap-back at turns is therefore mostly the
+  stock pose jump, and 11U's twist/streaming guards did not regress
+  them. (b) The 30 Hz lamp blink could not be confirmed visually
+  from the stills (thumbnails too small); do not assume it is a
+  60 Hz-only artifact until a collage crop proves it.
+
+  Lamp mechanism (DBG11W logging build, since removed): in both
+  60 Hz day dumps the lamp pool matrix alternates L-on/E-off:
+  the logic pose carries pool scale ~1 (glow at the lamphead) while
+  the extra-pass pose carries pool scale ~0 (collapsed to the node
+  origin, i.e. the glow sits on the ground / vanishes). The 11V
+  victor_effects guard never engaged because DBG11W proved
+  victor_effects NEVER registers these lamps: every registry slot's
+  rate word (slot+0x30) reads 0, the true rate fields live at
+  slot+0x34/+0x38 (per the code131.c advance loop at L_0036B0AC),
+  and the registration gates in victor_effects key on the wrong
+  offset - so the guard was dead code for this pool. The pool's
+  scale is produced game-side: the effect clock advances per DRAW
+  (both passes run the advance), so the extra pass samples the
+  pulse at half-tick phases the stock 30 Hz game never produced,
+  and the pool's pulse value at those phases collapses.
+
+  FIX (scene.h): new victor_effect_hold(ctx,node), a publish-
+  intercept for the whole effect-node family. Registered in
+  scene.rs at the f_003095F4 anchor 00309624 (just before the
+  existing victor_hand_matrix sampling read): on LOGIC draws it
+  snapshots the node's local matrix (node+0x38) - BUT not before
+  checking victor_active, because victor_active is false on extra
+  draws by design; the snapshot branch must only run on logic
+  draws, the restore branch only on extra draws. On EXTRA draws,
+  if the live local matrix deviates from the snapshot (rotation/
+  scale words dev > 0.35 via victor_words_dev, or any translation
+  word deviates > 4.f), the snapshot words are written back into
+  node+0x38 so both host frames publish the identical logic pose.
+  Nodes are keyed by (node address, epoch, tls) in a 64-slot
+  _Thread_local hash so area streaming re-registration cannot
+  clobber a live snapshot. The registration-side victor_effects
+  guard (11V) is unchanged and now redundant-but-harmless for
+  nodes this intercept covers.
+
+  Test: test_effect_hold (epoch 0xD7000070) covers logic snapshot,
+  extra pulse restore, extra legit-motion keep (x=12 passes), and
+  a wrong-type node left untouched.
+
+  VERIFICATION: test-motion.c clean build + lld-link, ctypes
+  main() == 0 (all prior tests + test_effect_hold). rustc --test
+  scene.rs 3/3. gen-fixed.exe REBUILT FIRST (11T lesson),
+  regenerated C grepped BEFORE linking: victor_effect_hold def in
+  code003.c:799, fwd decl code003.c:97, injection call in
+  code105.c:7979; zero dbg11w/DBG11W matches in any code*.c (the
+  DBG logging build is fully reverted). DLLs: X-v15-playtest.dll
+  715831296 bytes, X-v15-fixed.dll 715830272 bytes, both 1/1 18:23.
+  Headless smoke (VICTOR_TEST_HZ=60, walkprobe replay/state,
+  X-v15-fixed.dll): 300 frames, median 10.36 ms, 3 over budget,
+  completed clean. IMPORTANT for the user: fully RESTART the
+  process via Play-X-v1.5-60fps-playtest.cmd (or relaunch zakuro)
+  - an in-process 30/60 Hz toggle does not reload the DLL, and the
+  on-disk DLLs were DBG logging builds until this rebuild. User
+  re-dump remains the arbiter: lamp glow should sit at the lamp-
+  head on BOTH host frames, and the 30 Hz blink question needs a
+  collage crop of the stock dumps to settle. Nothing committed.
+
+11X. 11W lamp hold ineffective in game ("nothing was fixed"):
+  wrong L/E signal. victor_effect_hold branched on
+  victor_sampling() (visual.sampling), but that flag is 1/2/3 ONLY
+  during nested re-evaluation (victor_sample sets it around its
+  own calls, script eval sets 3). Effect-node publishes in
+  f_003095F4 run in the MAIN draw traversal with sampling == 0 on
+  BOTH logic and extra host frames. So on every extra frame the
+  hold took the SNAPSHOT branch and overwrote its own snapshot
+  with the just-collapsed pose moments before publish read
+  node+0x38 - it never restored anything, which is exactly the
+  reported "nothing fixed". The unit test masked this because it
+  toggled visual.sampling manually, a state the real publish path
+  never has. victor_present_matrix distinguishes extra frames by
+  `visual.last != visual.start` (victor_begin sets
+  start = last = now on logic draws; extra draws advance last
+  only) - that is the signal the hold now uses:
+  `int extra = visual.tls == ctx->tls && visual.last != visual.start;`
+  test_effect_hold rewritten to simulate real presentation
+  (extra stages via tick3/tick5 + visual.last = victor_now, with
+  sampling == 0 throughout, plus a logic re-snapshot stage
+  asserting the restored word follows the NEW snapshot), so this
+  class of mistake now fails the test instead of passing it.
+  No post-11W dumps existed (user judged in-game; effect pool
+  quads are not recorded in transforms.csv, so in-game look /
+  re-dump remains the arbiter for lamps).
+
+  VERIFICATION: test-motion.c clean build (-std=c11 -Wall -Wextra
+  -Werror, stub headers) + lld-link @rt/link.rsp, ctypes main()
+  == 0 (all prior tests + rewritten test_effect_hold). rustc
+  --test scene.rs 3/3. gen-fixed.exe REBUILT FIRST (11T lesson);
+  regenerated C grepped BEFORE linking: `visual.last !=
+  visual.start` inside victor_effect_hold at code003.c:820,
+  injection call victor_effect_hold(ctx, reg0_) at code105.c:7987.
+  DLLs: X-v15-playtest.dll 715831296 bytes, X-v15-fixed.dll
+  715830272 bytes, both 1/1 18:27 (sizes unchanged from 11W - the
+  delta is one branch condition). Headless smoke
+  (VICTOR_TEST_HZ=60, walkprobe replay/state, X-v15-fixed.dll):
+  300 frames, median 10.53 ms, 2 over budget, completed clean.
+  User must fully restart the process; lamp glow steadiness at
+  60 Hz is the arbiter. Nothing committed.
+
+11Y. Lamp hold reverted at user request (11W/11X withdrawn).
+
+  After the 11X signal-corrected rebuild the user reported the lamp
+  blink (and other lighting oddities) unchanged and asked for
+  everything back to how it was before the lamp fix attempts.
+  Action: victor_effect_hold removed ENTIRELY. scene.h: fwd decl
+  and the definition+comment deleted (victor_effects now flows
+  straight into the victor_actor_position comment block as before).
+  scene.rs: injection reverted to the original
+  `if (victor_sampling()) reg1_ = victor_hand_matrix(reg0_, reg1_);`
+  - git diff on scene.rs is empty again (back to HEAD).
+  tools/test-motion.c: test_effect_hold and its main() call deleted.
+  src/native/{scene.h,scene.rs} and tools grep clean for
+  effect_hold; regenerated target/native/code*.c grep clean.
+
+  Consequence: lamps, lighting and title page are back to exact
+  pre-11W behavior, INCLUDING the known 60 Hz lamp blink, which
+  remains unfixed. The mechanism is documented in 11W (per-draw
+  effect clock advancing on both passes; extra samples land on
+  pulse phases stock never produces) and the 11X lesson above
+  (victor_sampling is the wrong L/E signal for publish-time code;
+  visual.last != visual.start is the right one) - recorded here so
+  a future attempt starts informed instead of repeating 11W/11X.
+  The confirmed earlier fixes are RETAINED untouched: Bug C stop
+  shake (camera_target), Bug A dropped-swap ltick resync, Bug B
+  turnaround/walk-start rigid handling, seek own-midpoint, twist
+  guards, streaming insane guard.
+
+  VERIFICATION: test-motion.c clean build (-Wall -Wextra -Werror),
+  ctypes main() == 0. rustc --test scene.rs 3/3. gen-fixed.exe
+  rebuilt + regenerated; effect_hold grep over generated C empty.
+  X-v15-fixed.dll relinked: 715824640 bytes, 1/1 18:31 (the 11V
+  size). Headless smoke (VICTOR_TEST_HZ=60, walkprobe, fixed DLL):
+  300 frames, median 10.87 ms, 5 over budget, completed clean.
+  X-v15-playtest.dll relink initially FAILED (lld-link Permission
+  denied): the file was locked by the still-running
+  PokeXY-Victor.exe host (PID 8808). After the user closed the
+  host, buildplaytest.py relinked clean (rc 0): X-v15-playtest.dll
+  715825664 bytes, 1/1 18:41 (the 11V size). Both DLLs are now the
+  reverted build. Nothing committed.
+
+11Z. Lamppost glow blink at 60 Hz FIXED by bisect (user-confirmed:
+  "the lightning glitch was fixed"). E frames showed a huge pale halo
+  at the lamp head and no ground pool; L frames showed the correct
+  orange pool at the base, alternating every host-frame pair.
+
+  Baselines: 30 Hz stock dumps (10584/11093) show a steady small head
+  glow in all frames - the blink is introduced by our 60 Hz code, not
+  stock. The frame-dump sampler never records the glow quads (3015
+  and 1079 E-vs-L detectors: zero flags over all recorded objects),
+  so in-game observation was the arbiter throughout.
+
+  Dead ends, in order: 11W publish hold (wrong L/E signal:
+  sampling==0 on main-draw publishes for both passes, so it
+  re-snapshotted instead of restoring); 11X signal-corrected hold
+  (DBG proved the game sample loop, publish site and effect-clock
+  advance body are all logic-only, node+0x38 is not a float matrix,
+  and the victor_effects registry is empty at lampposts - no
+  game-side per-draw evaluation exists to hold against); present
+  entry-gate revert alone (1079 dump still blinked); disabling
+  victor_render's extra-pass sampling (blink persisted).
+
+  Fix (user-suggested diff vs GitHub HEAD aa00ce1, then bisect):
+  bisect step B removed two working-tree guards from
+  victor_present_matrix kinds 2/3/4: [26] the extra-branch insane
+  hold (11U: |raw-cur|>32 on an extra wrote the held logic matrix)
+  and [27] the same-tick resubmission guard (11Q: at_mid early
+  return / at_cur midpoint reapply on duplicate submissions).
+  With both gone the blink is fixed in game. The individual culprit
+  was not isolated (removed together); either or both wrote stale/
+  held matrices into the glow's shared draw buffer on alternate
+  host frames.
+
+  Permanent form: [26] and [27] stay removed; the entry gate stays
+  at HEAD text (early return when visual.last != victor_now); the
+  [21] hold block (unreachable after the gate revert) is deleted.
+  Tradeoff accepted: the 11U streaming-garbage one-frame hold and
+  the 11Q duplicate-submit protection are given up - watch for
+  zone-streaming garbage frames and duplicate-submit midpoint
+  recompute; if either matters, reintroduce a narrower (kind-
+  scoped) version and retest at a lamppost. Retained and unaffected:
+  Bug C camera_target + solve_prev (user-confirmed), dropped-swap
+  ltick resync, turnaround/walk-start handling, seek own-midpoint,
+  twist guards, shadow guards.
+
+  VERIFICATION: test-motion.c clean build + ctypes main() == 0
+  (test_extra_insane now asserts HEAD passthrough). rustc --test
+  scene.rs 3/3. gen-fixed.exe rebuilt FIRST, regenerated code003.c
+  grepped: no insane/Bisect/at_mid matches. DLLs: X-v15-playtest.dll
+  715825152 bytes and X-v15-fixed.dll 715824128 bytes, both 1/1
+  20:14-20:15. Headless smoke: 300 frames, median 9.98 ms, 4 over
+  budget, completed clean. User in-game confirmation received.
+  Nothing committed.
+
+======================================================================
+12. F7 FRAME DUMP v2 (100 frames, 10x10 collages, expanded trace)
+======================================================================
+
+Requested scope only: no gameplay/visual logic changed by this work.
+
+Launcher (src/launcher/frame_dump.rs, synced to
+target/latest/crates/zakuro/src/frame_dump.rs; SHA256 629A2D7A...):
+  - History LIMIT 300 -> 100 frames.
+  - Collages: 10 collages of 10 frames (was 30/collage). Tiles are now the
+    native 400x240 top screen (was 200x120 downscale); sheets are 2 cols x
+    5 rows = 800x1200 PNGs, frames-XXXXXX-YYYYYY.png naming kept.
+  - Frame-number label shrunk to SCALE=1/PAD=1 (was 2/2): a minimal
+    differentiator in the tile corner, no longer obscuring the image.
+  - Trace receive buffer enlarged to 4096 records x 16 words
+    (WORDS=1+4096*16), allocated on the heap (vec!), not the stack.
+  - write_dump now also emits draws.csv, nodes.csv, node_meta.csv,
+    effects.csv, effect_matrices.csv and submits.csv (see
+    src/launcher/frame_format.txt, rewritten for v2; about.txt header is
+    now "frame dump v2"). transforms.csv/evaluators.csv/frames.csv kept
+    with identical headers; evaluators.csv limited to kinds 5..12.
+  - Unit test updated (100 frames, front id 506 after 605 recorded,
+    zip.len()==20, collages frames-000506-000515.png ..
+    frames-000596-000605.png, PNG 800x1200, frames.csv 101 lines).
+    NOTE: the test could not be executed locally (see linker blocker).
+
+Native trace (src/native/frame_trace.h, hooks in src/native/scene.rs):
+  - Capacity 384 -> 4096 records, hash slots 1024 -> 8192. Kinds 1..12
+    keep coalesced first-sample semantics (transforms/evaluators CSVs
+    unchanged in meaning).
+  - Kinds 13..17: EVERY matrix handed to the GPU submission path, in
+    order (13 view, 14 world, 15 skin, 16 rigid, 17 aux), via
+    victor_matrix_ordered(), hooked at 0038023C/00380270/0048D3B8/
+    0048D4FC/00380298. Exposes extra-pass overwrites and duplicate draws.
+  - Kinds 18/19/20: node publishes from f_003095F4 (hook 00309624):
+    world matrix (+0x8c), local matrix (+0x38), and metadata (type,
+    flags +0xec, model ptr +0x78, sub-object +0x84, list +0x144 with
+    count/array, +0x40/+0x148/+0x14c/+0x150/+0x154/+0x178).
+  - Kinds 21/22/23: effect evaluator samples (hook 00382614) plus the
+    effect node's local matrix before (00382614) and after (00382618)
+    the curve call - exposes per-pass pulse changes / stale transforms.
+  - Kinds 24/25: render-list submissions at f_00380084 entry (regular)
+    and f_0048D31C entry (skinned): args + live node fields, tying draws
+    back to submitting scene objects.
+  - New hooks appended as [58..61] in scene.rs; groups f_00380084,
+    f_0048D31C, f_003825BC updated. No existing hook behavior changed.
+  - gen-fixed pipeline (target/native/gen.rs) regenerated
+    target/native/code*.c; markers verified present. Native DLLs rebuilt
+    and object-verified: target/native/X-v15-playtest.dll via
+    target/buildtest/buildplaytest.py, target/native/X-v15-fixed.dll via
+    target/buildtest/link.py (code003.o defines the new trace funcs;
+    code105/130/131/188.o reference them; victor_frame_v1 exported).
+
+LAUNCHER LOCAL-BUILD BLOCKER (root-caused; NOT an F7-code bug):
+  - Any locally built gnu zakuro.exe (and the cargo test harness) crashes
+    at startup, even --help: AV execute at RIP=raw-RVA 0x27F86C8.
+  - Cause: bundled rust-lld mingw AND ld.bfd both mis-merge duplicate
+    same-DLL import descriptors (std self-contained .a, lowercase names,
+    vs windows-sys COFF .lib, uppercase). 40 orphan thunks jump through
+    IAT slots one past each descriptor terminator; the loader never
+    resolves them; file content is a raw hint/name RVA -> execute AV.
+    Repro: pristine HEAD 14e5786 of target/latest crashes identically,
+    so this is independent of all uncommitted source changes and of the
+    F7 work (bisected: original frame_dump.rs crashes too).
+  - Routes tried and dead: -fuse-ld=lld (same crash); zig cc as linker
+    (rustc 1.101 rejects zig's lib resolution; bundled zig lib also
+    incomplete - no libc headers, compiler_rt sub-build fails);
+    lld-link.exe hardlink (gnu -l flags unresolved);
+    -C linker-flavor=msvc (rustc rejects the flavor for the
+    x86_64-pc-windows-gnu target outright).
+  - Cargo test attempt 2027-01-02: harness links but exits 0xc0000005
+    before running the frame_dump test. Validation pending an MSVC build.
+  - windows_subsystem attr in main.rs was removed during investigation
+    and RESTORED (proven innocent; correct for the shipped GUI exe).
+
+DECISION: PokeXY-Victor-built/PokeXY-Victor.exe was intentionally NOT
+overwritten (it works; MSVC-built in CI). With the new native DLL it
+still writes F7 dumps; native rows come back empty only on frames whose
+record count exceeds its old 384-record buffer (victor_frame_v1 returns
+0 when undersized - safe).
+
+REMAINING SHIP STEP: on a machine with the MSVC toolchain (or CI),
+build the launcher (target/latest, cargo build --release -p zakuro),
+copy the exe to PokeXY-Victor-built/PokeXY-Victor.exe, run the frame_dump
+unit test, and do one headless VICTOR_FRAME_DUMP smoke (160 frames;
+expect frames.csv 100 rows, 10 collages 800x1200, new CSVs non-empty).
+Optionally also copy target/native/X-v15-fixed.dll to
+PokeXY-Victor-built/extracted/0004000000055D00.dll.
+
+
+GitHub check (2027-01-02, requested after the launcher-build blocker):
+  * target/latest has no git remote and a shallow single-commit history
+    (detached 14e5786 "Version 0.2.33", 2026-11-24, parent fb8388f), so
+    upstream was checked directly: fearkov/zakuro is 20 commits past
+    14e5786 (HEAD d595da5). Only 4 of those commits touch Cargo.lock
+    (dfaba69 zig download, 5ae4f5e + 5c06503 3dsrecomp bumps, a36eea6
+    dual-screen), and the Cargo.lock name/version set is byte-identical
+    between 14e5786 and upstream HEAD -- zero dependency changes. No
+    upstream commit touches windows-sys/glutin versions or linker/build
+    config; upstream Windows releases build with MSVC (CI windows-latest),
+    which does not hit the gnu orphan-IAT bug.
+  * Main repo origin retropcp/PokeXY-Victor has nothing local lacks:
+    origin/main = 99392ee (ancestor of HEAD), origin/dev-main = aa00ce1
+    (= HEAD). Local branch is fully up to date with the remote.
+  * Conclusion: the gnu launcher startup crash is NOT a regression from
+    any commit ("what went wrong since" = nothing did). Pristine 14e5786
+    crashes identically under this machine's rustc 1.101.0
+    stable-x86_64-pc-windows-gnu (bundled ld.bfd and ld.lld both mis-merge
+    duplicate same-DLL import descriptors, leaving 40 orphan IAT entries).
+    Unchanged unblock: build the launcher with MSVC (local VS install or
+    CI), then copy the exe over PokeXY-Victor-built/PokeXY-Victor.exe.
+

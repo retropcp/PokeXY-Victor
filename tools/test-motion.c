@@ -943,6 +943,361 @@ static void test_native_time(void) {
     assert(victor_motion(&ctx, 1) == 1.f);
 }
 
+static void put_words(Context *ctx, uint32_t m, const float w[12]) {
+    for (unsigned j = 0; j < 12; ++j) mem_write32(ctx, m+4*j, vfp_to_s(ctx, w[j]));
+}
+static float get_word(Context *ctx, uint32_t m, unsigned j) {
+    return vfp_from_s(mem_read32(ctx, m+4*j));
+}
+
+/* Bug C: solve_prev must track the endpoint on follow-handled draws too.
+   Otherwise it stays frozen at walk start and the first stop draw writes
+   a half-tile-step pull-back into the camera target (screen shake). */
+static void test_solve_stop(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000061, .hz=60, .write_pages=pages};
+    const uint32_t owner = 0x08000000;
+    pages[owner >> 12] = ctx.mem;
+    tick(&ctx, 2);
+    victor_begin(&ctx);
+    visual.camera.owner = owner;
+    visual.view = visual.output = owner + 0x200;
+    visual.target = owner + 0x400;
+    mem_write32(&ctx, owner + 0x64, visual.target);
+    const uint32_t actor = owner+0x500, route = owner+0x600;
+    mem_write32(&ctx, route+0x904, (3u << 16) | 6);
+    mem_write32(&ctx, route+0x914, vfp_to_s(&ctx, 117));
+    mem_write32(&ctx, route+0xc0, vfp_to_s(&ctx, 5)); /* end = 99, step -3 */
+    uint32_t w108 = vfp_to_s(&ctx, 108);
+    mem_write32(&ctx, owner+0x6c, w108);
+    mem_write32(&ctx, route+0x114, w108);
+    mem_write32(&ctx, actor+0x154, w108);
+    /* Idle draw seeds solve_prev at the walk-start endpoint. */
+    victor_solve(&ctx, owner, 1);
+    assert(mem_read32(&ctx, owner+0x6c) == w108);
+    /* Mid-walk handled draw half-steps the target, end restores it. */
+    mem_write32(&ctx, route+0x900, 1);
+    victor_walk(&ctx, route, actor);
+    victor_solve(&ctx, owner, 1);
+    assert(get_word(&ctx, owner+0x6c, 0) == 109.5f);
+    victor_solve(&ctx, owner, 0);
+    assert(mem_read32(&ctx, owner+0x6c) == w108);
+    /* Final handled draw at elapsed == duration: the endpoint itself must
+       be left untouched (no elapsed-0.5 write into the real camera target,
+       which polluted the eye state and shook on stop), and solve_prev must
+       now be the final endpoint (99), not the walk-start endpoint (108). */
+    uint32_t w99 = vfp_to_s(&ctx, 99);
+    mem_write32(&ctx, route+0x904, (6u << 16) | 6);
+    mem_write32(&ctx, owner+0x6c, w99);
+    mem_write32(&ctx, route+0x114, w99);
+    mem_write32(&ctx, actor+0x154, w99);
+    victor_solve(&ctx, owner, 1);
+    assert(get_word(&ctx, owner+0x6c, 0) == 99.f);
+    assert(visual.solve_valid && vfp_from_s(visual.solve_prev[0]) == 99.f);
+    victor_solve(&ctx, owner, 0);
+    assert(mem_read32(&ctx, owner+0x6c) == w99);
+    /* Stop draw: follow no longer handles; else-branch delta must be ~0,
+       so no half-tile pull-back (103.5) is written into the target. */
+    mem_write32(&ctx, route+0x900, 0);
+    victor_solve(&ctx, owner, 1);
+    assert(mem_read32(&ctx, owner+0x6c) == w99);
+}
+
+/* Bug B: a walk-start logic tick for skins/rigids presents the raw sample
+   (the axis was stationary last tick); world roots still midpoint. */
+static void test_walk_start(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000062, .hz=60, .write_pages=pages};
+    const uint32_t m4 = 0x08000100, m2 = 0x08000200;
+    pages[0x08000000 >> 12] = ctx.mem;
+    float w100[12] = {1,0,0,100, 0,1,0,0, 0,0,1,0};
+    float w104[12] = {1,0,0,104, 0,1,0,0, 0,0,1,0};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m4, w100); put_words(&ctx, m2, w100);
+    victor_present_matrix(&ctx, 4, 0x08001200, m4);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m4, w100); put_words(&ctx, m2, w100);
+    victor_present_matrix(&ctx, 4, 0x08001200, m4);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    tick(&ctx, 6); victor_begin(&ctx);
+    put_words(&ctx, m4, w104); put_words(&ctx, m2, w104);
+    victor_present_matrix(&ctx, 4, 0x08001200, m4);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    assert(get_word(&ctx, m4, 3) == 104.f); /* rigid: raw, no lag */
+    assert(get_word(&ctx, m2, 3) == 102.f); /* root: midpoint */
+}
+
+/* Euler-wrap twist on extra draws: rotation deviating far from the last
+   logic pose while logic-to-logic rotation barely moved is restored to
+   the logic rotation; a legit fast swing (large logic-to-logic change)
+   is left alone. */
+static void test_extra_twist(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000063, .hz=60, .write_pages=pages};
+    const uint32_t m3 = 0x08000300, obj = 0x08000400;
+    pages[0x08000000 >> 12] = ctx.mem;
+    XYTransform a = pose(100, 0), a2 = pose(104, 0.087f), b = pose(108, 1.57079633f);
+    float twist[12] = {1,0,0,106, 0,-0.511f,-0.859f,0, 0,0.859f,-0.511f,0};
+    float swing[12] = {1,0,0,110, 0,0,-1,0, 0,1,0,0};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m3, a.v);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m3, a2.v);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    /* Extra draw samples the wrap-twisted rotation. */
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m3, twist);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    assert(get_word(&ctx, m3, 5) == 1.f);        /* m11 restored to logic pose */
+    assert(get_word(&ctx, m3, 3) == 106.f);      /* extra translation kept */
+    /* Legit fast swing: logic pose itself rotated 90 degrees, so the
+       extra rotation deviation must pass through untouched. */
+    tick(&ctx, 6); victor_begin(&ctx);
+    put_words(&ctx, m3, b.v);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    tick(&ctx, 7);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m3, swing);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    assert(get_word(&ctx, m3, 6) == -1.f);       /* m12 kept from extra */
+    assert(get_word(&ctx, m3, 5) == 0.f);        /* m11 kept from extra */
+}
+
+/* Dropped swap: a logic draw begins but never presents, so the track
+   misses it. The next logic midpoint must rebase on what the intervening
+   extra presented instead of midpointing two-ticks-stale prev..cur
+   (which duplicates the extra value, then jumps). */
+static void test_dropped_gap(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000064, .hz=60, .write_pages=pages};
+    const uint32_t m2 = 0x08000500, obj = 0x08000600;
+    pages[0x08000000 >> 12] = ctx.mem;
+    float w100[12] = {1,0,0,100, 0,1,0,0, 0,0,1,0};
+    float w104[12] = {1,0,0,104, 0,1,0,0, 0,0,1,0};
+    float w108[12] = {1,0,0,108, 0,1,0,0, 0,0,1,0};
+    float w112[12] = {1,0,0,112, 0,1,0,0, 0,0,1,0};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m2, w100);
+    victor_present_matrix(&ctx, 2, obj, m2);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m2, w104);
+    victor_present_matrix(&ctx, 2, obj, m2);
+    assert(get_word(&ctx, m2, 3) == 102.f);
+    /* Extra presents the endpoint 104. */
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m2, w104);
+    victor_present_matrix(&ctx, 2, obj, m2);
+    /* Logic tick 6 begins but its draw is dropped: no presentation. */
+    tick(&ctx, 6); victor_begin(&ctx);
+    /* Extra tick 7 presents the dropped tick's endpoint 108. */
+    tick(&ctx, 7);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m2, w108);
+    victor_present_matrix(&ctx, 2, obj, m2);
+    /* Next presented logic tick: midpoint(extra 108, raw 112) = 110,
+       not the stale midpoint(prev 104, raw 112) = 108 duplicate. */
+    tick(&ctx, 8); victor_begin(&ctx);
+    put_words(&ctx, m2, w112);
+    victor_present_matrix(&ctx, 2, obj, m2);
+    assert(get_word(&ctx, m2, 3) == 110.f);
+}
+
+/* Turnaround: at a direction reversal the rigid shadow's raw sample still
+   holds the root's previous endpoint while the root midpoint has moved on.
+   The rigid must present the root midpoint (+ stale offset), not the stale
+   raw shifted by the new delta (which steps it backwards then double). */
+static void test_turnaround_rigid(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000065, .hz=60, .write_pages=pages};
+    const uint32_t m4 = 0x08000100, m2 = 0x08000200;
+    pages[0x08000000 >> 12] = ctx.mem;
+    float w100[12] = {1,0,0,100, 0,1,0,0, 0,0,1,100};
+    float w108[12] = {1,0,0,100, 0,1,0,0, 0,0,1,108};
+    float w104[12] = {1,0,0,100, 0,1,0,0, 0,0,1,104};
+    float stale[12] = {1,0,0,99, 0,1,0,0, 0,0,1,108};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m4, w100); put_words(&ctx, m2, w100);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 4, 0x08001200, m4);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m4, w108); put_words(&ctx, m2, w108);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 4, 0x08001200, m4);
+    assert(get_word(&ctx, m2, 11) == 104.f);  /* root midpoint */
+    assert(get_word(&ctx, m4, 11) == 108.f);  /* rigid raw (walk-start skip) */
+    /* Intervening extra draw presents both endpoints (as in the real flow);
+       without it the previous midpoint 104 still sits in the written table
+       and the t6 raw sample (also exactly 104) is mistaken for it. */
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m4, w108); put_words(&ctx, m2, w108);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 4, 0x08001200, m4);
+    tick(&ctx, 6); victor_begin(&ctx);
+    put_words(&ctx, m4, stale); put_words(&ctx, m2, w104);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 4, 0x08001200, m4);
+    assert(get_word(&ctx, m2, 11) == 106.f);  /* root midpoint after reversal */
+    assert(get_word(&ctx, m4, 11) == 106.f);  /* rigid follows, no stale lag */
+}
+
+/* Clip seek: on a logic tick the game teleports a skin pose (cue-driven
+   turn segment) while the world root barely moves. Root-matching would
+   present the raw seek pose (one-frame snap-back); an axis whose own
+   delta dominates the root's must present its own midpoint instead. */
+static void test_seek_midpoint(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000066, .hz=60, .write_pages=pages};
+    const uint32_t m3 = 0x08000700, m2 = 0x08000200;
+    pages[0x08000000 >> 12] = ctx.mem;
+    float w100[12] = {1,0,0,100, 0,1,0,0, 0,0,1,0};
+    float wr101[12] = {1,0,0,101, 0,1,0,0, 0,0,1,0};
+    float ws104[12] = {1,0,0,104, 0,1,0,0, 0,0,1,0};
+    float wr1015[12] = {1,0,0,101.5f, 0,1,0,0, 0,0,1,0};
+    float seek[12] = {1,0,0,89, 0,1,0,0, 0,0,1,0};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m2, w100); put_words(&ctx, m3, w100);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m2, wr101); put_words(&ctx, m3, ws104);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    /* Intervening extra presents both endpoints (see turnaround test). */
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m2, wr101); put_words(&ctx, m3, ws104);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    /* Seek tick: root moves 0.5, skin teleports -15 on x. */
+    tick(&ctx, 6); victor_begin(&ctx);
+    put_words(&ctx, m2, wr1015); put_words(&ctx, m3, seek);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    assert(get_word(&ctx, m3, 3) == 96.5f);  /* own midpoint(104, 89) */
+}
+
+/* Twist guard with a fast-rotating joint: logic-to-logic rotation change
+   is already large, so the old hist<0.5*dmin gate never fired. The devs
+   must dominate hist (dmin > 1.15*hist) to overwrite the extra rotation. */
+static void test_twist_fast_hist(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000067, .hz=60, .write_pages=pages};
+    const uint32_t m3 = 0x08000900, obj = 0x08001600;
+    pages[0x08000000 >> 12] = ctx.mem;
+    float r0[12]   = {1,0,0,100, 0,1,0,0, 0,0,1,0};
+    float r06[12]  = {0.8253356f,0,0.56464247f,104, 0,1,0,0, -0.56464247f,0,0.8253356f,0};
+    float r22[12]  = {-0.58850116f,0,0.8084964f,106, 0,1,0,0, -0.8084964f,0,-0.58850116f,0};
+    float r15[12]  = {0.0707372f,0,0.997495f,108, 0,1,0,0, -0.997495f,0,0.0707372f,0};
+    float r20[12]  = {-0.41614684f,0,0.9092974f,110, 0,1,0,0, -0.9092974f,0,-0.41614684f,0};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m3, r0);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m3, r06);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    /* Extra twirls far past both logic poses (dev 1.41, hist 0.56):
+       rotation restored to the last logic pose, translation kept. */
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m3, r22);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    assert(get_word(&ctx, m3, 0) == 0.8253356f);
+    assert(get_word(&ctx, m3, 3) == 106.f);
+    /* Logic swing to 1.5 rad (hist 0.75), extra extrapolates only to
+       2.0 rad (dev 0.49 < 1.15*hist): passes through untouched. */
+    tick(&ctx, 6); victor_begin(&ctx);
+    put_words(&ctx, m3, r15);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    tick(&ctx, 7);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m3, r20);
+    victor_present_matrix(&ctx, 3, obj, m3);
+    assert(get_word(&ctx, m3, 0) == -0.41614684f);
+}
+
+/* 11Z: extra-branch insane hold removed (it made lamppost glow blink
+   at 60 Hz), so an extra draw passes its matrix through (HEAD). */
+static void test_extra_insane(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000068, .hz=60, .write_pages=pages};
+    const uint32_t m4 = 0x08000800, obj = 0x08001500;
+    pages[0x08000000 >> 12] = ctx.mem;
+    float w100[12] = {1,0,0,100, 0,1,0,0, 0,0,1,0};
+    float w104[12] = {1,0,0,104, 0,1,0,0, 0,0,1,0};
+    float junk[12] = {1,0,0,177, 0,1,0,108, 0,0,1,0};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m4, w100);
+    victor_present_matrix(&ctx, 4, obj, m4);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m4, w104);
+    victor_present_matrix(&ctx, 4, obj, m4);
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m4, junk);
+    victor_present_matrix(&ctx, 4, obj, m4);
+    assert(get_word(&ctx, m4, 3) == 177.f);  /* passthrough (HEAD) */
+    assert(get_word(&ctx, m4, 7) == 108.f);
+}
+
+/* Seek on an axis the root did NOT midpoint (root turns in XZ, foot y
+   teleports): the root-match cand loop used to skip non-midmask axes,
+   presenting the raw seek pose. The seek must be own-midpointed here
+   too. Root stays midpointed on X (endpoint extra -> skipmask clear);
+   the skin is refreshed (advanced extra) so root-match runs. */
+static void test_seek_outside_midmask(void) {
+    static uint8_t *pages[0x8001];
+    Context ctx = {.epoch=0xD7000069, .hz=60, .write_pages=pages};
+    const uint32_t m2 = 0x08000200, m3 = 0x08000700;
+    pages[0x08000000 >> 12] = ctx.mem;
+    float w100[12]  = {1,0,0,100, 0,1,0,100, 0,0,1,100};
+    float wr104[12] = {1,0,0,104, 0,1,0,100, 0,0,1,100};
+    float ws104[12] = {1,0,0,104, 0,1,0,102, 0,0,1,100};
+    float ws105[12] = {1,0,0,105, 0,1,0,103, 0,0,1,100};
+    float wr106[12] = {1,0,0,106, 0,1,0,100, 0,0,1,100};
+    float ws106[12] = {1,0,0,106, 0,1,0,113, 0,0,1,100};
+    tick(&ctx, 2); victor_begin(&ctx);
+    put_words(&ctx, m2, w100); put_words(&ctx, m3, w100);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    tick(&ctx, 4); victor_begin(&ctx);
+    put_words(&ctx, m2, wr104); put_words(&ctx, m3, ws104);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    /* Extra: root holds its endpoint (stays midpointed next tick),
+       skin advances (refreshed for root-match). */
+    tick(&ctx, 5);
+    visual.last = victor_now(&ctx);
+    put_words(&ctx, m2, wr104); put_words(&ctx, m3, ws105);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    /* Seek tick: root y static (no Y in root midmask), skin y +11. */
+    tick(&ctx, 6); victor_begin(&ctx);
+    put_words(&ctx, m2, wr106); put_words(&ctx, m3, ws106);
+    victor_present_matrix(&ctx, 2, 0x08001300, m2);
+    victor_present_matrix(&ctx, 3, 0x08001400, m3);
+    assert(get_word(&ctx, m3, 7) == 107.5f);  /* own midpoint(102, 113) */
+    assert(get_word(&ctx, m3, 3) == 106.f);   /* x skipmasked: raw */
+}
+
+/* Effect-curve deviation helper: a sub-tick pulse (scale 0 -> 1) must
+   read as gross deviation so victor_effects holds the logic pose; a
+   smooth half-tick step must not. Translation words are excluded. */
+static void test_words_dev(void) {
+    float fa[12] = {1,0,0,10, 0,1,0,20, 0,0,1,30};
+    float fp[12] = {0,0,0,99, 0,0,0,99, 0,0,0,99};
+    float fs[12] = {1,0,0,55, 0,1.05f,0,66, 0,0,1,77};
+    uint32_t a[12], p[12], s[12];
+    memcpy(a, fa, sizeof a); memcpy(p, fp, sizeof p); memcpy(s, fs, sizeof s);
+    assert(victor_words_dev(a, p) > 0.35f);
+    assert(victor_words_dev(a, s) < 0.35f);
+    assert(victor_words_dev(a, a) == 0.f);
+}
+
 int main(void) {
     Context trace_ctx = {0};
     uint32_t out[1+16*384];
@@ -956,6 +1311,16 @@ int main(void) {
     for (unsigned i = 0; i < 385; ++i) victor_event(5,i,0,0,0,0);
     assert(victor_frame_v1(out, 1+16*384) == 1+16*384 && out[0] == 1);
     test_native_time();
+    test_solve_stop();
+    test_walk_start();
+    test_extra_twist();
+    test_dropped_gap();
+    test_turnaround_rigid();
+    test_seek_midpoint();
+    test_twist_fast_hist();
+    test_extra_insane();
+    test_seek_outside_midmask();
+    test_words_dev();
     test_pose_timing();
     test_timed_turn();
     test_patrol_pivot();

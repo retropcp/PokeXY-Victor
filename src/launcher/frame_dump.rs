@@ -1,7 +1,7 @@
-//! F7 snapshots the last 300 emulator steps. All timings are host timings.
-//! Each step also keeps a 200x120 top-screen thumbnail, written as labelled
-//! 30-frame collage PNGs alongside the CSVs. No input hooks, filesystem writes
-//! or sleeps happen in record(); only the top-screen readback and downscale do.
+//! F7 snapshots the last 100 emulator steps. All timings are host timings.
+//! Each step also keeps a native 400x240 top-screen image, written as labelled
+//! 10-frame collage PNGs alongside the CSVs. No input hooks, filesystem writes
+//! or sleeps happen in record(); only the top-screen readback does.
 use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
@@ -13,12 +13,12 @@ use std::{
 };
 use zakuro_common::Screen;
 use zakuro_core::{services::hid::InputState, System};
-const LIMIT: usize = 300;
-const WORDS: usize = 1 + 384 * 16;
-const TILE_WIDTH: usize = 200;
-const TILE_HEIGHT: usize = 120;
-const COLLAGE_COLS: usize = 10;
-const COLLAGE_ROWS: usize = 3;
+const LIMIT: usize = 100;
+const WORDS: usize = 1 + 4096 * 16;
+const TILE_WIDTH: usize = 400;
+const TILE_HEIGHT: usize = 240;
+const COLLAGE_COLS: usize = 2;
+const COLLAGE_ROWS: usize = 5;
 const FRAMES_PER_COLLAGE: usize = COLLAGE_COLS * COLLAGE_ROWS;
 
 pub struct Timing {
@@ -88,7 +88,7 @@ impl History {
         let gpu = &sys.gpu;
         let a = &gpu.framebuffers[0];
         let b = &gpu.framebuffers[1];
-        let mut data = [0u32; WORDS];
+        let mut data = vec![0u32; WORDS];
         let trace = sys
             .recompiled
             .as_ref()
@@ -211,7 +211,7 @@ impl Drop for History {
     }
 }
 
-/// Read the top screen and box-filter it down to the collage tile size.
+/// Read the top screen at native resolution for the collage tiles.
 fn capture_top(sys: &mut System) -> Box<[u8]> {
     let screen = Screen::Top;
     let (width, height) = (screen.width() as usize, screen.height() as usize);
@@ -220,25 +220,8 @@ fn capture_top(sys: &mut System) -> Box<[u8]> {
     if source.len() != width * height * 4 {
         return out.into_boxed_slice();
     }
-    if width == TILE_WIDTH * 2 && height == TILE_HEIGHT * 2 {
-        for y in 0..TILE_HEIGHT {
-            for x in 0..TILE_WIDTH {
-                let mut sum = [0u32; 4];
-                for dy in 0..2 {
-                    let row = (y * 2 + dy) * width;
-                    for dx in 0..2 {
-                        let at = (row + x * 2 + dx) * 4;
-                        for (c, s) in sum.iter_mut().enumerate() {
-                            *s += source[at + c] as u32;
-                        }
-                    }
-                }
-                let at = (y * TILE_WIDTH + x) * 4;
-                for (c, s) in sum.iter().enumerate() {
-                    out[at + c] = ((s + 2) / 4) as u8;
-                }
-            }
-        }
+    if width == TILE_WIDTH && height == TILE_HEIGHT {
+        out.copy_from_slice(&source);
     } else {
         for y in 0..TILE_HEIGHT {
             let sy = y * height / TILE_HEIGHT;
@@ -271,8 +254,8 @@ fn glyph(c: char) -> [u8; 7] {
 }
 
 fn draw_label(tile: &mut [u8], label: &str) {
-    const SCALE: usize = 2;
-    const PAD: usize = 2;
+    const SCALE: usize = 1;
+    const PAD: usize = 1;
     let glyph_w = 5 * SCALE;
     let gap = SCALE;
     let count = label.chars().count();
@@ -544,7 +527,7 @@ fn write_dump(
             .trace
             .iter()
             .flat_map(|v| v[1..].chunks_exact(16))
-            .filter(|r| r[0] > 4)
+            .filter(|r| (5..=12).contains(&r[0]))
         {
             let kind = match r[0] {
                 5 => "clip",
@@ -570,11 +553,152 @@ fn write_dump(
             )?;
         }
     }
+    z.start_file("draws.csv", opt)?;
+    writeln!(
+        z,
+        "frame,kind,seq,object,source,m00,m01,m02,x,m10,m11,m12,y,m20,m21,m22,z"
+    )?;
+    for f in frames {
+        for r in f
+            .trace
+            .iter()
+            .flat_map(|v| v[1..].chunks_exact(16))
+            .filter(|r| (13..=17).contains(&r[0]))
+        {
+            let kind = ["view", "world", "skin", "rigid", "aux"][(r[0] - 13) as usize];
+            write!(z, "{},{kind},{},{:08X},{:08X}", f.id, r[3], r[1], r[2])?;
+            for &v in &r[4..] {
+                write!(z, ",{}", f32::from_bits(v))?;
+            }
+            writeln!(z)?;
+        }
+    }
+    z.start_file("nodes.csv", opt)?;
+    writeln!(
+        z,
+        "frame,matrix_kind,seq,node,type,m00,m01,m02,x,m10,m11,m12,y,m20,m21,m22,z"
+    )?;
+    for f in frames {
+        for r in f
+            .trace
+            .iter()
+            .flat_map(|v| v[1..].chunks_exact(16))
+            .filter(|r| r[0] == 18 || r[0] == 19)
+        {
+            let kind = if r[0] == 18 { "world" } else { "local" };
+            write!(
+                z,
+                "{},{kind},{},{:08X},{:08X}",
+                f.id, r[3], r[1], r[2]
+            )?;
+            for &v in &r[4..] {
+                write!(z, ",{}", f32::from_bits(v))?;
+            }
+            writeln!(z)?;
+        }
+    }
+    z.start_file("node_meta.csv", opt)?;
+    writeln!(
+        z,
+        "frame,seq,node,type,flags,f78,f84,list,list_count,list_array,f40,f178,f148,f14c,f150,f154"
+    )?;
+    for f in frames {
+        for r in f
+            .trace
+            .iter()
+            .flat_map(|v| v[1..].chunks_exact(16))
+            .filter(|r| r[0] == 20)
+        {
+            write!(z, "{},{},{:08X},{:08X}", f.id, r[3], r[1], r[2])?;
+            for &v in &r[4..] {
+                write!(z, ",{v:08X}")?;
+            }
+            writeln!(z)?;
+        }
+    }
+    z.start_file("effects.csv", opt)?;
+    writeln!(
+        z,
+        "frame,seq,node,curve,time,slot,map,resource,slot_time,slot_scale,slot_type,slot_w4,slot_wc,slot_w18,slot_w20,slot_w34"
+    )?;
+    for f in frames {
+        for r in f
+            .trace
+            .iter()
+            .flat_map(|v| v[1..].chunks_exact(16))
+            .filter(|r| r[0] == 21)
+        {
+            write!(
+                z,
+                "{},{},{:08X},{:08X},{},{:08X},{:08X},{:08X},{},{},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X}",
+                f.id,
+                r[3],
+                r[1],
+                r[2],
+                f32::from_bits(r[4]),
+                r[5],
+                r[6],
+                r[7],
+                f32::from_bits(r[8]),
+                f32::from_bits(r[9]),
+                r[10],
+                r[11],
+                r[12],
+                r[13],
+                r[14],
+                r[15],
+            )?;
+        }
+    }
+    z.start_file("effect_matrices.csv", opt)?;
+    writeln!(
+        z,
+        "frame,stage,seq,node,curve,m00,m01,m02,x,m10,m11,m12,y,m20,m21,m22,z"
+    )?;
+    for f in frames {
+        for r in f
+            .trace
+            .iter()
+            .flat_map(|v| v[1..].chunks_exact(16))
+            .filter(|r| r[0] == 22 || r[0] == 23)
+        {
+            let stage = if r[0] == 22 { "before" } else { "after" };
+            write!(
+                z,
+                "{},{stage},{},{:08X},{:08X}",
+                f.id, r[3], r[1], r[2]
+            )?;
+            for &v in &r[4..] {
+                write!(z, ",{}", f32::from_bits(v))?;
+            }
+            writeln!(z)?;
+        }
+    }
+    z.start_file("submits.csv", opt)?;
+    writeln!(
+        z,
+        "frame,kind,seq,object,type,arg1,arg2,arg3,flags,f78,f84,f40,f178,list,list_count,w8c0,wbc0"
+    )?;
+    for f in frames {
+        for r in f
+            .trace
+            .iter()
+            .flat_map(|v| v[1..].chunks_exact(16))
+            .filter(|r| r[0] == 24 || r[0] == 25)
+        {
+            let kind = if r[0] == 24 { "regular" } else { "skinned" };
+            write!(z, "{},{kind},{},{:08X},{:08X}", f.id, r[3], r[1], r[2])?;
+            for &v in &r[4..] {
+                write!(z, ",{v:08X}")?;
+            }
+            writeln!(z)?;
+        }
+    }
     let collage_count = shots.len().div_ceil(FRAMES_PER_COLLAGE);
     z.start_file("about.txt", opt)?;
     writeln!(
         z,
-        "PokeXY-Victor frame dump v1\nGame {:016X}\nBuild {}\n{} frames, #{} through #{}\n{} collages under collages/ ({} top-screen thumbnails, {FRAMES_PER_COLLAGE} per collage)\n",
+        "PokeXY-Victor frame dump v2\nGame {:016X}\nBuild {}\n{} frames, #{} through #{}\n{} collages under collages/ ({} top-screen frames, {FRAMES_PER_COLLAGE} per collage)\n",
         last.program,
         zakuro_core::recompiled::BUILD_STAMP,
         frames.len(),
@@ -625,36 +749,42 @@ mod tests {
             }
             h.record(i, &mut sys, t);
         }
-        assert_eq!(h.frames.len(), 300);
-        assert_eq!(h.shots.len(), 300);
-        assert_eq!(h.frames.front().unwrap().id, 306);
+        assert_eq!(h.frames.len(), 100);
+        assert_eq!(h.shots.len(), 100);
+        assert_eq!(h.frames.front().unwrap().id, 506);
         let path = write_dump(&root, &h.frames, &h.shots).unwrap();
         h.reset();
         assert!(h.frames.is_empty());
         assert!(h.shots.is_empty());
         {
             let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-            assert_eq!(zip.len(), 14);
+            assert_eq!(zip.len(), 20);
             let mut names = Vec::new();
             for i in 0..zip.len() {
                 names.push(zip.by_index(i).unwrap().name().to_string());
             }
-            assert!(names.contains(&"collages/frames-000306-000335.png".to_string()));
-            assert!(names.contains(&"collages/frames-000576-000605.png".to_string()));
+            assert!(names.contains(&"collages/frames-000506-000515.png".to_string()));
+            assert!(names.contains(&"collages/frames-000596-000605.png".to_string()));
+            assert!(names.contains(&"draws.csv".to_string()));
+            assert!(names.contains(&"nodes.csv".to_string()));
+            assert!(names.contains(&"node_meta.csv".to_string()));
+            assert!(names.contains(&"effects.csv".to_string()));
+            assert!(names.contains(&"effect_matrices.csv".to_string()));
+            assert!(names.contains(&"submits.csv".to_string()));
             let mut png = Vec::new();
-            zip.by_name("collages/frames-000306-000335.png")
+            zip.by_name("collages/frames-000506-000515.png")
                 .unwrap()
                 .read_to_end(&mut png)
                 .unwrap();
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2000);
-            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 360);
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 800);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1200);
             let mut csv = String::new();
             zip.by_name("frames.csv")
                 .unwrap()
                 .read_to_string(&mut csv)
                 .unwrap();
-            assert_eq!(csv.lines().count(), 301);
+            assert_eq!(csv.lines().count(), 101);
             let columns = csv.lines().next().unwrap().split(',').count();
             assert!(csv.lines().all(|line| line.split(',').count() == columns));
             assert_eq!(csv.lines().nth(3).unwrap().split(',').nth(8), Some("32000"));

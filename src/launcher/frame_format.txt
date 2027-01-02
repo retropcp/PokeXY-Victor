@@ -12,26 +12,72 @@ Mask bit 0 schedules logic, bit 1 schedules a draw. Compare logic_due with
 the observed logic and secondary calls in evaluators.csv. Swaps count top-screen
 buffer changes. Buttons are the emulated pad mask in hex. Touch -1 means up.
 Blank native fields mean that the loaded code has no compatible trace export.
+native_records counts all trace rows saved for the step (up to 4096).
 
 transforms.csv
 Object and source are hexadecimal guest addresses. Compare the same object and
 kind within the same module epoch. Each row holds the first 3x4 matrix sampled
-for that object on that step. Calls counts all visits, including repeated draws.
-View and world are the renderer's camera and model matrices. Skin and rigid
-are the first submitted joints of each palette branch, not necessarily the root.
-To check for flicker compare frames N-1, N and N+1 while the camera is steady.
-A large jump on N which reverses on N+1 can identify alternating poses.
+for that object on that step, coalesced for a compact summary. Calls counts all
+visits, including repeated draws. View and world are the renderer's camera and
+model matrices. Skin and rigid are the first submitted joints of each palette
+branch, not necessarily the root. To check for flicker compare frames N-1, N
+and N+1 while the camera is steady. A large jump on N which reverses on N+1 can
+identify alternating poses. For ordered per-call matrices use draws.csv.
 
 evaluators.csv
 Clip value and step give the incoming frame and the scaled advancement. Cue
 and lens values give absolute timeline positions. Follow step is in seconds.
 Logic, secondary, override and model rows count observed calls. Extra pass
-is 1 for a visual-only evaluation. Native records are limited to 384 unique
-kind/object pairs per step. Check dropped_records before inferring missing work.
+is 1 for a visual-only evaluation. Kinds clip, lens, follow, override, model,
+logic, secondary and cue are coalesced to one row per kind/object per step.
+Check dropped_records before inferring missing work.
+
+draws.csv
+Every matrix handed to the GPU submission path, in scene-graph order, including
+repeated submissions and extra-pass overwrites. kind is view, world, skin,
+rigid or aux (the auxiliary third matrix push in the regular draw path). seq is
+the ordered event id within the frame. object and source are hexadecimal guest
+addresses. Each row stores the 12 words of the submitted 3x4 matrix after any
+60 Hz presentation adjustment, with x/y/z translation in the x/y/z columns.
+
+nodes.csv
+Every node transform published by the scene graph (f_003095F4), keyed by the
+event id seq shared with node_meta.csv and effect_matrices.csv. matrix_kind is
+world (+0x8c) or local (+0x38). node and type are guest addresses. Each row
+holds the published 3x4 matrix as float columns m00..z.
+
+node_meta.csv
+Scene-graph metadata for each published node event seq: node address, type
+address, scene flags (+0xec), model/render pointer (+0x78), sub-object pointer
+(+0x84), child list pointer (+0x144) and its count/array (+4/+8), plus live
+words +0x40, +0x178, +0x148, +0x14c, +0x150 and +0x154. All fields are hex.
+
+effects.csv
+Effect/particle evaluator samples (00382614) in order. node is the effect node
+(type 0x0059E724), curve the sampled animation curve, time the evaluator time,
+slot/map/resource the slot binding and resource pointers, slot_time/slot_scale
+the slot clock (+0x2c) and scale (+0x30), and the remaining slot words are raw
+hex state. seq links these rows to effect_matrices.csv.
+
+effect_matrices.csv
+The effect node's local 3x4 matrix (+0x38) before and after the curve evaluator
+call, paired by seq with effects.csv. before is the matrix immediately handed
+to the curve; after is the matrix written by the evaluator that will be
+published/drawn. This exposes per-pass pulse changes and stale transforms.
+
+submits.csv
+Render-list submissions. kind regular is entry to f_00380084 (world/rigid
+objects), kind skinned is entry to f_0048D31C (skinned characters/shadows).
+object/type are guest addresses; arg1..arg3 are the runtime arguments passed
+to the submit function; flags and pointer words are the live node fields
+(+0xec, +0x78, +0x84, +0x40, +0x178, +0x144 list/count, first word of world
+matrix +0x8c and view matrix +0xbc). This ties draws.csv matrices back to the
+scene objects that submitted them.
 
 collages/
-Each saved step has a 200x120 top-screen thumbnail. Up to ten collages cover the
-saved steps in chronological order, 30 steps per collage, left to right and then
-top to bottom. The black corner label is the frame number in frames.csv. The
-last collage is shorter when fewer than 30 steps are present.
-Audio, desktop keys, save data and full memory dumps are not stored.
+Each saved step has a native 400x240 top-screen image. The 100 saved steps are
+written as ten collages of ten frames each, in chronological order, left to
+right and then top to bottom (2 columns x 5 rows, 800x1200 pixels). The tiny
+top-left corner label is the frame number in frames.csv. The last collage is
+shorter when fewer than ten steps are present. Audio, desktop keys, save data
+and full memory dumps are not stored.

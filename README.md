@@ -95,9 +95,9 @@ The [nathsou/3dsrecomp](https://github.com/nathsou/3dsrecomp) project provided a
 
 ### Frame dumps
 
-Press **F7** during play to save the last 300 emulator steps to a ZIP in `frame-dumps` next to the executable (or under your selected data folder). That covers about five seconds at 60 Hz or ten at 30 Hz. You can press F7 while paused. Starting another game or loading a save state clears the history.
+Press **F7** during play to save the last 100 emulator steps to a ZIP in `frame-dumps` next to the executable (or under your selected data folder). That covers about 1.7 seconds at 60 Hz or 3.3 at 30 Hz. You can press F7 while paused. Starting another game or loading a save state clears the history.
 
-Turn on **Show display rate** for a frame number you can match to the collages. The ZIP includes per-step timing, presentation results, top-screen swaps, rendering counters, guest clock and gamepad input in `frames.csv`. Compatible recompiled games also provide camera, model and first joint matrices in `transforms.csv` and update calls and animation steps in `evaluators.csv`. Top-screen thumbnails of every saved step are packed into labelled contact-sheet PNGs under `collages/`, 30 frames per collage in chronological order. See `about.txt` inside for field definitions and limits. The dump stays local and contains no audio.
+Turn on **Show display rate** for a frame number you can match to the collages. The ZIP includes per-step timing, presentation results, top-screen swaps, rendering counters, guest clock and gamepad input in `frames.csv`. Compatible recompiled games also provide camera, model and first joint matrices in `transforms.csv`, update calls and animation steps in `evaluators.csv`, and ordered draw submissions, scene-node transforms/metadata, effect evaluator state and render-list submissions in `draws.csv`, `nodes.csv`, `node_meta.csv`, `effects.csv`, `effect_matrices.csv` and `submits.csv`. Native 400x240 top-screen frames of every saved step are packed into labelled contact-sheet PNGs under `collages/`, 10 frames per collage in chronological order (10 collages, tiny frame-number label). See `about.txt` inside for field definitions and limits. The dump stays local and contains no audio.
 
 ### Better Textures
 

@@ -541,7 +541,8 @@ void victor_walk(Context *ctx, uint32_t route, uint32_t actor) {
     if (i == visual.walk_count) ++visual.walk_count;
 }
 
-static int victor_follow_position(Context *ctx, uint32_t position, unsigned index) {
+static int victor_follow_position(Context *ctx, uint32_t position, unsigned index,
+                                  int camera_target) {
     VictorWalk *w = &visual.walks[visual.bank][index];
     uint32_t r = w->route, walker = w->actor;
     if (!victor_live(ctx, r, 0x920) || !victor_live(ctx, walker, 0x188) ||
@@ -574,7 +575,14 @@ static int victor_follow_position(Context *ctx, uint32_t position, unsigned inde
         float step = distance / duration;
         float error = vfp_from_s(mem_read32(ctx, position+i)) - (start + step * elapsed);
         if (error > -0.001f && error < 0.001f) {
-            mem_write32(ctx, position+i, vfp_to_s(ctx, start + step * (elapsed - 0.5f)));
+            /* At the completing tick the position already is the endpoint.
+               For the camera target (camera_target), writing elapsed-0.5
+               feeds a half-step-back target into the real camera solver,
+               whose eye state then settles back exponentially on the stop
+               draws (screen shake): report handled but leave the endpoint
+               untouched. Actor pose stacks keep the half-step write. */
+            if (elapsed < duration || !camera_target)
+                mem_write32(ctx, position+i, vfp_to_s(ctx, start + step * (elapsed - 0.5f)));
             changed = 1;
         }
     }
@@ -639,8 +647,8 @@ static void victor_turn(Context *ctx, VictorWalk *walk, uint32_t rotation) {
 // clock later in the same tick at 0036B15C. Record the actual evaluator
 // arguments so an extra draw can consume part of that committed advance.
 void victor_effect(Context *ctx, uint32_t curve, uint32_t object, uint32_t binding, uint32_t time) {
-    if (!victor_active(ctx) || visual.demo || visual.effect_count == 32) return;
     uint32_t slot = binding-8, node = object-0x38;
+    if (!victor_active(ctx) || visual.demo || visual.effect_count == 32) return;
     if (!victor_live(ctx,slot,0x3c) || !victor_live(ctx,node,0x17c) ||
         mem_read32(ctx,slot) != 0x0059B1B0u || mem_read32(ctx,slot+0x10) != node ||
         mem_read32(ctx,slot+0x2c) != time || mem_read32(ctx,slot+0x30) != 0x3f800000u) return;
@@ -661,6 +669,16 @@ void victor_effect(Context *ctx, uint32_t curve, uint32_t object, uint32_t bindi
     visual.effects[i].time = time;
 }
 
+float victor_words_dev(const uint32_t *a, const uint32_t *b) {
+    float dev = 0.f;
+    for (unsigned j = 0; j < 12; ++j) {
+        if (j == 3 || j == 7 || j == 11) continue;
+        float d = vfp_from_s(a[j]) - vfp_from_s(b[j]); if (d < 0.f) d = -d;
+        if (d > dev) dev = d;
+    }
+    return dev;
+}
+
 static int victor_effects(Context *ctx, uint32_t sp) {
     Context c = *ctx;
     uint32_t fp[32] = {0}, status = *ctx->fpscr;
@@ -676,9 +694,22 @@ static int victor_effects(Context *ctx, uint32_t sp) {
         float before = vfp_from_s(visual.effects[i].time);
         float after = vfp_from_s(mem_read32(ctx,p+0x2c));
         if (!(before >= 0 && after-before == 1.f)) continue;
+        uint32_t held[12], got[12];
+        for (unsigned j = 0; j < 12; ++j) held[j] = mem_read32(ctx, node+0x38+4*j);
         fp[0] = vfp_to_s(ctx,before+0.5f);
         if (victor_invoke(&c,0x00532DC4u,curve,node+0x38,p+8) != 0x0010E704u ||
             c.exit || c.r[13] != sp) return 0;
+        /* A curve that pulses within one tick (e.g. a lamppost glow
+           sprite) reads ON at time+0.5 but OFF at every integer the
+           game samples: our extra evaluation manufactures a 30 Hz
+           blink. When the half-tick sample deviates grossly from the
+           logic pose, hold the logic pose for this frame (the prop
+           then steps at stock cadence) instead of publishing the
+           pulse peak. */
+        for (unsigned j = 0; j < 12; ++j) got[j] = mem_read32(ctx, node+0x38+4*j);
+        if (victor_words_dev(held, got) > 0.35f)
+            for (unsigned j = 0; j < 12; ++j)
+                mem_write32(ctx, node+0x38+4*j, held[j]);
         if (victor_publish(&c,0x003095F4u,node,0) != 0x0010E704u ||
             c.exit || c.r[13] != sp) return 0;
     }
@@ -693,7 +724,7 @@ void victor_actor_position(Context *ctx, uint32_t actor, uint32_t position) {
     for (unsigned i = 0; i < visual.walk_count; ++i) {
         VictorWalk *w = &visual.walks[visual.bank][i];
         if (actor != w->actor || !victor_live(ctx, w->route, 0x924)) continue;
-        if (extra || victor_follow_position(ctx, position, i))
+        if (extra || victor_follow_position(ctx, position, i, 0))
             victor_pivot_pose(ctx, w, position+12, extra);
         else
             victor_turn(ctx, w, position+12);
@@ -718,10 +749,20 @@ void victor_solve(Context *ctx, uint32_t owner, int begin) {
         };
         int handled = 0;
         for (unsigned i = 0; i < visual.walk_count; ++i)
-            if (victor_follow_position(ctx, owner + 0x6c, i)) { handled = 1; break; }
+            if (victor_follow_position(ctx, owner + 0x6c, i, 1)) { handled = 1; break; }
         if (handled) {
             for (unsigned i = 0; i < 3; ++i) visual.target_xyz[i] = cur[i];
             visual.solving = owner;
+            /* Keep solve_prev at the endpoint of the previous draw even when
+               the follow path handled this draw. Otherwise it stays frozen at
+               walk start for the whole tile walk, and the first stop draw
+               computes d = final - walk_start and writes a half-tile-step
+               pull-back into the camera target (screen shake on stop). */
+            for (unsigned i = 0; i < 3; ++i) visual.solve_prev[i] = cur[i];
+            visual.solve_epoch = visual.epoch;
+            visual.solve_tls = visual.tls;
+            visual.solve_owner = owner;
+            visual.solve_valid = 1;
         } else {
             int valid = visual.solve_valid && visual.solve_epoch == visual.epoch &&
                         visual.solve_tls == visual.tls && visual.solve_owner == owner;
@@ -827,6 +868,12 @@ void victor_shadow(Context *ctx, uint32_t owner, uint32_t joint, uint32_t feet) 
         visual.shadows[i].foot_actor = feet;
         visual.shadows[i].ready = 0;
     }
+}
+
+static int victor_shadow_object(uint32_t object) {
+    for (unsigned i = 0; i < visual.shadow_count; ++i)
+        if (visual.shadows[i].node + 0x38 == object) return 1;
+    return 0;
 }
 
 static void victor_shadow_pose(Context *ctx, uint32_t actor) {
@@ -943,10 +990,10 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
         // view already refreshes on the extra draw, pass it through untouched.
         typedef struct {
             uint32_t matrix, object, epoch, tls;
-            uint64_t tick;
-            unsigned midvalid, refreshed, skip;
+            uint64_t tick, ltick;
+            unsigned midvalid, refreshed, skip, has_extra;
             uint32_t prevm[12], curm[12], midv[12];
-            float prev[3], cur[3];
+            float prev[3], cur[3], extra[3];
         } VictorViewTrack;
         static _Thread_local VictorViewTrack views[128];
         uint32_t rawm[12];
@@ -966,15 +1013,16 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
             ti = empty < 128 ? empty : (unsigned)((epoch + now) % 128u);
             VictorViewTrack *t = &views[ti];
             t->matrix = matrix; t->object = object;
-            t->epoch = epoch; t->tls = tls; t->tick = now;
-            t->midvalid = 0; t->refreshed = 0; t->skip = 0;
+            t->epoch = epoch; t->tls = tls; t->tick = now; t->ltick = visual.logic_tick;
+            t->midvalid = 0; t->refreshed = 0; t->skip = 0; t->has_extra = 0;
             for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j] = raw[j];
             for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
             return;
         }
         VictorViewTrack *t = &views[ti];
         if (now < t->tick || now - t->tick > 268111856ull / 12u) {
-            t->tick = now; t->midvalid = 0; t->refreshed = 0; t->skip = 0;
+            t->tick = now; t->ltick = visual.logic_tick;
+            t->midvalid = 0; t->refreshed = 0; t->skip = 0; t->has_extra = 0;
             for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j] = raw[j];
             for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
             return;
@@ -1001,10 +1049,22 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
                 }
             }
             t->refreshed = refresh ? 1 : 0;
+            for (unsigned j = 0; j < 3; ++j) t->extra[j] = raw[j];
+            t->has_extra = 1;
             t->midvalid = 0; t->skip = 0;
             return;
         }
         if (now != t->tick) {
+            /* A logic draw was dropped (submitted but never swapped), so
+               this track never saw it: prev is two logic ticks stale and
+               midpointing prev..cur rewinds the view. Rebase cur on what
+               the intervening extra actually presented, then midpoint
+               extra..raw as if no frame had been lost. */
+            if (t->ltick && visual.logic_tick > t->ltick &&
+                visual.logic_tick - t->ltick > 2 && t->has_extra) {
+                for (unsigned j = 0; j < 3; ++j) t->cur[j] = t->extra[j];
+                t->refreshed = 0;
+            }
             float d[3] = {raw[0]-t->cur[0], raw[1]-t->cur[1], raw[2]-t->cur[2]};
             int moved = (d[0] > 0.0001f || d[0] < -0.0001f) ||
                         (d[1] > 0.0001f || d[1] < -0.0001f) ||
@@ -1024,7 +1084,8 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
                 for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j];
                 for (unsigned j = 0; j < 3; ++j) t->cur[j] = raw[j];
                 for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
-                t->tick = now; t->refreshed = 0; t->midvalid = 0; t->skip = 0;
+                t->tick = now; t->ltick = visual.logic_tick; t->has_extra = 0;
+                t->refreshed = 0; t->midvalid = 0; t->skip = 0;
                 return;
             }
             if (moved && sane) {
@@ -1043,7 +1104,8 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
             }
             for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j] = raw[j];
             for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
-            t->tick = now; t->refreshed = 0; t->midvalid = 0; t->skip = 0;
+            t->tick = now; t->ltick = visual.logic_tick; t->has_extra = 0;
+            t->refreshed = 0; t->midvalid = 0; t->skip = 0;
             return;
         }
         return;
@@ -1051,8 +1113,8 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
     typedef struct {
         uint32_t matrix, object, epoch, tls;
         unsigned kind, midvalid, midmask, has_extra, skip, skipmask, refreshed;
-        uint64_t tick;
-        uint32_t curw[3], midw[3], curm[12];
+        uint64_t tick, ltick;
+        uint32_t curw[3], midw[3], curm[12], prevm[12];
         float prev[3], cur[3], extra[3];
     } VictorMatrixTrack;
     enum { VICTOR_MT_CAP = 2048, VICTOR_MT_MASK = VICTOR_MT_CAP - 1 };
@@ -1125,23 +1187,99 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
         }
     }
     if (ti == VICTOR_MT_CAP) {
-        ti = empty < VICTOR_MT_CAP ? empty : (stale < VICTOR_MT_CAP ? stale : ((th + (next_track++ & 63)) & VICTOR_MT_MASK));
+        ti = empty < VICTOR_MT_CAP ? empty : stale;
+        if (ti == VICTOR_MT_CAP) {
+            /* Zone streaming churns hundreds of tracks per frame; a
+               round-robin victim can evict a live one, whose next
+               present then re-initializes from raw (streaming
+               garbage). Prefer the least recently presented slot in
+               the probe window instead. */
+            uint64_t oldest = ~0ull;
+            for (unsigned p = 0; p < 64; ++p) {
+                unsigned i = (th + p) & VICTOR_MT_MASK;
+                if (tracks[i].matrix && tracks[i].tick < oldest) {
+                    oldest = tracks[i].tick; ti = i;
+                }
+            }
+            if (ti == VICTOR_MT_CAP) ti = (th + (next_track++ & 63)) & VICTOR_MT_MASK;
+        }
         VictorMatrixTrack *t = &tracks[ti];
         t->matrix = matrix; t->object = object; t->kind = kind;
-        t->epoch = epoch; t->tls = tls; t->tick = now; t->midvalid = 0;
+        t->epoch = epoch; t->tls = tls; t->tick = now; t->ltick = visual.logic_tick;
+        t->midvalid = 0;
         t->midmask = 0; t->has_extra = 0; t->skip = 0; t->skipmask = 0; t->refreshed = 0;
         for (unsigned j = 0; j < 3; ++j)
             t->prev[j] = t->cur[j] = raw[j], t->curw[j] = raww[j];
-        for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+        for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
         return;
     }
     VictorMatrixTrack *t = &tracks[ti];
+    float stale_delta[3] = {t->cur[0]-t->prev[0], t->cur[1]-t->prev[1],
+                            t->cur[2]-t->prev[2]};
     if (now < t->tick || now - t->tick > stale_dt) {
-        t->tick = now; t->midvalid = 0; t->midmask = 0; t->has_extra = 0;
+        t->tick = now; t->ltick = visual.logic_tick;
+        t->midvalid = 0; t->midmask = 0; t->has_extra = 0;
         t->skip = 0; t->skipmask = 0; t->refreshed = 0;
         for (unsigned j = 0; j < 3; ++j)
             t->prev[j] = t->cur[j] = raw[j], t->curw[j] = raww[j];
-        for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
+        for (unsigned j = 0; j < 12; ++j) t->prevm[j] = t->curm[j] = rawm[j];
+        // A shadow can disappear for several culled draws while its owner keeps
+        // moving. Its first sample after that gap still has to receive the
+        // owner's midpoint shift; returning raw here snaps it a full step back.
+        if (kind == 4 && victor_shadow_object(object)) {
+            unsigned best = VICTOR_MT_CAP;
+            float bestd = 1e9f;
+            for (unsigned ri = 0; ri < root_list.count; ++ri) {
+                unsigned i = root_list.idx[ri];
+                VictorMatrixTrack *r = &tracks[i];
+                if (!r->matrix || r->kind != 2 || r->epoch != epoch ||
+                    r->tls != tls || r->tick != now || !r->midvalid) continue;
+                float dx = raw[0] - r->cur[0], dz = raw[2] - r->cur[2];
+                float dist = dx*dx + dz*dz;
+                if (dist < bestd) { bestd = dist; best = i; }
+            }
+            if (best < VICTOR_MT_CAP && bestd < 1024.f) {
+                VictorMatrixTrack *r = &tracks[best];
+                unsigned midmask = r->midmask;
+                for (unsigned j = 0; j < 3; ++j) {
+                    if (!(midmask & (1u << j))) continue;
+                    /* Culled while stationary, then a walk starts: raw is
+                       already the first moved sample, shifting lands on
+                       the previous position (one-frame lag + catch-up). */
+                    if (stale_delta[j] > -0.005f && stale_delta[j] < 0.005f) {
+                        midmask &= ~(1u << j); continue;
+                    }
+                    float rp = r->prev[j], rc = r->cur[j];
+                    float cand = raw[j] + 0.5f * (rp - rc);
+                    if (raw[j] - rp > -0.02f && raw[j] - rp < 0.02f &&
+                        (rc - rp > 0.02f || rc - rp < -0.02f))
+                        cand = 0.5f * (rp + rc) + (raw[j] - rp);
+                    t->midw[j] = vfp_to_s(ctx, cand);
+                    mem_write32(ctx, matrix + 12 + 16*j, t->midw[j]);
+                }
+                t->midmask = midmask;
+                t->midvalid = midmask != 0;
+                if (t->midvalid) {
+                    unsigned wi = VICTOR_MT_CAP, wempty = VICTOR_MT_CAP, wstale = VICTOR_MT_CAP;
+                    for (unsigned p = 0; p < 64; ++p) {
+                        unsigned i = (wh + p) & VICTOR_MT_MASK;
+                        VictorMatrixWritten *w = &written[i];
+                        if (!w->matrix) { wempty = i; break; }
+                        if (w->matrix == matrix && w->kind == kind &&
+                            w->epoch == epoch && w->tls == tls) { wi = i; break; }
+                        if (wstale == VICTOR_MT_CAP && (!w->valid || w->epoch != epoch || w->tls != tls)) wstale = i;
+                    }
+                    if (wi == VICTOR_MT_CAP) {
+                        wi = wempty < VICTOR_MT_CAP ? wempty : (wstale < VICTOR_MT_CAP ? wstale : ((wh + (next_written++ & 63)) & VICTOR_MT_MASK));
+                        written[wi] = (VictorMatrixWritten){.matrix=matrix, .epoch=epoch, .tls=tls, .kind=kind};
+                    }
+                    for (unsigned j = 0; j < 3; ++j)
+                        written[wi].curw[j] = t->curw[j], written[wi].midw[j] = t->midw[j];
+                    written[wi].midmask = midmask;
+                    written[wi].valid = 1;
+                }
+            }
+        }
         return;
     }
     if (extra) {
@@ -1166,12 +1304,66 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
                 refresh = 1; break;
             }
         }
+        /* Euler-wrap interpolation can produce a wildly twisted joint pose
+           between integer clip phases; only the extra pass samples it.
+           If this extra rotation deviates far from the last logic pose
+           while logic-to-logic rotation barely changed, it is such a
+           wrap artifact: keep the last logic rotation, take only the
+           extra translation. Legit fast swings move logic-to-logic too. */
+        if (kind == 3) {
+            float dev = 0.f, devp = 0.f, hist = 0.f;
+            for (unsigned j = 0; j < 12; ++j) {
+                if (j == 3 || j == 7 || j == 11) continue;
+                float a = vfp_from_s(rawm[j]), b = vfp_from_s(t->curm[j]);
+                float c = vfp_from_s(t->prevm[j]);
+                float d1 = a - b; if (d1 < 0.f) d1 = -d1;
+                if (d1 > dev) dev = d1;
+                float d3 = a - c; if (d3 < 0.f) d3 = -d3;
+                if (d3 > devp) devp = d3;
+                float d2 = b - c; if (d2 < 0.f) d2 = -d2;
+                if (d2 > hist) hist = d2;
+            }
+            /* A wrap artifact sits far from BOTH logic endpoints while the
+               endpoints are close to each other. A legit interpolation
+               between fast-moving endpoints is near the segment between
+               them (dev ~ hist/2 = 0.5*hist). Dump data: twists measure
+               dmin/hist ~1.3 (fast joint, hist already large) to >>1
+               (slow joint); legit samples ~0.5. Require dmin > 1.15*hist:
+               the old hist<0.5*dmin form (ratio >2) missed every
+               fast-joint twist. */
+            float dmin = dev < devp ? dev : devp;
+            if (dmin > 0.35f && dmin > 1.15f * hist) {
+                for (unsigned j = 0; j < 12; ++j) {
+                    if (j == 3 || j == 7 || j == 11) continue;
+                    rawm[j] = t->curm[j];
+                    mem_write32(ctx, matrix + 4*j, t->curm[j]);
+                }
+            }
+        }
         for (unsigned j = 0; j < 3; ++j) t->extra[j] = raw[j];
         t->has_extra = 1;
         t->refreshed = (kind == 3 || kind == 4) ? refresh : 0;
         t->midvalid = 0; t->midmask = 0; t->skip = 0; t->skipmask = 0;
         return;
     }
+    /* Dropped swap: a logic draw ran but was never presented, so this
+       track never saw it and prev is two logic ticks stale; midpointing
+       prev..cur rewinds by half a step, then catches up in one jump.
+       Rebase cur on what the intervening extra actually presented. */
+    if (!extra && t->ltick && visual.logic_tick > t->ltick &&
+        visual.logic_tick - t->ltick > 2 && t->has_extra) {
+        for (unsigned j = 0; j < 3; ++j) {
+            t->cur[j] = t->extra[j];
+            t->curw[j] = vfp_to_s(ctx, t->extra[j]);
+        }
+    }
+    /* Snapshot pre-update state for the walk-start and dropped-swap rules:
+       prev_delta is the previous logic tick's delta per axis; had_extra/exv
+       remember what the intervening extra draw presented. */
+    float prev_delta[3] = {t->cur[0]-t->prev[0], t->cur[1]-t->prev[1],
+                           t->cur[2]-t->prev[2]};
+    int had_extra = t->has_extra;
+    float exv[3] = {t->extra[0], t->extra[1], t->extra[2]};
     if (now != t->tick) {
         float d[3] = {raw[0]-t->cur[0], raw[1]-t->cur[1], raw[2]-t->cur[2]};
         int moved = (d[0] > 0.0001f || d[0] < -0.0001f) ||
@@ -1201,7 +1393,7 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
         // (local bone swing like skating clip 16.00).
         unsigned best = VICTOR_MT_CAP;
         float bestd = 1e9f;
-        if ((kind == 3 || kind == 4) && t->refreshed && moved && sane) {
+        if (((kind == 3 && t->refreshed) || kind == 4) && moved && sane) {
             for (unsigned ri = 0; ri < root_list.count; ++ri) {
                 unsigned i = root_list.idx[ri];
                 VictorMatrixTrack *r = &tracks[i];
@@ -1217,8 +1409,10 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
                 t->prev[j] = t->cur[j];
                 t->cur[j] = raw[j], t->curw[j] = raww[j];
             }
-            for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
-            t->tick = now; t->has_extra = 0; t->skip = 0; t->skipmask = 0; t->refreshed = 0;
+            for (unsigned j = 0; j < 12; ++j)
+                t->prevm[j] = t->curm[j], t->curm[j] = rawm[j];
+            t->tick = now; t->ltick = visual.logic_tick;
+            t->has_extra = 0; t->skip = 0; t->skipmask = 0; t->refreshed = 0;
             VictorMatrixTrack *r = &tracks[best];
             unsigned midmask = r->midmask & ~skipmask;
             if (kind == 3) {
@@ -1230,9 +1424,67 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
                 }
             }
             for (unsigned j = 0; j < 3; ++j) {
-                if (!(midmask & (1u << j))) continue;
-                float shift = 0.5f * (r->prev[j] - r->cur[j]);
-                t->midw[j] = vfp_to_s(ctx, raw[j] + shift);
+                float rp = r->prev[j], rc = r->cur[j];
+                float rd = rc - rp; if (rd < 0.f) rd = -rd;
+                float td = d[j]; if (td < 0.f) td = -td;
+                if (!(midmask & (1u << j))) {
+                    /* Clip seek on an axis the root did not midpoint
+                       (e.g. Y while the root turns in XZ): the skin's
+                       own delta dominates while the root is still.
+                       This loop used to skip such axes, presenting the
+                       raw seek pose (foot y teleports +11 in one frame
+                       at every turn). Midpoint the seek here too; the
+                       walk-start skip does not apply - a >4-unit delta
+                       after a stationary tick is a teleport, not a
+                       first walk step. */
+                    if ((skipmask & (1u << j)) || !(td > 2.f * rd + 4.f)) continue;
+                    midmask |= (1u << j);
+                    float cand = 0.5f * (t->prev[j] + t->cur[j]) +
+                                 (raw[j] - t->cur[j]);
+                    if (had_extra && exv[j] - cand > -0.02f && exv[j] - cand < 0.02f) {
+                        midmask &= ~(1u << j); continue;
+                    }
+                    t->midw[j] = vfp_to_s(ctx, cand);
+                    mem_write32(ctx, matrix + 12 + 16*j, t->midw[j]);
+                    continue;
+                }
+                /* Turnaround: this raw still holds the root's PREVIOUS
+                   endpoint (foot shadow updates a tick after the root at
+                   a direction reversal). Shifting it by the root delta
+                   presents it a full step behind; present the root
+                   midpoint plus this axis's stale offset instead. */
+                float cand = raw[j] + 0.5f * (rp - rc);
+                if (raw[j] - rp > -0.02f && raw[j] - rp < 0.02f &&
+                    (rc - rp > 0.02f || rc - rp < -0.02f))
+                    cand = 0.5f * (rp + rc) + (raw[j] - rp);
+                else if (td > 2.f * rd + 4.f) {
+                    /* Clip seek (cue-driven turn segment): the game
+                       teleports this skin's pose on a logic tick while
+                       the root barely moves. Root-shifting presents the
+                       raw seek pose (one-frame snap-back), and the
+                       root-match RETURN pre-empts the final-midpoint
+                       smoothing below. When this axis's own delta
+                       dominates the root's, present the own midpoint
+                       instead: the seek then spreads over two host
+                       frames (halfway now, seek pose next extra). */
+                    cand = 0.5f * (t->prev[j] + t->cur[j]) +
+                           (raw[j] - t->cur[j]);
+                }
+                /* Walk start: this axis was stationary last tick, so the
+                   raw here is already the first moved sample; root-shifting
+                   it lands on the previous position (one-frame lag, then a
+                   double-step catch-up). Present raw instead. */
+                if (prev_delta[j] > -0.005f && prev_delta[j] < 0.005f) {
+                    midmask &= ~(1u << j); continue;
+                }
+                /* Dropped swap: a draw ran present logic but was never
+                   presented, so the extra after it already showed this
+                   midpoint value. Shifting again duplicates that frame;
+                   show the endpoint instead. */
+                if (had_extra && exv[j] - cand > -0.02f && exv[j] - cand < 0.02f) {
+                    midmask &= ~(1u << j); continue;
+                }
+                t->midw[j] = vfp_to_s(ctx, cand);
                 mem_write32(ctx, matrix + 12 + 16*j, t->midw[j]);
             }
             t->midmask = midmask;
@@ -1262,20 +1514,23 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
             for (unsigned j = 0; j < 3; ++j) t->prev[j] = t->cur[j];
             for (unsigned j = 0; j < 3; ++j)
                 t->cur[j] = raw[j], t->curw[j] = raww[j];
-            for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
-            t->tick = now; t->has_extra = 0; t->refreshed = 0;
+            for (unsigned j = 0; j < 12; ++j)
+                t->prevm[j] = t->curm[j], t->curm[j] = rawm[j];
+            t->tick = now; t->ltick = visual.logic_tick; t->has_extra = 0; t->refreshed = 0;
             t->skipmask = skipmask;
             t->skip = (skipmask == 7u) ? 1 : 0;
             if (t->skip) { t->midvalid = 0; t->midmask = 0; return; }
         } else {
             for (unsigned j = 0; j < 3; ++j)
                 t->prev[j] = t->cur[j] = raw[j], t->curw[j] = raww[j];
-            for (unsigned j = 0; j < 12; ++j) t->curm[j] = rawm[j];
-            t->tick = now; t->midvalid = 0; t->midmask = 0; t->has_extra = 0;
+            for (unsigned j = 0; j < 12; ++j)
+                t->prevm[j] = t->curm[j], t->curm[j] = rawm[j];
+            t->tick = now; t->ltick = visual.logic_tick;
+            t->midvalid = 0; t->midmask = 0; t->has_extra = 0;
             t->skip = 0; t->skipmask = 0; t->refreshed = 0;
             return;
         }
-        t->tick = now;
+        t->tick = now; t->ltick = visual.logic_tick;
     }
     if (t->skip) return;
     float d[3] = {t->cur[0]-t->prev[0], t->cur[1]-t->prev[1], t->cur[2]-t->prev[2]};
@@ -1285,6 +1540,16 @@ void victor_present_matrix(Context *ctx, unsigned kind, uint32_t object, uint32_
         float thresh = (t->skipmask && (kind == 3 || kind == 4)) ? 0.25f : 0.0001f;
         if (!(d[j] > thresh || d[j] < -thresh)) continue;
         if (raw[j] - t->cur[j] > 0.02f || raw[j] - t->cur[j] < -0.02f) continue;
+        /* Walk start (skins/rigids only; world roots midpoint correctly):
+           axis was stationary last tick, raw is already the first moved
+           sample, midpointing would present the previous position. */
+        if (kind != 2 && prev_delta[j] > -0.005f && prev_delta[j] < 0.005f) continue;
+        /* Dropped swap: the extra after the unpresented draw already showed
+           this midpoint value; showing it again duplicates a frame. */
+        if (had_extra) {
+            float cand = t->cur[j] - 0.5f * d[j];
+            if (cand - exv[j] > -0.02f && cand - exv[j] < 0.02f) continue;
+        }
         midmask |= (1u << j);
     }
     if (!midmask) {
@@ -1340,8 +1605,29 @@ void victor_shadow_skin(Context *ctx, uint32_t object, uint32_t matrix) {
                 !victor_live(ctx, joint, 0x60)) continue;
             handled = 1;
             if (!extra || !visual.shadows[i].ready) break;
-            for (unsigned j = 0; j < 12; ++j)
-                mem_write32(ctx, matrix + 4*j, mem_read32(ctx, joint + 0x30 + 4*j));
+            /* Same euler-wrap guard as the skin extra pass: if the live
+               joint rotation is wildly off the just-presented matrix
+               rotation, it is a wrap artifact sampled between clip
+               phases; keep the presented rotation, take the position. */
+            {
+                uint32_t keep[12];
+                for (unsigned j = 0; j < 12; ++j) keep[j] = mem_read32(ctx, matrix + 4*j);
+                for (unsigned j = 0; j < 12; ++j)
+                    mem_write32(ctx, matrix + 4*j, mem_read32(ctx, joint + 0x30 + 4*j));
+                float dev = 0.f;
+                for (unsigned j = 0; j < 12; ++j) {
+                    if (j == 3 || j == 7 || j == 11) continue;
+                    float a = vfp_from_s(mem_read32(ctx, joint + 0x30 + 4*j));
+                    float b = vfp_from_s(keep[j]);
+                    float dd = a - b; if (dd < 0.f) dd = -dd;
+                    if (dd > dev) dev = dd;
+                }
+                if (dev > 0.35f)
+                    for (unsigned j = 0; j < 12; ++j) {
+                        if (j == 3 || j == 7 || j == 11) continue;
+                        mem_write32(ctx, matrix + 4*j, keep[j]);
+                    }
+            }
             break;
         }
     }
@@ -1436,7 +1722,11 @@ void victor_shadow_skin(Context *ctx, uint32_t object, uint32_t matrix) {
         if (eqw || eqpr) {
             uint32_t live[12];
             for (unsigned j = 0; j < 12; ++j) {
-                live[j] = mem_read32(ctx, t->peer + 4*j);
+                /* Copy the peer's PRESENTED words, not its live buffer:
+                   presentation may have midpointed a clip-seek pose,
+                   and the shadow must match what was shown. */
+                live[j] = (peer->pres_valid && peer->pres_tick == now) ?
+                    peer->pres[j] : mem_read32(ctx, t->peer + 4*j);
                 mem_write32(ctx, matrix + 4*j, live[j]);
                 t->prev[j] = t->words[j];
                 t->words[j] = live[j];
@@ -1472,9 +1762,34 @@ void victor_shadow_skin(Context *ctx, uint32_t object, uint32_t matrix) {
                     if (live[j] != cur[j]) diff = 1;
                 }
                 if (diff) {
+                    uint32_t pre[12];
+                    for (unsigned j = 0; j < 12; ++j) pre[j] = cur[j];
                     for (unsigned j = 0; j < 12; ++j) {
                         mem_write32(ctx, matrix + 4*j, live[j]);
                         cur[j] = live[j];
+                    }
+                    /* Same wrap guard as the handled path: a peer live
+                       joint sampled between clip phases can be wildly
+                       twisted vs this shadow's own last logic pose. */
+                    float dev = 0.f;
+                    for (unsigned j = 0; j < 12; ++j) {
+                        if (j == 3 || j == 7 || j == 11) continue;
+                        float a = vfp_from_s(live[j]), b = vfp_from_s(pre[j]);
+                        float dd = a - b; if (dd < 0.f) dd = -dd;
+                        if (dd > dev) dev = dd;
+                    }
+                    if (dev > 0.35f) {
+                        /* pre is this shadow's own game-raw extra matrix,
+                           which can itself be the twisted sample. Restore
+                           the peer's last PRESENTED logic rotation
+                           instead (fall back to pre only if none). */
+                        uint32_t *src = (peer && peer->pres_valid) ? peer->pres :
+                                        (t->pres_valid ? t->pres : pre);
+                        for (unsigned j = 0; j < 12; ++j) {
+                            if (j == 3 || j == 7 || j == 11) continue;
+                            mem_write32(ctx, matrix + 4*j, src[j]);
+                            cur[j] = src[j];
+                        }
                     }
                 }
                 copied = 1;
@@ -1503,9 +1818,32 @@ void victor_shadow_skin(Context *ctx, uint32_t object, uint32_t matrix) {
                     if (live[j] != cur[j]) diff = 1;
                 }
                 if (!diff) continue;
-                for (unsigned j = 0; j < 12; ++j) {
-                    mem_write32(ctx, matrix + 4*j, live[j]);
-                    cur[j] = live[j];
+                {
+                    uint32_t pre[12];
+                    for (unsigned j = 0; j < 12; ++j) pre[j] = cur[j];
+                    for (unsigned j = 0; j < 12; ++j) {
+                        mem_write32(ctx, matrix + 4*j, live[j]);
+                        cur[j] = live[j];
+                    }
+                    float dev = 0.f;
+                    for (unsigned j = 0; j < 12; ++j) {
+                        if (j == 3 || j == 7 || j == 11) continue;
+                        float a = vfp_from_s(live[j]), b = vfp_from_s(pre[j]);
+                        float dd = a - b; if (dd < 0.f) dd = -dd;
+                        if (dd > dev) dev = dd;
+                    }
+                    if (dev > 0.35f) {
+                        /* Restore the peer's last PRESENTED logic
+                           rotation (see peer-path guard above), not
+                           this shadow's possibly-twisted raw sample. */
+                        uint32_t *src = p->pres_valid ? p->pres :
+                                        (t->pres_valid ? t->pres : pre);
+                        for (unsigned j = 0; j < 12; ++j) {
+                            if (j == 3 || j == 7 || j == 11) continue;
+                            mem_write32(ctx, matrix + 4*j, src[j]);
+                            cur[j] = src[j];
+                        }
+                    }
                 }
                 t->shadow = 1;
                 t->peer = p->source;
